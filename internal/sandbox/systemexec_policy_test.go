@@ -43,3 +43,23 @@ func TestExecAuditCarriesPolicyRule(t *testing.T) {
 		t.Errorf("entry reason = %q, want policy citation", got.Reason)
 	}
 }
+
+// TestApprovalExpiryOrDefault pins the nil-hook fallback: main wires
+// ApprovalExpiryFunc, but unit tests and embedders may not, and a bare
+// ApprovalExpiryFunc() call panics on the ask path instead of failing
+// closed. The documented 60s default applies when the hook is nil; a
+// configured hook wins when present.
+func TestApprovalExpiryOrDefault(t *testing.T) {
+	saved := ApprovalExpiryFunc
+	t.Cleanup(func() { ApprovalExpiryFunc = saved })
+
+	ApprovalExpiryFunc = nil
+	if got := approvalExpiryOrDefault(); got != 60*time.Second {
+		t.Errorf("nil hook fallback = %v, want 60s", got)
+	}
+
+	ApprovalExpiryFunc = func() time.Duration { return 90 * time.Second }
+	if got := approvalExpiryOrDefault(); got != 90*time.Second {
+		t.Errorf("configured expiry = %v, want 90s", got)
+	}
+}

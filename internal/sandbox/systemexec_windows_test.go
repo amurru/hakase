@@ -166,6 +166,55 @@ func TestWindowsExecutableHijackRejected(t *testing.T) {
 	}
 }
 
+// TestWindowsSlashSwitchesAreNotDriveRootPaths pins the HIGH fix: Win32
+// tools and cmd built-ins spell switches with a leading "/" ("dir /s",
+// "ipconfig /all", "cmd /D /C"). The audit must leave a bare switch on the
+// option path instead of canonicalizing it to the drive root ("C:\s" and
+// friends) and denying a legitimate command, while genuinely path-shaped
+// POSIX-rooted tokens still resolve to the drive root and stay confined.
+func TestWindowsSlashSwitchesAreNotDriveRootPaths(t *testing.T) {
+	saved := CurrentSandbox
+	dir := t.TempDir()
+	CurrentSandbox = &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: []string{dir},
+		ReadRoots:      []string{dir},
+	}
+	t.Cleanup(func() { CurrentSandbox = saved })
+	withTestGate(t)
+
+	green := []struct {
+		command string
+		args    []string
+	}{
+		{command: "dir /s"},
+		{command: "ipconfig /all"},
+		{command: "findstr /i pattern"},
+		{command: "tasklist /v"},
+		// Canonical shell routing form: /D and /C are switches, not
+		// drive-root paths.
+		{command: "cmd", args: []string{"/D", "/C", "echo hi"}},
+	}
+	for _, tc := range green {
+		if _, err := BuildExecCommand(tc.command, tc.args, dir, nil); err != nil {
+			t.Errorf("BuildExecCommand(%q, %v): unexpected rejection: %v", tc.command, tc.args, err)
+		}
+	}
+
+	// Path-shaped POSIX-rooted tokens (a second separator) still map to
+	// the current drive root, outside the workspace, so they stay denied.
+	denied := []string{
+		"cat /tmp/x",
+		"ls /usr/bin/env",
+		"type /etc/passwd",
+	}
+	for _, command := range denied {
+		if err := AuditSystemCommandPaths(CurrentSandbox, command, nil, ""); err == nil {
+			t.Errorf("AuditSystemCommandPaths(%q): expected drive-root denial, got nil", command)
+		}
+	}
+}
+
 // TestWindowsPATHResolutionStillWorks verifies a legit bare system command
 // still resolves and runs, and the string-form first token is rewritten to an
 // absolute path.
@@ -229,6 +278,113 @@ func TestScrubEnvWindowsCaseInsensitive(t *testing.T) {
 	}
 	if !strings.Contains(joined, "PATH=") || !strings.Contains(joined, "HOME=") {
 		t.Errorf("ScrubEnv dropped non-sensitive keys: %v", got)
+	}
+}
+
+// TestAuditWindowsRootedBackslashTokens pins the root-relative fix: on
+// Windows a leading backslash is a path separator, not a shell escape, so
+// "\Users\..." resolves to C:\Users\... and must be confined as absolute.
+// Unescaping it folded the token into an innocuous workspace-relative name
+// (the OS would still open the denied credential file the string checks
+// approved).
+func TestAuditWindowsRootedBackslashTokens(t *testing.T) {
+	ws := t.TempDir()
+	// A root-relative token resolves against the current DRIVE root of the
+	// process, which follows the working directory (often D: on CI) rather
+	// than the TEMP/workspace drive (often C:). Derive it from Getwd so the
+	// fixture and the audit agree on the drive.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol := filepath.VolumeName(cwd)
+	if vol == "" {
+		t.Skipf("working directory %q has no volume prefix", cwd)
+	}
+	// Hermetic synthetic home on the process drive, so the test never
+	// touches the real user profile.
+	root := vol + string(filepath.Separator)
+	credentials := filepath.Join(root, "Users", "audit-user", ".hakase", "credentials.json")
+	rooted := credentials[len(vol):] // "\Users\audit-user\.hakase\credentials.json"
+
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: []string{ws},
+		// The rooted positive resolves under the current drive's Windows
+		// dir; list it explicitly so the test holds regardless of the
+		// runner drive (the real trustedExecDirs set lives on C:, but a
+		// root-relative token follows the process drive).
+		ReadRoots: []string{ws, filepath.Join(root, "Windows")},
+		DenyRoots: []string{credentials},
+	}
+
+	// Denied credential path: rejected as a denied root, never laundered
+	// into a relative workspace operand.
+	if err := AuditSystemCommandPaths(sb, "cat "+rooted, nil, ""); err == nil {
+		t.Fatalf("rooted denied path %q must be rejected, got nil", rooted)
+	} else if !strings.Contains(err.Error(), "denied") {
+		t.Fatalf("rooted denied path %q: want denied-root rejection, got %v", rooted, err)
+	}
+
+	// Trusted system file: the rooted spelling resolves under C:\Windows
+	// and stays allowed.
+	if err := AuditSystemCommandPaths(sb, `cat \Windows\win.ini`, nil, ""); err != nil {
+		t.Fatalf(`rooted trusted file \Windows\win.ini must be allowed, got %v`, err)
+	}
+}
+
+// TestAuditWindowsEmbeddedBackslashEscapes pins the embedded-backslash fix:
+// on Windows a backslash is a path separator, never a shell escape. The old
+// unescape folded "..\..\secret" into the in-workspace name "....secret", so
+// the audit approved the token while cmd opened the parent directory outside
+// the sandbox; it likewise turned "..\credentials.json" into
+// "..credentials.json", evading the denied-basename match while the OS
+// still read the credential file. Both tokens must be rejected when the
+// working directory is <ws>\sub.
+func TestAuditWindowsEmbeddedBackslashEscapes(t *testing.T) {
+	ws := t.TempDir()
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// t.TempDir's parent is normally outside every trusted dir, but TMP/TEMP
+	// can be redirected (e.g. under C:\Windows), which would mask the
+	// outside-sandbox rejection. Drop the trusted dirs so the escape is
+	// always measured against the read roots alone.
+	origTrusted := trustedExecDirs
+	trustedExecDirs = nil
+	t.Cleanup(func() { trustedExecDirs = origTrusted })
+
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{ws}),
+		ReadRoots:      normalizeRoots([]string{ws}),
+		DenyBasenames:  []string{".env", "credentials.json"},
+	}
+
+	// Parent escape: relative to <ws>\sub, "..\..\secret" resolves to
+	// <parent-of-ws>\secret, outside every read root. The old unescape
+	// laundered it into the workspace-relative "....secret".
+	if err := AuditSystemCommandPaths(sb, `cat ..\..\secret`, nil, sub); err == nil {
+		t.Fatal(`cat ..\..\secret must be rejected, got nil (unescaped to an in-workspace name)`)
+	} else if !strings.Contains(err.Error(), "outside the sandbox") {
+		t.Fatalf(`cat ..\..\secret: want outside-sandbox rejection, got %v`, err)
+	}
+
+	// Denied basename: "..\credentials.json" resolves inside <ws> but names
+	// the sensitive file. The old unescape produced "..credentials.json",
+	// which no denied-basename match caught.
+	if err := AuditSystemCommandPaths(sb, `cat ..\credentials.json`, nil, sub); err == nil {
+		t.Fatal(`cat ..\credentials.json must be rejected, got nil (unescaped past the denied basename)`)
+	} else if !strings.Contains(err.Error(), "denied sensitive file") {
+		t.Fatalf(`cat ..\credentials.json: want denied-sensitive-file rejection, got %v`, err)
+	}
+
+	// Control: an ordinary workspace-relative operand still passes, so the
+	// rejection is the escape/denied shape, not a blanket denial.
+	if err := AuditSystemCommandPaths(sb, `cat sub\notes.txt`, nil, ws); err != nil {
+		t.Fatalf(`cat sub\notes.txt must be allowed, got %v`, err)
 	}
 }
 

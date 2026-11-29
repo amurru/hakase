@@ -89,6 +89,15 @@ func checkPathAliasGlobal(p string) error {
 	if strings.HasPrefix(p, `\\.\`) {
 		return fmt.Errorf("device-namespace path (\\\\.\\ prefix) is not allowed")
 	}
+	// Forward-slash spellings of the same namespaces ("//?/C:/..."):
+	// Win32 accepts "/" as a separator, so these bypass normalization
+	// exactly like the backslash forms. Rejected here (before any
+	// leading-slash collapsing in the audit leg) so they can never be
+	// laundered into an innocuous drive-rooted path.
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "//?/") || strings.HasPrefix(lower, "//./") {
+		return fmt.Errorf("device-namespace path (//?/ or //./ prefix) is not allowed")
+	}
 	// Drive-relative form: the OS resolves C:foo against the per-drive CWD,
 	// not the base the audit assumes.
 	if driveRelativeRe.MatchString(p) {

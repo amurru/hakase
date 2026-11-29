@@ -286,8 +286,20 @@ func TestSplitShellSegmentsLexerParity(t *testing.T) {
 // TestInteriorEscapeParity pins M-2: an interior shell escape executes the
 // same utility as the bare name (`g\it` runs git, exactly like `\git`),
 // so comparison-only unescaping strips every backslash (tokenization and
-// risk tables are untouched).
+// risk tables are untouched). On Windows a backslash is a path separator,
+// not an escape carrier, so the comparison basename is the separator-
+// delimited tail the OS would execute (`it`, `v`) instead of the POSIX
+// unescaped name; the GOOS split keeps both contract halves pinned.
 func TestInteriorEscapeParity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if got := gitScanBase(`g\it`); got != "it" {
+			t.Errorf("gitScanBase(`g\\it`) = %q, want %q", got, "it")
+		}
+		if got := gitScanBase(`e\n\v`); got != "v" {
+			t.Errorf("gitScanBase(`e\\n\\v`) = %q, want %q", got, "v")
+		}
+		return
+	}
 	if got := gitScanBase(`g\it`); got != "git" {
 		t.Errorf("gitScanBase(`g\\it`) = %q, want %q", got, "git")
 	}

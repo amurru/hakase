@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -340,6 +341,42 @@ func TestAuditSystemCommandPathsGlobOverflowRejected(t *testing.T) {
 	}
 }
 
+// TestAuditWindowsPosixRootedTokensNotTrusted pins the Medium fix for the
+// POSIX-trust allow bypass: on Windows a POSIX-rooted token ("/tmp/x",
+// "/usr/bin/env") has no drive letter, so the OS resolves it against the
+// current drive root ("C:\tmp\x", "C:\usr\bin\env"). Those drive roots are
+// user-creatable, so they must NOT inherit the Unix trustedExecDirs
+// allowlist: only an explicit read root (or the genuine Windows trusted
+// dirs) may approve them. The audit must fail closed instead.
+//
+// Windows-only: on Unix every "/..." token is genuinely absolute and the
+// Unix trusted dirs are real system paths, so the shape cannot occur.
+func TestAuditWindowsPosixRootedTokensNotTrusted(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only: POSIX-rooted tokens resolve to the current drive root there")
+	}
+	workspace := t.TempDir()
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{workspace}),
+		ReadRoots:      normalizeRoots([]string{workspace}),
+	}
+	// None of these may be approved by the deleted POSIX allowlist.
+	for _, tok := range []string{"/tmp/x", "/usr/bin/env", "/etc/passwd", "/dev/null", "/proc/self/environ"} {
+		if err := AuditSystemCommandPaths(sb, "cat "+tok, nil, ""); err == nil || !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("POSIX-rooted token %q must not be trusted on Windows, got %v", tok, err)
+		}
+	}
+	// An explicit read root still admits a Windows path inside it. The
+	// args form keeps a temp path containing spaces a single token (a
+	// shell-form split would audit "C:\Users\John" and "Doe\..." apart).
+	inside := filepath.Join(workspace, "notes.txt")
+	mustWriteFile(t, inside, "hi")
+	if err := AuditSystemCommandPaths(sb, "cat", []string{inside}, ""); err != nil {
+		t.Fatalf("explicit read root must admit %q, got %v", inside, err)
+	}
+}
+
 // TestGitWorkdirConfigAskReasonLinkedWorktree builds the faithful
 // linked-worktree layout git worktree add creates: the worktree .git file
 // points at <main>/.git/worktrees/<name>, which holds a commondir file
@@ -598,8 +635,17 @@ func TestGitPreGateEnvSplitStringChdir(t *testing.T) {
 	replace := map[string]string{"PATH": "/usr/bin:/bin"}
 
 	tmp := t.TempDir()
-	evil := mustMkdir(t, filepath.Join(tmp, "evil", ".git", "hooks"))
-	mustWriteFile(t, filepath.Join(tmp, "evil", ".git", "config"), "[core]\n\trepositoryformatversion = 0\n")
+	evilDir := filepath.Join(tmp, "evil")
+	// A split-string payload is re-tokenized with shell escape semantics,
+	// where a backslash escapes the next byte. A raw Windows path (C:\...)
+	// therefore collapses to "C:Users..." - a drive-relative form the OS
+	// resolves against the per-drive CWD, not the audited directory - so
+	// the payload spelling is normalized to forward slashes (identity on
+	// Unix). Literal -C argv elements are not re-tokenized and keep the
+	// native separator.
+	evilPayload := filepath.ToSlash(evilDir)
+	evil := mustMkdir(t, filepath.Join(evilDir, ".git", "hooks"))
+	mustWriteFile(t, filepath.Join(evilDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n")
 	mustWriteFile(t, filepath.Join(evil, "pre-commit"), "#!/bin/sh\nexit 0\n")
 	if err := os.Chmod(filepath.Join(evil, "pre-commit"), 0o755); err != nil {
 		t.Fatal(err)
@@ -613,13 +659,13 @@ func TestGitPreGateEnvSplitStringChdir(t *testing.T) {
 		command string
 		args    []string
 	}{
-		{"shell split-string chdir into hook", `env -S '-C ` + filepath.Join(tmp, "evil") + ` git status'`, nil},
-		{"shell split-string long chdir into hook", `env -S '--chdir=` + filepath.Join(tmp, "evil") + ` git status'`, nil},
-		{"explicit split-string chdir into hook", "env", []string{"-S", "-C " + filepath.Join(tmp, "evil") + " git status"}},
-		{"explicit literal chdir into hook", "env", []string{"-C", filepath.Join(tmp, "evil"), "git", "status"}},
-		{"SE-1 shell assign before nested env chdir into hook", `env -S 'X=1 env -C ` + filepath.Join(tmp, "evil") + ` git status'`, nil},
-		{"SE-1 explicit assign before nested env chdir into hook", "env", []string{"-S", "X=1 env -C " + filepath.Join(tmp, "evil") + " git status"}},
-		{"SE-1 explicit assigns before nested env chdir into hook", "env", []string{"X=1", "env", "-C", filepath.Join(tmp, "evil"), "git", "status"}},
+		{"shell split-string chdir into hook", `env -S '-C ` + evilPayload + ` git status'`, nil},
+		{"shell split-string long chdir into hook", `env -S '--chdir=` + evilPayload + ` git status'`, nil},
+		{"explicit split-string chdir into hook", "env", []string{"-S", "-C " + evilPayload + " git status"}},
+		{"explicit literal chdir into hook", "env", []string{"-C", evilDir, "git", "status"}},
+		{"SE-1 shell assign before nested env chdir into hook", `env -S 'X=1 env -C ` + evilPayload + ` git status'`, nil},
+		{"SE-1 explicit assign before nested env chdir into hook", "env", []string{"-S", "X=1 env -C " + evilPayload + " git status"}},
+		{"SE-1 explicit assigns before nested env chdir into hook", "env", []string{"X=1", "env", "-C", evilDir, "git", "status"}},
 	}
 	for _, tc := range ask {
 		t.Run(tc.name, func(t *testing.T) {
@@ -925,12 +971,19 @@ func TestGitWorkdirHooksAsk(t *testing.T) {
 		t.Fatalf("executable hook should ask, got %q", reason)
 	}
 
-	// Samples and non-executable files stay green.
+	// Samples and non-executable files stay green. On Windows Go
+	// cannot observe POSIX execute bits (Chmod only toggles
+	// readonly) while Git for Windows still runs hooks, so the
+	// audit fails closed and a non-executable hook file asks there.
 	repo2 := mkRepo(t, func(hooks string) {
 		mustWriteFile(t, filepath.Join(hooks, "pre-commit.sample"), "#!/bin/sh\nexit 0\n")
 		mustWriteFile(t, filepath.Join(hooks, "pre-commit"), "#!/bin/sh\nexit 0\n")
 	})
-	if reason := gitWorkdirHooksAskReason(repo2); reason != "" {
+	if reason := gitWorkdirHooksAskReason(repo2); runtime.GOOS == "windows" {
+		if !strings.Contains(reason, "requires user approval") || !strings.Contains(reason, "pre-commit") {
+			t.Fatalf("non-executable hook must fail closed naming the hook on windows, got %q", reason)
+		}
+	} else if reason != "" {
 		t.Fatalf("non-executable hook must stay silent, got %q", reason)
 	}
 
@@ -955,6 +1008,24 @@ func TestGitWorkdirHooksAsk(t *testing.T) {
 	}
 	seen = nil
 	if _, err := buildExecCommand(context.Background(), nil, "sess", "git", []string{"status"}, repo2, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+		t.Fatalf("sample-only build should proceed, got %v", err)
+	}
+	// The sample-only repo carries a non-executable pre-commit, which
+	// stays silent on Unix but fails closed to Ask on Windows (see
+	// above). A repo with only ".sample" templates stays silent on
+	// both, pinning that samples never fire.
+	if runtime.GOOS == "windows" {
+		if len(seen) != 1 || !strings.Contains(seen[0], "pre-commit") {
+			t.Fatalf("non-executable hook must fail closed on windows (want 1, got %d): %v", len(seen), seen)
+		}
+	} else if len(seen) != 0 {
+		t.Fatalf("sample-only repo must not prompt, got %v", seen)
+	}
+	sampleOnly := mkRepo(t, func(hooks string) {
+		mustWriteFile(t, filepath.Join(hooks, "pre-commit.sample"), "#!/bin/sh\nexit 0\n")
+	})
+	seen = nil
+	if _, err := buildExecCommand(context.Background(), nil, "sess", "git", []string{"status"}, sampleOnly, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
 		t.Fatalf("sample-only build should proceed, got %v", err)
 	}
 	if len(seen) != 0 {
@@ -1186,11 +1257,16 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 			}
 		})
 	}
-	// Escaped operators are literal words (the shell never opens the path),
-	// and quoted prose pieces are bare words: neither may deny.
+	// On Unix an escaped operator is a literal word (the shell never opens
+	// the path), so `cat\<deny>` stays green. Windows has no backslash
+	// escape in cmd.exe, so the same shape splits at `<` exactly like the
+	// unescaped form and the deny root wins. Quoted prose pieces are bare
+	// words on every platform: neither may deny.
 	green := []string{
-		`cat\</home/user/.ssh/id_rsa`,
 		`echo fix > bug`,
+	}
+	if runtime.GOOS != "windows" {
+		green = append(green, `cat\</home/user/.ssh/id_rsa`)
 	}
 	for _, cmd := range green {
 		t.Run("green "+cmd, func(t *testing.T) {
@@ -1198,6 +1274,13 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 				t.Fatalf("literal/prose token must stay green, got %v", err)
 			}
 		})
+	}
+	if runtime.GOOS == "windows" {
+		cmd := `cat\</home/user/.ssh/id_rsa`
+		err := AuditSystemCommandPaths(sb, cmd, nil, "")
+		if err == nil || !strings.Contains(err.Error(), "denied sandbox root") {
+			t.Fatalf("Windows backslash before operator must split and deny, got %v", err)
+		}
 	}
 }
 

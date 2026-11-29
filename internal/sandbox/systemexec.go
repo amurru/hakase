@@ -317,6 +317,17 @@ func buildEnvList(env map[string]string, bo *execOptions) []string {
 	return ScrubEnv(out)
 }
 
+// approvalExpiryOrDefault returns the configured approval expiry, or the
+// documented 60s default when main has not wired ApprovalExpiryFunc (unit
+// tests and embedders). Guards the nil call: a bare ApprovalExpiryFunc()
+// panics on the ask path instead of failing closed.
+func approvalExpiryOrDefault() time.Duration {
+	if ApprovalExpiryFunc != nil {
+		return ApprovalExpiryFunc()
+	}
+	return 60 * time.Second
+}
+
 // BuildExecCommand builds the hardened exec.Cmd for a system command: harmful-
 // command policy evaluation (+ interactive approval), path confinement,
 // env scrubbing, and bubblewrap wrapping. `env` overlays the process env;
@@ -562,6 +573,7 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 			// S14: bind a flow-caused ask to its exact call (shared pure
 			// helper, no API change); base asks keep empty Flow fields.
 			flowReason, flowHash, flowVersion := flowShellAskBinding(flowLabel, command, args, decision)
+			expiry := approvalExpiryOrDefault()
 			approved, aerr := ApproveFunc(ctx, interfaces.ApprovalRequest{
 				Tool:      "system_exec",
 				Command:   command,
@@ -569,7 +581,7 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 				Risk:      decision.Risk.String(),
 				Reason:    decision.Reason,
 				Source:    "direct",
-				ExpiresAt: time.Now().Add(ApprovalExpiryFunc()),
+				ExpiresAt: time.Now().Add(expiry),
 				SessionID: sessionID,
 				// S14: a flow-caused ask carries its binding (shared pure
 				// helper, no API change) so approval.mode=allow never
@@ -997,8 +1009,18 @@ func stripSubstPrefix(tok string) string {
 // tokenization elsewhere is unchanged, so quoted payloads stay single
 // multi-word tokens ("git ..." != git) and echo stays green. A bare
 // remainder never touches the filesystem beyond what filepath.Base does.
+// On Windows a backslash is a path separator, not an escape carrier:
+// stripping it fabricates a basename the OS would never execute
+// (classifying "C:\...\pip" as unknown instead of pip, or collapsing
+// the root-relative "\pip" into "pip"), so every backslash-bearing
+// token passes through verbatim. GOOS-gated, so Linux keeps the exact
+// previous behavior.
 func gitLedBase(tok string) string {
-	return strings.ToLower(filepath.Base(strings.ReplaceAll(stripSubstPrefix(tok), "\\", "")))
+	stripped := stripSubstPrefix(tok)
+	if runtime.GOOS == "windows" && strings.Contains(stripped, "\\") {
+		return strings.ToLower(filepath.Base(stripped))
+	}
+	return strings.ToLower(filepath.Base(strings.ReplaceAll(stripped, "\\", "")))
 }
 
 // isEnvAssignToken reports whether tok is a VAR=val environment
@@ -2021,10 +2043,14 @@ func isCdVarName(name string) bool {
 // unresolvable), then $VAR/${VAR} from the child environment (overlay
 // over ambient/replace, scrubbed exactly like the spawned process
 // receives it). Any other $ form ($?, $$, $1, ${VAR:-default}, a
-// missing variable, a lone backslash escape) is unresolvable: the audit
-// must not guess the directory. Single pass, no re-expansion of values.
+// missing variable, or, on Unix, a backslash escape) is unresolvable:
+// the audit must not guess the directory. Single pass, no re-expansion
+// of values.
 func expandCdOperand(target string, lookupEnv func(string) (string, bool)) (string, bool) {
-	if strings.Contains(target, "\\") {
+	// A backslash is a shell escape on Unix (unresolvable: the audit
+	// must not guess the directory), but the path separator on
+	// Windows. GOOS-gated so Linux keeps the exact previous behavior.
+	if strings.Contains(target, "\\") && runtime.GOOS != "windows" {
 		return "", false
 	}
 	rest := target
@@ -2227,12 +2253,18 @@ func resolveEnvChdirs(cur string, dirs []string, lookupEnv func(string) (string,
 		if !ok || exp == "" {
 			return nil, false
 		}
-		if filepath.IsAbs(exp) {
-			d = filepath.Clean(exp)
+		// A drive-relative operand (C:foo) resolves against the
+		// per-drive CWD the audit does not track: fail closed.
+		// GOOS-gated; on Unix "C:foo" is an ordinary filename.
+		if runtime.GOOS == "windows" && isWindowsDriveRelative(exp) {
+			return nil, false
+		}
+		if shellIsAbs(exp) {
+			d = shellClean(exp)
 		} else if d == "" {
-			d = filepath.Clean(exp)
+			d = shellClean(exp)
 		} else {
-			d = filepath.Clean(filepath.Join(d, exp))
+			d = shellClean(filepath.Join(d, exp))
 		}
 		out = append(out, d)
 	}
@@ -2298,6 +2330,12 @@ func resolveCdTarget(cur string, toks []string, lookupEnv func(string) (string, 
 	if !ok || expanded == "" || expanded == "-" {
 		return cur, false
 	}
+	// A drive-relative target (C:foo) resolves against the per-drive
+	// CWD the audit does not track: fail closed. GOOS-gated; on Unix
+	// "C:foo" is an ordinary relative name.
+	if runtime.GOOS == "windows" && isWindowsDriveRelative(expanded) {
+		return cur, false
+	}
 	if !dashed && strings.HasPrefix(expanded, "-") {
 		return cur, false
 	}
@@ -2321,13 +2359,13 @@ func resolveCdTarget(cur string, toks []string, lookupEnv func(string) (string, 
 		}
 		return cur, false
 	}
-	if filepath.IsAbs(expanded) {
-		return filepath.Clean(expanded), true
+	if shellIsAbs(expanded) {
+		return shellClean(expanded), true
 	}
 	if cur == "" {
-		return filepath.Clean(expanded), true
+		return shellClean(expanded), true
 	}
-	return filepath.Clean(filepath.Join(cur, expanded)), true
+	return shellClean(filepath.Join(cur, expanded)), true
 }
 
 // childEnvMap renders the effective child environment (ambient or
@@ -3010,7 +3048,9 @@ func gitWorkdirHooksAskReason(dir string) string {
 // level, like the config audit) whose name does not end in ".sample"
 // and carries any execute bit. Stock sample templates, non-executable
 // files, and directories never fire. An unreadable directory stays
-// green: git cannot run hooks it cannot read either.
+// green: git cannot run hooks it cannot read either. On Windows every
+// non-sample regular file fires (fail-closed: Go cannot observe POSIX
+// execute bits there, while Git for Windows still runs hooks).
 func auditGitHooksDir(hooksDir string) string {
 	entries, err := os.ReadDir(hooksDir)
 	if err != nil {
@@ -3035,6 +3075,15 @@ func auditGitHooksDir(hooksDir string) string {
 		}
 		if !fi.Mode().IsRegular() {
 			continue
+		}
+		// Windows has no POSIX execute bits visible to Go (Chmod only
+		// toggles readonly), while Git for Windows still executes
+		// hook files through sh: fail closed by treating every
+		// non-sample regular hook file as runnable there.
+		// GOOS-gated so Unix keeps the exact previous behavior
+		// (a non-executable hook file stays silent there).
+		if runtime.GOOS == "windows" {
+			return fmt.Sprintf("repository hook %s is executable and requires user approval", full)
 		}
 		if fi.Mode().Perm()&0o111 != 0 {
 			return fmt.Sprintf("repository hook %s is executable and requires user approval", full)
@@ -3567,6 +3616,105 @@ func stripAuditRedirectToken(p string) string {
 	}
 }
 
+// isASCIIDriveLetter reports whether c is an ASCII drive letter,
+// matching the driveRelativeRe class in pathcanonical_windows.go.
+func isASCIIDriveLetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// isSlashByte reports whether c is either path separator: sh spells
+// absolute paths with "/", Win32 accepts both.
+func isSlashByte(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+// isWindowsDriveRelative reports whether p is a drive-relative Win32
+// path: "C:foo" resolves against the per-drive working directory, and a
+// bare "C:" names the per-drive CWD itself, neither of which the audit
+// tracks. Absolute drive paths ("C:\", "C:/") and UNC forms are not
+// drive-relative. Callers gate on GOOS: on Unix "C:foo" is an ordinary
+// relative filename.
+func isWindowsDriveRelative(p string) bool {
+	if len(p) < 2 || p[1] != ':' || !isASCIIDriveLetter(p[0]) {
+		return false
+	}
+	return len(p) == 2 || !isSlashByte(p[2])
+}
+
+// shellIsAbs reports whether a known path operand (a cd target, an env
+// -C value) is absolute in shell semantics: filepath.IsAbs, a leading
+// "/", or (on Windows only) a leading backslash. On Unix the "/"
+// disjunct coincides with IsAbs and a leading backslash is a shell
+// escape, not a separator, so Unix behavior is bit-identical. On
+// Windows a POSIX-rooted spelling ("/hook", "/etc") carries no drive
+// letter and a root-relative spelling ("\Users\...") carries no volume
+// at all, so IsAbs reports both as relative; the audit must still
+// confine them as absolute, because the OS opens them against the
+// current drive root, outside the sandbox.
+//
+// This is the strict form for operands that are definitely paths. An
+// arbitrary command token can also be a switch, so auditPathTokenScoped
+// uses shellTokenIsAbs instead.
+func shellIsAbs(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.HasPrefix(p, "\\")
+}
+
+// shellTokenIsAbs reports whether an arbitrary command-line token names
+// an absolute path. Unlike a cd/-C operand, a token may be a command
+// switch: on Windows a single-segment leading-"/" spelling ("/s",
+// "/all", "/D") is the standard switch syntax for cmd built-ins and
+// Win32 tools, and the utility resolves it as an option rather than a
+// drive-root path. A leading-"/" token is therefore confined as
+// absolute only when it is path-shaped: the filesystem root itself, a
+// token carrying a second separator, or a segment containing a dot
+// (extension, "." or ".."). A bare alphanumeric switch stays on the
+// option path (relative, so it resolves inside the workspace and never
+// trips confinement). On Unix every leading "/" is already
+// filepath.IsAbs, so behavior is bit-identical there.
+func shellTokenIsAbs(p string) bool {
+	if runtime.GOOS != "windows" {
+		return shellIsAbs(p)
+	}
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "\\") {
+		return true
+	}
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	return windowsSlashTokenIsPath(p)
+}
+
+// windowsSlashTokenIsPath reports whether a leading-"/" command token is
+// path-shaped rather than a command switch: "/" is the drive root, a
+// second separator makes it a path, and a dot in the single segment
+// (".", "..", "config.json") makes it path-like. Bare switch names
+// (/s, /all, /i, /D) match none of these.
+func windowsSlashTokenIsPath(p string) bool {
+	if p == "/" {
+		return true
+	}
+	seg := p[1:]
+	if strings.ContainsAny(seg, "/\\") {
+		return true
+	}
+	return strings.Contains(seg, ".")
+}
+
+// shellClean normalizes a resolved shell directory for the workdir
+// audit: OS Clean plus forward slashes, so POSIX fixtures compare
+// identically on every platform. filepath accepts both separators on
+// Windows, and ToSlash is identity on Unix, so Linux behavior is
+// unchanged.
+func shellClean(p string) string {
+	return filepath.ToSlash(filepath.Clean(p))
+}
+
 // unescapeAuditToken interprets shell backslash escapes the way sh will
 // before opening the path: `\X` is the literal character X, so `\/deny`
 // opens /deny exactly like an unescaped spelling. A trailing lone
@@ -3576,6 +3724,24 @@ func stripAuditRedirectToken(p string) string {
 // path, even where sh would have treated the escape as a literal.
 func unescapeAuditToken(p string) string {
 	if !strings.Contains(p, "\\") {
+		return p
+	}
+	// Windows uses backslash as the path separator, never as a shell
+	// escape (cmd.exe escapes with ^), so EVERY backslash-bearing
+	// token is a path and passes through verbatim. This is blanket,
+	// not shape-gated: unescaping "C:\..." launders it into the
+	// drive-relative "C:..." (failing to reject whole-drive scans
+	// while the mis-resolved sibling trips the drive-relative
+	// rejection), unescaping a root-relative "\Users\..." folds it
+	// into an innocuous relative name the OS never opens, and
+	// unescaping an embedded separator corrupts the operand entirely:
+	// "..\..\secret" becomes the in-workspace name "....secret" (a
+	// silent ALLOW while cmd opens the parent directory outside the
+	// sandbox) and "..\credentials.json" becomes
+	// "..credentials.json", evading the denied-basename match while
+	// the OS still reads the credential file. GOOS-gated: Linux keeps
+	// the exact previous behavior.
+	if runtime.GOOS == "windows" {
 		return p
 	}
 	var b strings.Builder
@@ -3608,9 +3774,14 @@ func unescapeAuditToken(p string) string {
 // residue (`1` from `2>&1`), and lone operators pass through the normal
 // relative-operand handling below and stay green.
 func splitAuditRedirectTargets(tok string) []string {
+	// Windows has no backslash escape (cmd.exe escapes with ^), so a
+	// backslash never shields the next operator: `cat ..\..\x>out`
+	// splits at `>` exactly as the shell will. GOOS-gated; Unix keeps
+	// the sh escape semantics bit-identically.
+	shellEscapes := runtime.GOOS != "windows"
 	hasOp := false
 	for i := 0; i < len(tok); i++ {
-		if tok[i] == '\\' {
+		if shellEscapes && tok[i] == '\\' {
 			i++
 			continue
 		}
@@ -3626,7 +3797,7 @@ func splitAuditRedirectTargets(tok string) []string {
 	var cur strings.Builder
 	for i := 0; i < len(tok); {
 		c := tok[i]
-		if c == '\\' && i+1 < len(tok) {
+		if shellEscapes && c == '\\' && i+1 < len(tok) {
 			cur.WriteByte(c)
 			cur.WriteByte(tok[i+1])
 			i += 2
@@ -3745,7 +3916,7 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	if err := checkShellExpansionAlias(expanded); err != nil {
 		return fmt.Errorf("command references %q which is rejected: %w", tok, err)
 	}
-	if !filepath.IsAbs(expanded) {
+	if !shellTokenIsAbs(expanded) {
 		if relativeBase == "" || !relativeOperandNeedsAudit(expanded) {
 			return nil
 		}
@@ -3765,6 +3936,28 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 			return auditGlobExpansions(sb, resolved, tok, requireScope)
 		}
 		return nil
+	}
+	// A POSIX-rooted token on Windows (leading "/": no drive letter,
+	// no backslash UNC volume) spells a current-drive path, not a UNC
+	// server. Only path-shaped leading-"/" tokens reach this branch;
+	// single-segment switches ("/s", "/all") took the relative option
+	// path above (shellTokenIsAbs). Collapse a doubled leading slash
+	// first, since Clean
+	// would otherwise preserve the UNC volume ("//home/..." stays
+	// server "home") and the deny match below would miss while scope
+	// fails with the wrong message. Forward-slash device forms
+	// ("//?/", "//./") were already rejected by
+	// checkPathAliasGlobal above; the remaining collapse only folds
+	// redundant separators, fail-closed (a forward-slash UNC spelling
+	// degrades to a drive-rooted denial, while backslash UNC is
+	// untouched).
+	// GOOS-gated: on Unix every "/..." token is already
+	// filepath.IsAbs and takes none of this path, so Linux behavior
+	// is unchanged.
+	if runtime.GOOS == "windows" && strings.HasPrefix(expanded, "/") {
+		for strings.HasPrefix(expanded, "//") {
+			expanded = expanded[1:]
+		}
 	}
 	// WIN-005: canonicalize absolute tokens (folds junctions, 8.3 short
 	// names, and case on Windows) before the deny/scope checks.

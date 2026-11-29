@@ -814,7 +814,10 @@ func canonicalGatePath(t string) string {
 	if strings.Contains(c, "$HOME") || strings.Contains(c, "${HOME}") {
 		c = normalizeShellEvasion(c)
 	}
-	c = filepath.Clean(c)
+	// ToSlash normalizes Windows Clean output ("\etc" -> "/etc") so
+	// system-root comparisons hold on every platform; identity on
+	// Unix, so Linux behavior is unchanged.
+	c = filepath.ToSlash(filepath.Clean(c))
 	return c
 }
 
@@ -831,7 +834,7 @@ func isSystemRootTarget(t string) bool {
 		return true
 	}
 	if home := os.Getenv("HOME"); home != "" {
-		if c == filepath.Clean(home) {
+		if c == filepath.ToSlash(filepath.Clean(home)) {
 			return true
 		}
 	}
@@ -1344,7 +1347,19 @@ func stripSubstPrefix(tok string) string {
 // parity with the sandbox gitLedBase, which strips all). Tokenization
 // is unchanged: quoted payloads stay single multi-word tokens
 // ("git ..." != git) so echo green is preserved.
+//
+// On Windows a backslash is a path separator, not an escape carrier:
+// stripping it fabricates a basename the OS would never execute
+// (classifying "C:\...\pip" as unknown instead of pip and panicking the
+// pre-approved choke on the nil ApprovalExpiry, or collapsing the
+// root-relative "\pip" into "pip"). Every backslash-bearing token
+// therefore passes through verbatim (filepath already treats "\" as the
+// separator there). GOOS-gated, so Linux keeps the exact previous
+// behavior.
 func stripLeadBackslashes(tok string) string {
+	if runtime.GOOS == "windows" && strings.Contains(tok, "\\") {
+		return tok
+	}
 	return strings.ReplaceAll(tok, "\\", "")
 }
 
