@@ -2375,8 +2375,13 @@ func TestInterpreterAskDoesNotMaskLaterDeny(t *testing.T) {
 		t.Fatalf("write benign.sh: %v", err)
 	}
 	sb := round2AllowSB()
+	// Run with the fixtures as relative names: a temp dir containing a space
+	// would otherwise split the path when the command line is lexed, so the
+	// script-content leg would never see the file. t.Chdir also keeps the
+	// payloads stable across TMPDIR values.
+	t.Chdir(dir)
 
-	cmd := `python3 -c 'print(1)' ; bash ` + evil
+	cmd := `python3 -c 'print(1)' ; bash evil.sh`
 	d := EvaluateCommand(sb, cmd, nil)
 	if d.Action != ActionDeny {
 		t.Fatalf("EvaluateCommand(%q) = %s, want deny (%s)", cmd, d.Action, d.Reason)
@@ -2386,7 +2391,7 @@ func TestInterpreterAskDoesNotMaskLaterDeny(t *testing.T) {
 	}
 
 	// Control: with no later Deny the first Ask is still returned.
-	cmd = `python3 -c 'print(1)' ; bash ` + benign
+	cmd = `python3 -c 'print(1)' ; bash benign.sh`
 	if d := EvaluateCommand(sb, cmd, nil); d.Action != ActionAsk {
 		t.Errorf("EvaluateCommand(%q) = %s, want ask (%s)", cmd, d.Action, d.Reason)
 	}
@@ -2400,10 +2405,10 @@ func TestInterpreterAskDoesNotMaskLaterDeny(t *testing.T) {
 		name string
 		cmd  string
 	}{
-		{"sh -c", `sh -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
-		{"bash -c", `bash -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
-		{"sudo -s", `sudo -s 'python3 -c "print(1)" ; bash ` + evil + `'`},
-		{"su -c", `su -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
+		{"sh -c", `sh -c 'python3 -c "print(1)" ; bash evil.sh'`},
+		{"bash -c", `bash -c 'python3 -c "print(1)" ; bash evil.sh'`},
+		{"sudo -s", `sudo -s 'python3 -c "print(1)" ; bash evil.sh'`},
+		{"su -c", `su -c 'python3 -c "print(1)" ; bash evil.sh'`},
 	}
 	for _, tc := range carriers {
 		d := EvaluateCommand(sb, tc.cmd, nil)
@@ -2660,6 +2665,65 @@ func TestEnvSplitUtilityArgsNotEnvOptions(t *testing.T) {
 	}
 }
 
+// TestEnvSplitSpliceBookkeeping pins two over-asks where the gate rescanned a
+// token that env had already consumed, or failed to honour an option
+// terminator.
+func TestEnvSplitSpliceBookkeeping(t *testing.T) {
+	// `env -S '-u -a'` unset "-a" and prints the environment: the -a is the
+	// -u operand, not a second value-taking flag.
+	got, bad := expandEnvSplitString(ss("-S", "-u -a"))
+	if bad {
+		t.Fatalf("expandEnvSplitString(-S '-u -a') = unknown, want expansion")
+	}
+	if want := ss("-u", "-a"); !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(-S '-u -a') = %q, want %q", got, want)
+	}
+
+	// An emitted "--" ends option parsing, so the remaining original tokens
+	// are the utility's operands.
+	got, bad = expandEnvSplitString(ss("-S", "--", "printf", "%s", "-u"))
+	if bad {
+		t.Fatalf("expandEnvSplitString(-S '--' printf %%s -u) = unknown, want expansion")
+	}
+	if want := ss("--", "printf", "%s", "-u"); !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(-S '--' printf %%s -u) = %q, want %q", got, want)
+	}
+
+	sb := gateAskSB()
+	for _, cmd := range []string{
+		`env -S '-u -a'`,
+		`env -u -a`,
+		`env -S '--' printf %s -u`,
+		`env -- printf %s -u`,
+	} {
+		if d := EvaluateCommand(sb, cmd, nil); d.Action != ActionAllow {
+			t.Errorf("EvaluateCommand(%q) = %s/%s, want allow (%s)", cmd, d.Action, d.Risk, d.Reason)
+		}
+	}
+}
+
+// TestEnvSplitOwnEscapeAsks pins the gate side of the CRITICAL: a split-string
+// value carrying an escape GNU env gives its own meaning (\\_) is refused by
+// the shared lexer, so the gate can never classify a command whose executed
+// words it did not see.
+func TestEnvSplitOwnEscapeAsks(t *testing.T) {
+	sb := gateAskSB()
+	for _, cmd := range []string{
+		`env -S 'cat\_/etc/hostname'`,
+		`env -S 'rm\_-rf\_/'`,
+		`env -S 'cat\c/outside'`,
+	} {
+		d := EvaluateCommand(sb, cmd, nil)
+		if d.Action != ActionAsk {
+			t.Errorf("EvaluateCommand(%q) = %s/%s, want ask (%s)", cmd, d.Action, d.Risk, d.Reason)
+		}
+	}
+	// Control: an ordinary split-string is still classified on its words.
+	if d := EvaluateCommand(sb, `env -S 'cat /tmp/x'`, nil); d.Action != ActionAllow || d.Risk != RiskLow {
+		t.Errorf("EvaluateCommand(env -S 'cat /tmp/x') = %s/%s, want allow/low (%s)", d.Action, d.Risk, d.Reason)
+	}
+}
+
 // TestTarOldStyleListFlag pins the LOW: GNU tar's old option style accepts
 // a dashless first word, so `tar tf a.tar` lists exactly like `tar -tf`.
 // It used to classify Medium (Ask) while only the dashed form was Low.
@@ -2671,6 +2735,10 @@ func TestTarOldStyleListFlag(t *testing.T) {
 	}{
 		{argv: ss("tar", "tf", "a.tar"), want: RiskLow, list: true},
 		{argv: ss("tar", "tvf", "a.tar"), want: RiskLow, list: true},
+		// Old style has no attached values: the t after the f is still a
+		// flag, so `tar ft a.tar` lists even though f takes the next word.
+		{argv: ss("tar", "ft", "a.tar"), want: RiskLow, list: true},
+		{argv: ss("tar", "ftv", "a.tar"), want: RiskLow, list: true},
 		{argv: ss("tar", "xf", "a.tar"), want: RiskMedium, list: false},
 	}
 	for _, tc := range cases {
@@ -2696,14 +2764,22 @@ func TestTarOldStyleListFlag(t *testing.T) {
 // a -C directory override. The cluster walk must stop at the value-taking
 // letter, so neither the direct nor the env -S form asks.
 func TestChdirClusterStopsAtValueTaker(t *testing.T) {
-	if chdirShortFlagCluster("-tfArchiveC.tar") {
+	if chdirShortFlagCluster("-tfArchiveC.tar", false) {
 		t.Error("chdirShortFlagCluster(-tfArchiveC.tar) = true, want false (C is inside -f's operand)")
 	}
-	if !chdirShortFlagCluster("-xCf") {
+	if !chdirShortFlagCluster("-xCf", false) {
 		t.Error("chdirShortFlagCluster(-xCf) = false, want true")
 	}
-	if !chdirShortFlagCluster("-Cdir") {
+	if !chdirShortFlagCluster("-Cdir", false) {
 		t.Error("chdirShortFlagCluster(-Cdir) = false, want true")
+	}
+	// make's -e takes no operand, so a C after it is still -C; tar's -e does
+	// take one, so the same cluster is f's data there.
+	if !chdirShortFlagCluster("-eC/tmp", true) {
+		t.Error("chdirShortFlagCluster(-eC/tmp, make) = false, want true")
+	}
+	if chdirShortFlagCluster("-eC/tmp", false) {
+		t.Error("chdirShortFlagCluster(-eC/tmp, tar) = true, want false (e takes an operand)")
 	}
 
 	sb := gateAskSB()
@@ -2715,9 +2791,21 @@ func TestChdirClusterStopsAtValueTaker(t *testing.T) {
 			t.Errorf("EvaluateCommand(%q) = %s/%s, want allow/low (%s)", cmd, d.Action, d.Risk, d.Reason)
 		}
 	}
-	// A real -C still asks.
-	if d := EvaluateCommand(sb, "tar -xCf a.tar", nil); d.Action != ActionAsk {
-		t.Errorf("EvaluateCommand(tar -xCf a.tar) = %s, want ask (%s)", d.Action, d.Reason)
+
+	// A real -C still asks. Run these under an allow-mode sandbox so the
+	// verdict can only come from the -C leg: at the medium threshold
+	// `tar -xf a.tar` is already Ask, so asserting Ask against gateAskSB
+	// would pass even with the leg deleted.
+	for _, cmd := range []string{
+		"tar -xCf a.tar",
+		"tar tfC a.tar /tmp",
+		"make -eC/tmp",
+		"make -sC/tmp",
+	} {
+		d := EvaluateCommand(round2AllowSB(), cmd, nil)
+		if d.Action != ActionAsk || !strings.Contains(d.Reason, "-C directory override") {
+			t.Errorf("EvaluateCommand(%q) = %s/%s (%s), want the -C directory-override Ask", cmd, d.Action, d.Risk, d.Reason)
+		}
 	}
 }
 
@@ -2770,6 +2858,10 @@ func TestInterpreterAskRetainsFlowPolicyReason(t *testing.T) {
 	if !permissions.FlowEnabled() {
 		t.Fatal("FlowEnabled() = false, want the v2 test policy active")
 	}
+	// Run from an empty directory: the interpreter leg reports the script's
+	// opaque nature near the script path, so a stray x.py/script.sh in the
+	// package directory would change the reason.
+	t.Chdir(t.TempDir())
 	for _, cmd := range []string{"python3 x.py", "bash script.sh"} {
 		d := EvaluateCommandWithLabel(gateAskSB(), cmd, nil, narrowedLabel())
 		if d.Action != ActionAsk {

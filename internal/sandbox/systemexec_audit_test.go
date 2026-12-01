@@ -1998,3 +1998,95 @@ func TestDeviceNamespaceMixedSeparators(t *testing.T) {
 		}
 	}
 }
+
+// TestEnvSplitOwnEscapesRefused pins the CRITICAL: GNU env -S gives \_ (word
+// separator), \c (stop) and \f\n\r\t\v (whitespace) meanings google/shlex
+// does not share, so a lexed token can differ from the words env executes.
+// `env -S 'cat\_<path>'` runs `cat <path>`, one word the old lexer read as
+// `cat_<path>` and never matched a deny root. The value is now refused
+// outright, which every caller treats as fail-closed.
+func TestEnvSplitOwnEscapesRefused(t *testing.T) {
+	refused := []string{
+		`cat\_/home/user/.ssh/id_rsa`,
+		`cat\c/outside`,
+		`a\fb`,
+		`a\nb`,
+		`rm\_-rf\_/`,
+	}
+	for _, val := range refused {
+		if toks, ok := SplitEnvSplitString(val); ok {
+			t.Errorf("SplitEnvSplitString(%q) = %q, true; want refused (env gives the escape its own meaning)", val, toks)
+		}
+	}
+
+	// Ordinary values keep tokenizing, and a backslash inside single quotes is
+	// literal to env, so it is not an env-only escape.
+	allowed := map[string][]string{
+		`cat /tmp/x`:      {"cat", "/tmp/x"},
+		`printf %s`:       {"printf", "%s"},
+		`cat '\_literal'`: {"cat", `\_literal`},
+	}
+	for val, want := range allowed {
+		got, ok := SplitEnvSplitString(val)
+		if !ok {
+			t.Errorf("SplitEnvSplitString(%q) refused, want %q", val, want)
+			continue
+		}
+		if len(got) != len(want) {
+			t.Errorf("SplitEnvSplitString(%q) = %q, want %q", val, got, want)
+			continue
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("SplitEnvSplitString(%q)[%d] = %q, want %q", val, i, got[i], want[i])
+			}
+		}
+	}
+
+	// End to end: the deny-root path stays unreachable whether or not the
+	// escape is present, because the escaped form is refused before the audit
+	// can tokenize it into something benign.
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: []string{"/home/user/project"},
+		ReadRoots:      []string{"/home/user/project"},
+		DenyRoots:      []string{"/home/user/.ssh"},
+	}
+	for _, cmd := range []string{
+		`env -S 'cat\_/home/user/.ssh/id_rsa'`,
+		`env -S 'cat /home/user/.ssh/id_rsa'`,
+	} {
+		if err := AuditSystemCommandPaths(sb, cmd, nil, ""); err == nil {
+			t.Errorf("AuditSystemCommandPaths(%q) = nil, want a rejection", cmd)
+		}
+	}
+}
+
+// TestGitConfigSameLineSectionHeader pins the HIGH: git accepts a setting on
+// the same line as its section header (`[core] fsmonitor = <script>`) and
+// executes it, so the header branch must audit the remainder instead of
+// swallowing the whole line.
+func TestGitConfigSameLineSectionHeader(t *testing.T) {
+	asks := []string{
+		"[core] fsmonitor = /tmp/helper.sh\n",
+		"[core] pager = /tmp/pager.sh\n",
+		"[core] editor = /tmp/ed.sh\n",
+		"[core]\nfsmonitor = /tmp/helper.sh\n", // two-line control
+	}
+	for _, text := range asks {
+		if !gitConfigTextHasExecHook(text) {
+			t.Errorf("gitConfigTextHasExecHook(%q) = false, want true", text)
+		}
+	}
+	green := []string{
+		"[user] name = Someone\n",
+		"[core] autocrlf = true\n",
+		"[remote \"a]b\"] url = https://example.invalid/x\n",
+		"[core] fsmonitor\n", // no value: git does not run it
+	}
+	for _, text := range green {
+		if gitConfigTextHasExecHook(text) {
+			t.Errorf("gitConfigTextHasExecHook(%q) = true, want false", text)
+		}
+	}
+}

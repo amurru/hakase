@@ -890,20 +890,16 @@ func hasTarListFlag(argv []string) bool {
 		// a.tar"), so walk it exactly like the dashed form below.
 		// Later dashless words are operands.
 		if i == 1 && a != "" && a[0] != '-' {
-			rest := a
-			for j := 0; j < len(rest); j++ {
-				if rest[j] == 't' {
+			// Old style has no attached values: every letter is a flag and
+			// each value-taking letter consumes one following word, so
+			// `tar ft a.tar` lists ("tar -ft a.tar") and scanning must not
+			// stop at the f.
+			for j := 0; j < len(a); j++ {
+				if a[j] == 't' {
 					list = true
 				}
-				if tarValueShortOptions[rest[j]] {
-					if j == len(rest)-1 {
-						// Trailing value-taking letter: the next token
-						// is its value.
-						i++
-					}
-					// Otherwise the rest of the cluster is the attached
-					// value; nothing after it is a flag.
-					break
+				if tarValueShortOptions[a[j]] && i+1 < len(argv) {
+					i++
 				}
 			}
 			continue
@@ -5178,25 +5174,39 @@ func toolOptionEnvAskReason(seg []string) string {
 	return ""
 }
 
+// makeValueShortOptions are GNU make's required-argument short options. The
+// rest (-e -i -s -n -k -r -w -p -q -B -d -j -l -O) take none, so a C after
+// them in the same cluster is still -C: `make -eC/dir` really enters the
+// directory, while tar's table (where e takes an operand) would stop at the
+// e and miss the override.
+var makeValueShortOptions = map[byte]bool{
+	'C': true, 'f': true, 'I': true, 'o': true, 'W': true,
+}
+
 // chdirShortFlagCluster reports whether a dash-prefixed tar/make short token
 // carries the -C directory flag, including attached values and bundles
 // ("-Cdir", "-xCf"). A leading "--" long option is never a short cluster.
 // The cluster is walked left to right and stops at the first value-taking
-// letter (tarValueShortOptions), exactly like the utility's getopt: the rest
-// of the cluster is that option's attached value, so a C inside it
-// ("-tfArchiveC.tar" names the archive ArchiveC.tar) is data, not -C.
-func chdirShortFlagCluster(a string) bool {
+// letter of the utility's own getopt, because the rest of the cluster is that
+// option's attached value: for tar, a C inside it ("-tfArchiveC.tar" names
+// the archive ArchiveC.tar) is data, not -C. make's table differs (its -e
+// takes no operand), so the utility decides.
+func chdirShortFlagCluster(a string, makeUtil bool) bool {
 	if a == "-C" {
 		return true
 	}
 	if len(a) <= 2 || a[0] != '-' || a[1] == '-' {
 		return false
 	}
+	table := tarValueShortOptions
+	if makeUtil {
+		table = makeValueShortOptions
+	}
 	for j := 1; j < len(a); j++ {
 		if a[j] == 'C' {
 			return true
 		}
-		if tarValueShortOptions[a[j]] {
+		if table[a[j]] {
 			return false
 		}
 	}
@@ -5220,10 +5230,13 @@ func utilityChdirAskReason(seg []string) string {
 		if !chdirFlagBinaries[base] {
 			continue
 		}
+		makeUtil := makeFamilyBases[base]
 		if tarFamilyBases[base] && i+1 < len(seg) {
-			// Old option style: a dashless first word is a flag
-			// cluster ("tar cC /tmp" is "tar -cC /tmp").
-			if old := seg[i+1]; old != "" && old[0] != '-' && chdirShortFlagCluster("-"+old) {
+			// Old option style: the first word after the binary is always
+			// the flag cluster and never carries attached values, so every
+			// letter is a flag ("tar cC /tmp" is "tar -cC /tmp", and
+			// "tar tfC a.tar /tmp" applies -C /tmp).
+			if old := seg[i+1]; old != "" && old[0] != '-' && strings.Contains(old, "C") {
 				return fmt.Sprintf("%s -C directory override requires user approval", base)
 			}
 		}
@@ -5231,7 +5244,7 @@ func utilityChdirAskReason(seg []string) string {
 			if a == "--" {
 				break
 			}
-			if chdirShortFlagCluster(a) {
+			if chdirShortFlagCluster(a, makeUtil) {
 				return fmt.Sprintf("%s -C directory override requires user approval", base)
 			}
 			if strings.HasPrefix(a, "--") {
@@ -5967,6 +5980,56 @@ func envSplitLastTakesNext(emitted []string) bool {
 	return false
 }
 
+// envSplitPendingOperand walks the emitted stream the way env(1) does and
+// reports whether its last token is a value-taking option still waiting for
+// the next ORIGINAL token, plus whether it ends on an unconsumed "--" (which
+// terminates option parsing, so the remaining original tokens are operands).
+//
+// Reading the raw last token is wrong: in `env -S '-u -a'` the `-a` is -u's
+// variable operand, not a flag, so the splice must not consume another
+// original token for it.
+func envSplitPendingOperand(emitted []string) (pending, terminator bool) {
+	for idx := 0; idx < len(emitted); idx++ {
+		t := emitted[idx]
+		if idx == len(emitted)-1 {
+			switch {
+			case t == "--":
+				return false, true
+			case t == "-" || envAssignRe.MatchString(t):
+				return false, false
+			case strings.HasPrefix(t, "--"):
+				return envLongTakesNext(t), false
+			case len(t) > 1 && t[0] == '-':
+				return envShortTakesNext(t), false
+			}
+			// Utility word: the rest are its operands.
+			return false, false
+		}
+		if t == "--" {
+			// Option parsing ended; everything after is an operand.
+			return false, false
+		}
+		if t == "-" || envAssignRe.MatchString(t) {
+			continue
+		}
+		var takes bool
+		switch {
+		case strings.HasPrefix(t, "--"):
+			takes = envLongTakesNext(t)
+		case len(t) > 1 && t[0] == '-':
+			takes = envShortTakesNext(t)
+		default:
+			// Utility word: the rest are its operands.
+			return false, false
+		}
+		if takes {
+			// The next emitted token is this option's operand.
+			idx++
+		}
+	}
+	return false, false
+}
+
 // envSplitEmitted handles the post-emission bookkeeping shared by the short
 // and long -S/--split-string legs: when the splice emitted the utility, the
 // remaining original tokens are its operands (append verbatim and stop);
@@ -5980,7 +6043,15 @@ func envSplitEmitted(expanded, toks, rest []string, i int) (out []string, next i
 	if u := envSplitUtilityIndex(toks); u >= 0 {
 		return append(expanded, rest[i+1:]...), i, true, false, !envSplitUtilityIsEnv(toks[u])
 	}
-	if !envSplitLastTakesNext(expanded) {
+	pending, terminator := envSplitPendingOperand(expanded)
+	if terminator {
+		// An unconsumed "--" ends option parsing: the remaining original
+		// tokens are operands of whatever utility runs, so append them
+		// verbatim instead of rescanning them as env options
+		// (`env -S '--' printf %s -u` runs `printf %s -u`).
+		return append(expanded, rest[i+1:]...), i, true, false, true
+	}
+	if !pending {
 		return expanded, i, false, false, false
 	}
 	if i+1 >= len(rest) {

@@ -1098,14 +1098,55 @@ func envShortSplitPos(a string) int {
 	return -1
 }
 
-// SplitEnvSplitString tokenizes one env(1) -S/--split-string value with the
-// same escape-aware shell lexer the gate uses (google/shlex). Sharing this
-// entry point removes the previous divergence where the sandbox used a
-// quote-strip-only tokenizer: both layers now decide utility and -C/--chdir
-// positions from identical token streams. Returns ok=false for an
-// unparseable value (unbalanced quote, trailing escape) or an empty token
-// stream, which callers fail closed on.
+// hasEnvSplitOwnEscape reports whether s carries an escape that GNU env -S
+// gives a meaning google/shlex does not share. env defines \_ as a word
+// separator, \c as "stop processing", and \f\n\r\t\v as whitespace; shlex
+// drops the backslash and keeps the letter, so one token the audit sees can
+// become two words env actually runs (`env -S 'cat\_/etc/hostname'` executes
+// `cat /etc/hostname`). Modelling env's grammar is out of scope here, so
+// such a value is refused and the caller fails closed. Backslash is literal
+// between single quotes (env does not expand escapes there), so only
+// unquoted escapes count.
+func hasEnvSplitOwnEscape(s string) bool {
+	var quote byte
+	for i := 0; i+1 < len(s); i++ {
+		if quote == '\'' {
+			if s[i] == '\'' {
+				quote = 0
+			}
+			continue
+		}
+		if s[i] == '\\' {
+			if strings.IndexByte("_cfnrtvCFNRTV", s[i+1]) >= 0 {
+				return true
+			}
+			i++
+			continue
+		}
+		if c := s[i]; (c == '\'' || c == '"') && (quote == 0 || quote == c) {
+			if quote == 0 {
+				quote = c
+			} else {
+				quote = 0
+			}
+		}
+	}
+	return false
+}
+
+// SplitEnvSplitString tokenizes one env(1) -S/--split-string value with
+// google/shlex, the lexer the gate also uses, so both layers decide utility
+// and -C/--chdir positions from identical token streams. It is NOT env's own
+// grammar: env gives \_, \c and \f\n\r\t\v meanings shlex turns into literal
+// letters, which would let the audited words differ from the executed ones.
+// A value carrying any of those escapes is therefore refused (ok=false)
+// rather than mis-tokenized. ok=false also covers an unparseable value
+// (unbalanced quote, trailing escape) and an empty token stream; every caller
+// treats it as fail-closed.
 func SplitEnvSplitString(val string) ([]string, bool) {
+	if hasEnvSplitOwnEscape(val) {
+		return nil, false
+	}
 	toks, err := shlex.Split(val)
 	if err != nil || len(toks) == 0 {
 		return nil, false
@@ -3584,7 +3625,19 @@ func gitConfigTextHasExecHook(text string) bool {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") {
-			inner := strings.TrimSpace(strings.Trim(trimmed, "[]"))
+			// The header ends at the LAST ']' so a subsection name may
+			// itself contain one (`[remote "a]b"]`). Anything after it
+			// on the same line is a real setting: git accepts
+			// `[core] fsmonitor = ...` and executes the hook, so it
+			// must be audited as a key/value, not swallowed with the
+			// header.
+			end := strings.LastIndexByte(trimmed, ']')
+			if end < 0 {
+				// Unterminated header: git rejects the file, so no
+				// setting can take effect.
+				continue
+			}
+			inner := strings.TrimSpace(trimmed[1:end])
 			// Subsection: a quoted name (`[protocol "ext"]`) or the
 			// remainder of a legacy dotted header (`[protocol.ext]`).
 			rest := ""
@@ -3602,7 +3655,12 @@ func gitConfigTextHasExecHook(text string) bool {
 			}
 			section = baseSection
 			subsection = strings.ToLower(strings.Trim(strings.TrimSpace(rest), "\""))
-			continue
+			// Fall through with whatever followed the header so a
+			// same-line setting is audited below.
+			trimmed = strings.TrimSpace(trimmed[end+1:])
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+				continue
+			}
 		}
 		key, val, ok := strings.Cut(trimmed, "=")
 		if !ok {
