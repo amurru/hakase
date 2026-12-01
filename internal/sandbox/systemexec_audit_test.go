@@ -2017,6 +2017,12 @@ func TestEnvSplitOwnEscapesRefused(t *testing.T) {
 		// one.
 		`printf '%s\\#'`,
 		`x 'a\\'`,
+		// A '#' inside quotes is data, not a comment: returning early there
+		// would skip the \_ later in the value, which env still turns into a
+		// word separator.
+		`cat "a #" cat\_/outside/secret`,
+		// An escaped space does not start a word either, so the '#' is data.
+		`cat a\ # cat\_/outside/secret`,
 	}
 	for _, val := range refused {
 		if toks, ok := SplitEnvSplitString(val); ok {
@@ -2080,6 +2086,19 @@ func TestEnvSplitOwnEscapesRefused(t *testing.T) {
 		if !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("AuditSystemCommandPaths(%q) = %v, want a rejection naming %q", tc.cmd, err, tc.want)
 		}
+	}
+
+	// Explicit argv: a '#' inside quotes must not short-circuit the scan
+	// before the env-only escape later in the value, which env still turns
+	// into a word separator.
+	argvSB := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: []string{"/workspace"},
+		ReadRoots:      []string{"/workspace", "/outside"},
+		DenyRoots:      []string{"/outside"},
+	}
+	if err := AuditSystemCommandPaths(argvSB, "env", []string{"-S", `cat "a #" cat\_/outside/secret`}, ""); err == nil {
+		t.Error(`AuditSystemCommandPaths(env -S 'cat "a #" cat\_/outside/secret') = nil, want a rejection`)
 	}
 }
 

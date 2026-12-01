@@ -1109,41 +1109,67 @@ func envShortSplitPos(a string) int {
 // unquoted escapes count.
 func hasEnvSplitOwnEscape(s string) bool {
 	var quote byte
-	for i := 0; i+1 < len(s); i++ {
-		if quote == '\'' {
+	// wordStart is true at the start of the value and after an UNESCAPED
+	// separator. A '#' only opens a comment there: mid-word, or after an
+	// escaped space (`a\ #`), it is data for both parsers.
+	wordStart := true
+	for i := 0; i < len(s); i++ {
+		switch quote {
+		case '\'':
 			// env collapses a \\ pair inside single quotes to one
 			// backslash (and takes \' as a quote); google/shlex keeps both
 			// bytes, so the audited word would differ from the executed
 			// one. A lone backslash before anything else is literal to
 			// both and stays accepted.
-			if s[i] == '\\' && (s[i+1] == '\\' || s[i+1] == '\'') {
+			if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '\\' || s[i+1] == '\'') {
 				return true
 			}
 			if s[i] == '\'' {
 				quote = 0
 			}
 			continue
-		}
-		if s[i] == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
-			// An unquoted word-initial '#' starts a comment: env and shlex
-			// both ignore the rest of the value, so an escape inside a
-			// trailing comment never reaches the executed command.
-			return false
-		}
-		if s[i] == '\\' {
-			if strings.IndexByte("_cfnrtvCFNRTV", s[i+1]) >= 0 {
-				return true
+		case '"':
+			// Escapes inside double quotes are processed by both parsers,
+			// except env's own set below, which shlex would keep literal.
+			if s[i] == '\\' && i+1 < len(s) {
+				if strings.IndexByte("_cfnrtvCFNRTV", s[i+1]) >= 0 {
+					return true
+				}
+				i++
+				continue
 			}
-			i++
-			continue
-		}
-		if c := s[i]; (c == '\'' || c == '"') && (quote == 0 || quote == c) {
-			if quote == 0 {
-				quote = c
-			} else {
+			if s[i] == '"' {
 				quote = 0
 			}
+			continue
 		}
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+			wordStart = true
+			continue
+		case '#':
+			// An unquoted word-initial '#' starts a comment: env and shlex
+			// both ignore the rest, so an escape inside it never reaches the
+			// executed command.
+			if wordStart {
+				return false
+			}
+			continue
+		case '\\':
+			if i+1 < len(s) && strings.IndexByte("_cfnrtvCFNRTV", s[i+1]) >= 0 {
+				return true
+			}
+			// An escaped byte stays inside the word, so an escaped space
+			// does not start one.
+			i++
+			wordStart = false
+			continue
+		case '\'', '"':
+			quote = s[i]
+			wordStart = false
+			continue
+		}
+		wordStart = false
 	}
 	return false
 }
