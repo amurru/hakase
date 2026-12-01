@@ -2012,6 +2012,11 @@ func TestEnvSplitOwnEscapesRefused(t *testing.T) {
 		`a\fb`,
 		`a\nb`,
 		`rm\_-rf\_/`,
+		// GNU env collapses a \\ pair inside single quotes; shlex keeps
+		// both bytes, so the audited word would differ from the executed
+		// one.
+		`printf '%s\\#'`,
+		`x 'a\\'`,
 	}
 	for _, val := range refused {
 		if toks, ok := SplitEnvSplitString(val); ok {
@@ -2025,6 +2030,11 @@ func TestEnvSplitOwnEscapesRefused(t *testing.T) {
 		`cat /tmp/x`:      {"cat", "/tmp/x"},
 		`printf %s`:       {"printf", "%s"},
 		`cat '\_literal'`: {"cat", `\_literal`},
+		// A lone backslash before '#' is kept by both parsers.
+		`printf '%s\#'`: {"printf", `%s\#`},
+		// An unquoted word-initial '#' starts a comment: the rest is never
+		// tokenized, so the escape inside it is not an argument.
+		`printf %s hello # draft \n`: {"printf", "%s", "hello"},
 	}
 	for val, want := range allowed {
 		got, ok := SplitEnvSplitString(val)
@@ -2045,19 +2055,30 @@ func TestEnvSplitOwnEscapesRefused(t *testing.T) {
 
 	// End to end: the deny-root path stays unreachable whether or not the
 	// escape is present, because the escaped form is refused before the audit
-	// can tokenize it into something benign.
+	// can tokenize it into something benign. The read root covers the deny
+	// root so each case is pinned to the leg that rejects it: the escape is
+	// caught as an unparseable -S payload, the plain form as a denied root.
 	sb := &SandboxConfig{
 		Mode:           SandboxModePaths,
 		WorkspaceRoots: []string{"/home/user/project"},
-		ReadRoots:      []string{"/home/user/project"},
+		ReadRoots:      []string{"/home/user", "/home/user/project"},
 		DenyRoots:      []string{"/home/user/.ssh"},
 	}
-	for _, cmd := range []string{
-		`env -S 'cat\_/home/user/.ssh/id_rsa'`,
-		`env -S 'cat /home/user/.ssh/id_rsa'`,
-	} {
-		if err := AuditSystemCommandPaths(sb, cmd, nil, ""); err == nil {
-			t.Errorf("AuditSystemCommandPaths(%q) = nil, want a rejection", cmd)
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{`env -S 'cat\_/home/user/.ssh/id_rsa'`, "env -S payload which could not be parsed"},
+		{`env -S 'cat /home/user/.ssh/id_rsa'`, "denied sandbox root"},
+	}
+	for _, tc := range cases {
+		err := AuditSystemCommandPaths(sb, tc.cmd, nil, "")
+		if err == nil {
+			t.Errorf("AuditSystemCommandPaths(%q) = nil, want a rejection naming %q", tc.cmd, tc.want)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("AuditSystemCommandPaths(%q) = %v, want a rejection naming %q", tc.cmd, err, tc.want)
 		}
 	}
 }
@@ -2072,6 +2093,8 @@ func TestGitConfigSameLineSectionHeader(t *testing.T) {
 		"[core] pager = /tmp/pager.sh\n",
 		"[core] editor = /tmp/ed.sh\n",
 		"[core]\nfsmonitor = /tmp/helper.sh\n", // two-line control
+		// A pager entry naming a program still asks.
+		"[pager] log = diff-highlight | less\n",
 	}
 	for _, text := range asks {
 		if !gitConfigTextHasExecHook(text) {
@@ -2082,6 +2105,13 @@ func TestGitConfigSameLineSectionHeader(t *testing.T) {
 		"[user] name = Someone\n",
 		"[core] autocrlf = true\n",
 		"[remote \"a]b\"] url = https://example.invalid/x\n",
+		// A ']' in a value or inline comment must not be read as the header
+		// terminator, which would swallow the key and hide a later setting.
+		"[user] name = \"Pat [QA]\"\n",
+		"[core] autocrlf = true ; note [x]\n",
+		// A boolean under [pager] toggles pagination; it names no program.
+		"[pager] log = false\n",
+		"[pager] diff = true\n",
 		"[core] fsmonitor\n", // no value: git does not run it
 	}
 	for _, text := range green {

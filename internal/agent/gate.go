@@ -3475,11 +3475,31 @@ func tarOldStyleExecFlag(word string) bool {
 			}
 			continue
 		}
-		form := candidate
-		if form[0] != '-' {
-			form = "-" + form
+		if candidate[0] == '-' {
+			// A substituted dashed bundle is walked as-is: its own
+			// getopt rules apply (f in -cf consumes the archive value).
+			if tarShortExecFlag(candidate) {
+				return true
+			}
+			continue
 		}
-		if tarShortExecFlag(form) {
+		if strings.ContainsAny(candidate, "${}") {
+			// Unresolved substitution syntax (`${X#cI}` trims a prefix, it
+			// is not a default and never reaches the command line). Walk
+			// the dashed form as before: a flag letter after a '$' is not
+			// a flag.
+			if tarShortExecFlag("-" + candidate) {
+				return true
+			}
+			continue
+		}
+		// Old style has no attached values: every letter in the word is a
+		// flag, so I (--use-compress-program) or F (--info-script) counts
+		// wherever it sits. Walking the word as a dashed cluster instead
+		// stops at f, which is why `tar fIt archive.tar /tmp/filter` used
+		// to classify Low with no execution deny even though GNU tar runs
+		// /tmp/filter.
+		if strings.ContainsAny(candidate, "IF") {
 			return true
 		}
 	}

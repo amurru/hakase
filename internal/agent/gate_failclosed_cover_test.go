@@ -981,6 +981,11 @@ func TestCandidateFormsAgreement(t *testing.T) {
 	}{
 		{name: "dashless short exec", tok: "cI", want: true},
 		{name: "dashless short info script", tok: "cF", want: true},
+		// Old style has no attached values, so an I after f is still the
+		// filter flag: `tar fIt archive.tar /tmp/filter` runs /tmp/filter.
+		// Walking the word as a dashed cluster stopped at f and missed it.
+		{name: "dashless filter after file", tok: "fIt", want: true},
+		{name: "dashless info script after file", tok: "fFt", want: true},
 		{name: "dashless archive operand", tok: "cf", want: false},
 		{name: "param short default", tok: "${1:-cI}", want: true},
 		{name: "param long default", tok: "${1:---to-command=id}", want: true, optWant: true},

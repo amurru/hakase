@@ -1111,10 +1111,24 @@ func hasEnvSplitOwnEscape(s string) bool {
 	var quote byte
 	for i := 0; i+1 < len(s); i++ {
 		if quote == '\'' {
+			// env collapses a \\ pair inside single quotes to one
+			// backslash (and takes \' as a quote); google/shlex keeps both
+			// bytes, so the audited word would differ from the executed
+			// one. A lone backslash before anything else is literal to
+			// both and stays accepted.
+			if s[i] == '\\' && (s[i+1] == '\\' || s[i+1] == '\'') {
+				return true
+			}
 			if s[i] == '\'' {
 				quote = 0
 			}
 			continue
+		}
+		if s[i] == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+			// An unquoted word-initial '#' starts a comment: env and shlex
+			// both ignore the rest of the value, so an escape inside a
+			// trailing comment never reaches the executed command.
+			return false
 		}
 		if s[i] == '\\' {
 			if strings.IndexByte("_cfnrtvCFNRTV", s[i+1]) >= 0 {
@@ -3616,6 +3630,46 @@ func worktreeGitConfigPath(gd string) (string, bool) {
 // path still executes a program on checkout/smudge and an allowlist
 // would have to resolve and verify that binary on every build.
 // Approval clears a benign stock-lfs repo after inspection.
+// gitHeaderEnd returns the index of the ']' that terminates a git config
+// section header, skipping any ']' inside a quoted subsection and honouring
+// backslash escapes inside a double-quoted one. It returns -1 for an
+// unterminated header. Quoting is only significant inside the header, which
+// always starts with '['.
+func gitHeaderEnd(s string) int {
+	var quote byte
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				i++ // escaped byte inside a double-quoted name
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case ']':
+			return i
+		}
+	}
+	return -1
+}
+
+// isGitBoolean reports whether a setting value is read by git as a boolean,
+// so a `[pager]` entry carrying one selects behaviour instead of naming a
+// command to run.
+func isGitBoolean(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "", "true", "yes", "on", "1", "false", "no", "off", "0":
+		return true
+	}
+	return false
+}
+
 func gitConfigTextHasExecHook(text string) bool {
 	section := ""
 	subsection := ""
@@ -3625,13 +3679,14 @@ func gitConfigTextHasExecHook(text string) bool {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "[") {
-			// The header ends at the LAST ']' so a subsection name may
-			// itself contain one (`[remote "a]b"]`). Anything after it
-			// on the same line is a real setting: git accepts
-			// `[core] fsmonitor = ...` and executes the hook, so it
-			// must be audited as a key/value, not swallowed with the
-			// header.
-			end := strings.LastIndexByte(trimmed, ']')
+			// The header ends at the first ']' outside a quoted subsection:
+			// a ']' inside the name (`[remote "a]b"]`) or later in a value
+			// or inline comment (`[user] name = "Pat [QA]"`) must not be
+			// mistaken for the terminator. Anything after it on the same
+			// line is a real setting: git accepts `[core] fsmonitor = ...`
+			// and executes the hook, so it has to be audited as a
+			// key/value, not swallowed with the header.
+			end := gitHeaderEnd(trimmed)
 			if end < 0 {
 				// Unterminated header: git rejects the file, so no
 				// setting can take effect.
@@ -3669,8 +3724,13 @@ func gitConfigTextHasExecHook(text string) bool {
 		key = strings.ToLower(strings.TrimSpace(key))
 		val = strings.TrimSpace(val)
 		// Any key under [pager] names a command run as a pager
-		// ("[pager] log = diff-highlight | less").
+		// ("[pager] log = diff-highlight | less"). A boolean value only
+		// toggles pagination (`[pager] log = false` turns it off), so it
+		// never names a program and stays green.
 		if section == "pager" {
+			if isGitBoolean(val) {
+				continue
+			}
 			return true
 		}
 		switch key {
