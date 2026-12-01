@@ -1736,7 +1736,18 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 	for _, tc := range deny {
 		t.Run(tc.name, func(t *testing.T) {
 			err := AuditSystemCommandPaths(sb, tc.command, tc.args, "")
-			if err == nil || !strings.Contains(err.Error(), "denied sandbox root") {
+			// On Windows the doubled-slash target is UNC syntax
+			// (`//home/user/...` names server "home", share "user"),
+			// not the drive-rooted `/home/...` the deny root lists, so
+			// it is confined as a foreign network authority and rejected
+			// as outside the sandbox rather than as a denied root. Both
+			// verdicts are rejections (fail-closed); only the authority
+			// differs.
+			want := "denied sandbox root"
+			if tc.name == "doubled slash target" && runtime.GOOS == "windows" {
+				want = "outside the sandbox"
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("attached redirect target must be rejected, got %v", err)
 			}
 		})

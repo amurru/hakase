@@ -4025,8 +4025,9 @@ func shellIsAbs(p string) bool {
 // Win32 tools, and the utility resolves it as an option rather than a
 // drive-root path. A leading-"/" token is therefore confined as
 // absolute only when it is path-shaped: the filesystem root itself, a
-// token carrying a second separator, or a segment containing a dot
-// (extension, "." or ".."). A bare alphanumeric switch stays on the
+// token carrying a second separator, a segment containing a dot
+// (extension, "." or ".."), or a whitespace-carrying clause (never a
+// switch). A bare alphanumeric switch stays on the
 // option path (relative, so it resolves inside the workspace and never
 // trips confinement). On Unix every leading "/" is already
 // filepath.IsAbs, so behavior is bit-identical there.
@@ -4047,7 +4048,10 @@ func shellTokenIsAbs(p string) bool {
 // path-shaped rather than a command switch: "/" is the drive root, a
 // second separator makes it a path, and a dot in the single segment
 // (".", "..", "config.json") makes it path-like. Bare switch names
-// (/s, /all, /i, /D) match none of these.
+// (/s, /all, /i, /D) match none of these. A whitespace-carrying token is
+// never a switch: cmd switches are single words, so a rooted piece split
+// out of an operator clause ("/opt + echo" from "fix a && /opt + echo")
+// is confined as absolute even when its single segment is bare.
 func windowsSlashTokenIsPath(p string) bool {
 	if p == "/" {
 		return true
@@ -4056,7 +4060,10 @@ func windowsSlashTokenIsPath(p string) bool {
 	if strings.ContainsAny(seg, "/\\") {
 		return true
 	}
-	return strings.Contains(seg, ".")
+	if strings.Contains(seg, ".") {
+		return true
+	}
+	return strings.ContainsAny(seg, " \t\r\n")
 }
 
 // shellClean normalizes a resolved shell directory for the workdir
