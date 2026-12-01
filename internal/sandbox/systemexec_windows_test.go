@@ -455,50 +455,39 @@ func TestAuditWindowsEmbeddedBackslashEscapes(t *testing.T) {
 	}
 }
 
-// TestAuditWindowsMixedSeparatorDevicePrefix pins the mixed-separator
-// device-prefix spellings. checkPathAlias rejects the literal `\\?\` /
-// `\\.\` forms and the forward-slash `//?/` / `//./` forms.
+// TestAuditWindowsMixedSeparatorDevicePrefix pins how the audit classifies
+// mixed-separator device-prefix spellings now that checkPathAliasGlobal
+// refuses them as device namespaces.
 //
-// The single-leading-backslash form `\/?/C:\x` (its first two bytes are `\`
-// then `/`) is none of those, and it is NOT newly rejected. Go's filepath
-// still recognizes it as a Root Local Device path - pathHasPrefixFold treats
-// `/` and `\` as equivalent, so VolumeName's `\\?` branch matches - but the
-// reported volume is `\/?/C:`, which starts with neither `\\` nor `//`, so
-// isUNCVolume is false and the audit takes the ordinary absolute
-// canonicalization path, exactly as at HEAD: filepath.Abs Clean's the
-// absolute form, Clean's trailing FromSlash runs over the WHOLE reassembled
-// path (volume included), yielding `\\?\C:\x`, and canonicalizePath's `\\?\`
-// fold (in pathcanonical_windows.go) strips that prefix, leaving the
-// drive-qualified `C:\x` that the os.Stat probe resolves. The assertions for
-// this spelling therefore document unchanged HEAD behavior: denied outside
-// every read root, and folded to the plain drive path at the
-// canonicalization layer.
+// Win32 accepts "/" and "\" as equivalent separators, so `\\?/C:`, `\/?/C:`,
+// `//.\C:` and friends are the `\\?\` Root Local Device prefix in disguise.
+// filepath.VolumeName reports them as UNC volumes, so before the alias-layer
+// rejection they were merely Cleaned and then confined by the read-root check
+// (or, for the single-backslash `\/?/` spelling, folded by canonicalizePath
+// onto the plain drive path). checkPathAliasGlobal now refuses every
+// mixed-separator device namespace outright with "device-namespace path with
+// mixed separators is not allowed" - the fail-closed verdict, since the
+// namespace bypasses Win32 normalization entirely. That refusal runs before
+// any containment or root math, so even a spelling that names an in-root path
+// is refused; there is no in-root exception.
 //
-// The spelling the isUNCVolume gate newly classifies as UNC is the
-// DOUBLE-backslash mixed device form `\\?/C:\x` (VolumeName `\\?/C:`, which
-// does start with `\\`), as is the literal `\\?\C:\x` - the latter HEAD
-// already rejected earlier via checkPathAliasGlobal. A token so classified is
-// confined as an absolute path instead of being folded to its plain drive
-// spelling, so it is refused when it sits outside every read root. Refusing a
-// device namespace rather than normalizing it is the fail-closed verdict (the
-// namespace bypasses Win32 normalization entirely); this is a tightening of
-// the `\\?/` spelling, not a functional regression.
+// Each case below pins exactly one reason: a device-namespace refusal or
+// read-root confinement. `\\/?/C:\x` is NOT a device namespace by the
+// implementation's predicate: its third byte is a separator, so the p[2]
+// must-be-'?'/'.' test misses it, and filepath.VolumeName instead reports the
+// UNC volume `\\/?`. It therefore takes the UNC branch and is confined as an
+// absolute path outside every read root. That actual verdict is pinned rather
+// than assumed to be a device refusal.
 //
-// The sibling `\/?/UNC\server\share\x` spelling is the single-backslash form,
-// so it is not classified UNC either: it takes the same Root Local Device
-// branch but names a UNC share. After Clean it is
-// `\\?\UNC\server\share\x`; a naive prefix strip left the RELATIVE
-// `UNC\server\share\x`, which os.Stat resolved against the process CWD. An
-// attacker who planted a `UNC` entry in the working directory was therefore
-// approved for `C:\cwd\UNC\server\share\x` while the child opened
-// `\\server\share\x`. canonicalizePath now folds that device form back to
-// `\\server\share\x` (or refuses a non-rooted remainder), so the share is
-// confined on its own authority; the body plants the decoy and asserts the
-// rejection.
+// The previously documented "Clean folds it to `\\?\C:\x`, then
+// canonicalizePath folds that to `C:\x`" behaviour now reaches no audit token:
+// the alias refusal fires first. It still governs direct canonicalizePath
+// callers (the `\/?/C:` case is pinned by TestCanonicalizePathDeviceForms),
+// and plain absolute tokens such as `C:\x` keep ordinary canonicalization.
 //
 // Ground truth: this test executes only on the windows-latest CI job (the
 // `windows` job in .github/workflows/test.yml runs the full `go test ./...`
-// suite there), and is never run on a Linux host - a Linux checkout only
+// suite there), and never runs on a Linux host - a Linux checkout only
 // compile-checks it with `GOOS=windows go vet` and `GOOS=windows go test -c`.
 // The Win32 resolution of these exotic spellings is taken from Go's
 // path/filepath and internal/filepathlite source plus Microsoft's Win32
@@ -522,44 +511,78 @@ func TestAuditWindowsMixedSeparatorDevicePrefix(t *testing.T) {
 		ReadRoots:      normalizeRoots([]string{ws}),
 	}
 
-	// Outside the read root. `\/?/C:\x` is unchanged from HEAD: isUNCVolume
-	// is false for the single-`\` spelling, so canonicalizePath folds it to
-	// `C:\x` and it is confined exactly like that plain path. `\\?/C:\x` is
-	// the double-`\` spelling the isUNCVolume gate newly classifies UNC; it
-	// is confined as an absolute device path and refused here because it sits
-	// outside every read root. (The literal `\\?\C:\x` never reaches this
-	// branch: checkPathAliasGlobal rejects the device namespace first.)
-	for _, tok := range []string{`\/?/C:\x`, `\\?/C:\x`, `C:\x`} {
-		err := AuditSystemCommandPaths(sb, "type", []string{tok}, ws)
-		if err == nil {
-			t.Fatalf("AuditSystemCommandPaths(%q): expected read-root confinement, got nil", tok)
-		}
-		if !strings.Contains(err.Error(), "outside the sandbox") {
-			t.Fatalf("AuditSystemCommandPaths(%q): want outside-sandbox confinement, got %v", tok, err)
-		}
+	// Each case pins exactly one reason so a spelling that drifts from one
+	// rejection class to the other fails instead of passing on any error.
+	cases := []struct {
+		name     string
+		tok      string
+		deviceNS bool // true: device-namespace refusal; false: read-root confinement
+	}{
+		// Mixed-separator device namespaces: the `\\?\` prefix with one
+		// separator swapped for "/". checkPathAliasGlobal refuses them
+		// outright, before any canonicalization or containment math.
+		{name: "double-backslash mixed device prefix", tok: `\\?/C:\x`, deviceNS: true},
+		{name: "single-backslash mixed device prefix", tok: `\/?/C:\x`, deviceNS: true},
+
+		// `\\/?/C:\x` is not a device namespace for this implementation: the
+		// separator in position 2 defeats the p[2]=='?'/'.' test, and
+		// filepath.VolumeName reports the UNC volume `\\/?`, so the token is
+		// Cleaned and confined as an absolute path outside every read root.
+		{name: "second-separator prefix is UNC-confined", tok: `\\/?/C:\x`},
+
+		// Ordinary absolute tokens outside the read roots stay confined by
+		// the read-root check, in both separator styles.
+		{name: "drive absolute outside root", tok: `C:\outside\x`},
+		{name: "forward-slash UNC share", tok: `//server/share/x`},
+		{name: "share-less forward-slash host", tok: `//host`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := AuditSystemCommandPaths(sb, "type", []string{tc.tok}, ws)
+			if err == nil {
+				t.Fatalf("AuditSystemCommandPaths(%q): expected rejection, got nil", tc.tok)
+			}
+			if tc.deviceNS {
+				if !strings.Contains(err.Error(), "device-namespace path with mixed separators") {
+					t.Fatalf("AuditSystemCommandPaths(%q): want device-namespace refusal, got %v", tc.tok, err)
+				}
+				if strings.Contains(err.Error(), "outside the sandbox") {
+					t.Fatalf("AuditSystemCommandPaths(%q): device namespace must be refused before read-root confinement, got %v", tc.tok, err)
+				}
+				return
+			}
+			if !strings.Contains(err.Error(), "outside the sandbox") {
+				t.Fatalf("AuditSystemCommandPaths(%q): want read-root confinement, got %v", tc.tok, err)
+			}
+			if strings.Contains(err.Error(), "device-namespace") {
+				t.Fatalf("AuditSystemCommandPaths(%q): expected read-root confinement, got a device-namespace refusal %v", tc.tok, err)
+			}
+		})
 	}
 
-	// Inside the read root: the single-`\` mixed prefix applied to the
-	// workspace names the same in-root path as the plain absolute spelling.
-	// Pin that at the canonicalization layer this file hardens: the audit's
-	// verdict for a device-shaped token also depends on how systemexec.go
-	// classifies it (device drive vs UNC), which is outside this test's
-	// surface; the `\\?/` spelling's audit verdict is asserted above.
+	// In-root control: the same mixed-separator device spelling applied to a
+	// path UNDER the read root is still refused as a device namespace. The
+	// alias layer runs before any containment/root math, so being in-root
+	// cannot launder the device prefix - there is no in-root exception. (The
+	// canonicalization-layer fold of this spelling, for direct
+	// canonicalizePath callers, is pinned by TestCanonicalizePathDeviceForms.)
 	inside := `\/?/` + ws
-	gotInside, err := canonicalizePath(inside, false)
-	if err != nil {
-		t.Fatalf("canonicalizePath(%q): %v", inside, err)
+	err := AuditSystemCommandPaths(sb, "type", []string{inside}, ws)
+	if err == nil {
+		t.Fatalf("AuditSystemCommandPaths(%q): in-root mixed device spelling must be rejected, got nil", inside)
 	}
-	if !within(ws, gotInside) {
-		t.Fatalf("canonicalizePath(%q) = %q, want a path under %q", inside, gotInside, ws)
+	if !strings.Contains(err.Error(), "device-namespace path with mixed separators") {
+		t.Fatalf("AuditSystemCommandPaths(%q): want device-namespace refusal, got %v", inside, err)
 	}
 
-	// Sibling device-UNC spelling: Clean folds it to
-	// `\\?\UNC\server\share\x`, whose prefix strip used to leave the
-	// relative `UNC\server\share\x` for os.Stat to resolve against the CWD.
-	// Plant that tree in the working directory and make it the process CWD,
-	// so the pre-fix code would have passed the audit by resolving the
-	// decoy inside the read root.
+	// Sibling device-UNC spelling: `\/?/UNC\server\share` is still a
+	// mixed-separator device namespace, so checkPathAliasGlobal now refuses it
+	// outright before canonicalizePath's UNC fold can run. The decoy tree
+	// below keeps the old premise honest: it exists under the read root and
+	// would have resolved in-root under the pre-fold CWD-relative remainder,
+	// yet the token is still refused - proving the refusal is the alias
+	// layer, not a resolution result. The fold itself (for direct
+	// canonicalizePath callers) stays pinned by TestCanonicalizePathDeviceForms.
 	uncDecoy := filepath.Join(ws, "UNC", "server", "share")
 	if err := os.MkdirAll(uncDecoy, 0o755); err != nil {
 		t.Fatal(err)
@@ -573,8 +596,11 @@ func TestAuditWindowsMixedSeparatorDevicePrefix(t *testing.T) {
 		if err == nil {
 			t.Fatalf("AuditSystemCommandPaths(%q): device-UNC spelling must be rejected, got nil", tok)
 		}
-		if !strings.Contains(err.Error(), "outside the sandbox") {
-			t.Fatalf("AuditSystemCommandPaths(%q): want outside-sandbox rejection, got %v", tok, err)
+		if !strings.Contains(err.Error(), "device-namespace path with mixed separators") {
+			t.Fatalf("AuditSystemCommandPaths(%q): want device-namespace refusal, got %v", tok, err)
+		}
+		if strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("AuditSystemCommandPaths(%q): device namespace must be refused before read-root confinement, got %v", tok, err)
 		}
 	}
 }
