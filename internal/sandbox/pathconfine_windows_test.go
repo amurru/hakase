@@ -1,5 +1,9 @@
 //go:build windows
 
+// Windows-only tests (//go:build windows): a Linux checkout compiles them
+// with `GOOS=windows go vet` and `GOOS=windows go test -c` but never runs
+// them; the `windows` job in .github/workflows/test.yml executes them on
+// windows-latest with the full `go test ./...` suite.
 package sandbox
 
 import (
@@ -60,9 +64,12 @@ func TestCheckPathAliasAliases(t *testing.T) {
 			t.Errorf("checkPathAlias(%q): error %q must name alias class %q", tc.in, err, tc.want)
 		}
 	}
-	// Benign forms pass: a forward-slash UNC share is an ordinary network
-	// path, not a device namespace.
-	for _, ok := range []string{`C:\ws\config.json`, `config.json`, `src\main.go`, `..\.env`, `//server/share`} {
+	// Benign forms pass the alias layer. A UNC share (`//server/share`) is
+	// not a device namespace, but it is NOT benign for the path audit:
+	// auditPathToken preserves the network authority and confines it like
+	// any absolute path, so only an explicit UNC read root admits it (see
+	// TestAuditWindowsUNCShareConfined in systemexec_windows_test.go).
+	for _, ok := range []string{`C:\ws\config.json`, `config.json`, `src\main.go`, `..\.env`, `C:\ws\sub\file`} {
 		if err := checkPathAlias(ok); err != nil {
 			t.Errorf("checkPathAlias(%q): unexpected rejection: %v", ok, err)
 		}

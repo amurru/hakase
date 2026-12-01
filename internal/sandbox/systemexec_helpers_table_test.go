@@ -399,11 +399,38 @@ func TestSkipCdPrefixesTable(t *testing.T) {
 		{name: "sudo cd beyond first", eff: []string{"sudo", "cd", "/hook"}, want: true},
 		{name: "bare cd first", eff: []string{"cd", "/hook"}, want: false},
 		{name: "path operand ignored", eff: []string{"/bin/cd", "/hook"}, want: false},
+		// F1: an assignment-only segment ("X=1") is consumed entirely by
+		// skipCdPrefixes, so the effective argv is empty. eff[1:] used to
+		// panic on the empty slice (BuildExecCommand("X=1")); nothing
+		// executes, so there is no cd.
+		{name: "empty effective argv", eff: nil, want: false},
+		{name: "assignment-only effective argv", eff: []string{}, want: false},
+		{name: "single token", eff: []string{"sudo"}, want: false},
 	}
 	for _, tc := range beyond {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := cdTokenBeyondFirst(tc.eff); got != tc.want {
 				t.Errorf("cdTokenBeyondFirst(%q) = %v, want %v", tc.eff, got, tc.want)
+			}
+		})
+	}
+
+	// F1 end to end: an assignment-only command ("X=1") is consumed
+	// entirely by skipCdPrefixes, so the effective argv is empty and the
+	// pre-gate must not panic on eff[1:]. Nothing executes, so the scan
+	// stays silent rather than reporting an unknown directory.
+	sb := &SandboxConfig{Mode: SandboxModePaths, WorkspaceRoots: []string{t.TempDir()}}
+	x1Cases := []struct {
+		name string
+		cmd  string
+	}{
+		{name: "assignment-only X=1", cmd: "X=1"},
+	}
+	for _, tc := range x1Cases {
+		t.Run(tc.name, func(t *testing.T) {
+			deny, ask := auditGitPreGate(tc.cmd, nil, "", nil, &execOptions{}, sb)
+			if deny != "" || ask != "" {
+				t.Errorf("auditGitPreGate(%q) = deny %q ask %q, want silent", tc.cmd, deny, ask)
 			}
 		})
 	}

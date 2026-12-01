@@ -125,6 +125,10 @@ func splitPathComponents(p string) []string {
 	})
 }
 
+// deviceUNCPrefix is the `UNC\` component that follows the `\\?\` Root Local
+// Device prefix in the device spelling of a UNC share (`\\?\UNC\server\share`).
+const deviceUNCPrefix = `UNC\`
+
 // canonicalizePath resolves p to its final on-disk form using
 // GetFinalPathNameByHandle. write selects the access mode used to open an
 // existing file target (a write probe must not be laundered through a
@@ -133,12 +137,31 @@ func splitPathComponents(p string) []string {
 // not-yet-existing paths the deepest existing ancestor is canonicalized and
 // the validated remainder appended. Best-effort: when nothing can be opened
 // the original string form is returned with the error.
+//
+// filepath.Abs can return a Root Local Device spelling (`\\?\...`) when a
+// mixed-separator token (e.g. `\/?/C:\x`) is folded by Clean's FromSlash pass
+// over the whole string, volume included. Such a path names an absolute target
+// without the Win32 normalization the rest of this pipeline assumes, so it is
+// folded back onto its plain spelling before the handle probe: a drive
+// (`\\?\C:\x` -> `C:\x`) or a UNC authority (`\\?\UNC\server\share\x` ->
+// `\\server\share\x`). Any other remainder is neither rooted nor
+// drive-qualified (e.g. the relative `UNC\server\share\x` left after a naive
+// prefix strip) and would be resolved against the process CWD by the os.Stat
+// probe below - the audit would then approve a directory-relative path while
+// the child opened a device/network target - so it is refused instead.
 func canonicalizePath(p string, write bool) (string, error) {
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return p, err
 	}
-	abs = filepath.Clean(strings.TrimPrefix(abs, `\\?\`))
+	if rest, ok := strings.CutPrefix(abs, `\\?\`); ok {
+		folded, ok := foldDeviceRemainder(rest)
+		if !ok {
+			return p, fmt.Errorf("cannot canonicalize %q: device-namespace remainder %q is not rooted or drive-qualified", p, rest)
+		}
+		abs = folded
+	}
+	abs = filepath.Clean(abs)
 
 	// Split into the deepest existing ancestor plus the missing remainder.
 	suffix := []string(nil)
@@ -169,6 +192,57 @@ func canonicalizePath(p string, write bool) (string, error) {
 		return final, nil
 	}
 	return filepath.Join(append([]string{final}, suffix...)...), nil
+}
+
+// isRootedOrDriveQualified reports whether p stays anchored after the `\\?\`
+// prefix is stripped: rooted (`\x`, resolved against the current drive) or
+// drive-qualified and rooted (`C:\x`). A bare drive (`C:`) or the
+// drive-relative `C:x` is neither, because the OS resolves it against the
+// per-drive CWD rather than the named base.
+func isRootedOrDriveQualified(p string) bool {
+	if strings.HasPrefix(p, `\`) {
+		return true
+	}
+	return len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
+}
+
+// foldDeviceRemainder maps the portion of a Root Local Device path after its
+// `\\?\` prefix back to a plain path: a UNC share (`UNC\server\share\x` ->
+// `\\server\share\x`, case-insensitively) or an already-anchored remainder
+// (`C:\x`, `\x`). It reports ok=false when the remainder is neither, i.e.
+// when resolving it would silently anchor it to the process CWD.
+func foldDeviceRemainder(rest string) (string, bool) {
+	if len(rest) > len(deviceUNCPrefix) && strings.EqualFold(rest[:len(deviceUNCPrefix)], deviceUNCPrefix) {
+		return `\\` + rest[len(deviceUNCPrefix):], true
+	}
+	if isRootedOrDriveQualified(rest) {
+		return rest, true
+	}
+	return "", false
+}
+
+// plainFinalPath maps a GetFinalPathNameByHandle result (VOLUME_NAME_DOS) to
+// the plain spelling the string enforcement layer compares. The call returns a
+// Root Local Device path, so a drive target keeps its drive qualifier
+// (`\\?\C:\x` -> `C:\x`) and a share keeps its network authority
+// (`\\?\UNC\server\share\x` -> `\\server\share\x`). The latter is the reason
+// this fold exists: a bare prefix strip leaves the RELATIVE
+// `UNC\server\share\x`, which every caller (ResolveScopedPath,
+// auditCandidatePaths, DeniedPath) would then resolve against the process CWD
+// and could reject an eligible listed share. A remainder that is neither
+// rooted nor drive-qualified (e.g. `Volume{...}` for a drive-letter-less
+// volume) is refused rather than returned as a relative path, so no caller can
+// mistake it for an on-disk authority.
+func plainFinalPath(final string) (string, error) {
+	rest, ok := strings.CutPrefix(final, `\\?\`)
+	if !ok {
+		return final, nil
+	}
+	folded, ok := foldDeviceRemainder(rest)
+	if !ok {
+		return "", fmt.Errorf("cannot canonicalize %q: device-namespace remainder %q is not rooted or drive-qualified", final, rest)
+	}
+	return folded, nil
 }
 
 // finalPathByHandle opens path and returns its final form. Access mode:
@@ -212,8 +286,9 @@ func finalPathByHandle(path string, write bool) (string, error) {
 		}
 		if n < uint32(len(buf)) {
 			// VOLUME_NAME_DOS returns a \\?\-prefixed path; the string
-			// enforcement layer compares plain paths.
-			return strings.TrimPrefix(windows.UTF16ToString(buf[:n]), `\\?\`), nil
+			// enforcement layer compares plain paths, and a device UNC
+			// result must fold back onto its network authority.
+			return plainFinalPath(windows.UTF16ToString(buf[:n]))
 		}
 	}
 }

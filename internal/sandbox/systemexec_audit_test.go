@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"amurru/hakase/internal/interfaces"
+	"amurru/hakase/internal/permissions"
 )
 
 // TestAuditSystemCommandPathsRelativeOperands verifies that relative
@@ -405,6 +408,19 @@ func TestGitWorkdirConfigAskReasonLinkedWorktree(t *testing.T) {
 		t.Fatalf("linked worktree with clean main config must stay silent, got %q", reason)
 	}
 
+	// K: with extensions.worktreeConfig enabled git reads the worktree's
+	// OWN <gitdir>/config.worktree, not the shared config's sibling. An
+	// evil key there must ask naming the file, and the clean sibling must
+	// stay silent.
+	mustWriteFile(t, filepath.Join(wtGitDir, "config.worktree"), "[core]\n\tpager = evil-pager\n")
+	if reason := gitWorkdirConfigAskReason(wt); !strings.Contains(reason, "config.worktree") {
+		t.Fatalf("linked worktree own gitdir config.worktree should ask naming the file, got %q", reason)
+	}
+	mustWriteFile(t, filepath.Join(wtGitDir, "config.worktree"), "[core]\n\tbare = false\n")
+	if reason := gitWorkdirConfigAskReason(wt); reason != "" {
+		t.Fatalf("clean own gitdir config.worktree must stay silent, got %q", reason)
+	}
+
 	// Missing commondir falls back to stripping /worktrees/<name>.
 	mustWriteFile(t, filepath.Join(mainGit, "config"), "[core]\n\tpager = evil-pager\n")
 	if err := os.Remove(filepath.Join(wtGitDir, "commondir")); err != nil {
@@ -623,6 +639,130 @@ func TestGitPreGateEnvTrampoline(t *testing.T) {
 	}
 }
 
+// TestGitPreGateGitAskAddedNotSatisfiedByGrant pins the G gitAskAdded
+// fail-closed rule: a pre-dispatch flow grant and the S22 preApproved
+// carried approval were both minted for the gate's own reason and never
+// evaluated the repository/env influence the pre-gate appends. A git
+// influence Ask must therefore reach the human even when one of those
+// approvals is pending, while a plain (no-influence) Ask still consumes a
+// matching flow grant. The grant is left in place on the suppressed path,
+// so the next identical call re-prompts the same way.
+func TestGitPreGateGitAskAddedNotSatisfiedByGrant(t *testing.T) {
+	clearAmbientGitEnv(t)
+	savedGate, savedAudit, savedApprove, savedExpiry := EvaluateCommandFunc, AuditCommandFunc, ApproveFunc, ApprovalExpiryFunc
+	t.Cleanup(func() {
+		EvaluateCommandFunc, AuditCommandFunc, ApproveFunc, ApprovalExpiryFunc = savedGate, savedAudit, savedApprove, savedExpiry
+	})
+	AuditCommandFunc = func(CommandAuditEntry) {}
+	ApprovalExpiryFunc = func() time.Duration { return time.Minute }
+
+	const labelVersion uint64 = 5
+	withFlowLabelFunc(t, func(context.Context) *permissions.SessionLabel {
+		return &permissions.SessionLabel{Trust: permissions.TrustSuspicious, Audience: permissions.AudienceInternal, Version: labelVersion}
+	})
+	replace := map[string]string{"PATH": "/usr/bin:/bin"}
+
+	gateAsk := GateDecision{Action: ActionAsk, Risk: RiskLow, Reason: "risk threshold"}
+	gateAllow := GateDecision{Action: ActionAllow, Risk: RiskLow}
+
+	cases := []struct {
+		name          string
+		gate          GateDecision
+		overlay       map[string]string
+		grant         bool
+		preApproved   bool
+		wantPrompts   int
+		wantReason    string
+		wantGrantLeft bool
+	}{
+		{
+			name:          "git-influence ask ignores flow grant",
+			gate:          gateAsk,
+			overlay:       map[string]string{"GIT_TRACE": "1"},
+			grant:         true,
+			wantPrompts:   1,
+			wantReason:    "GIT_TRACE",
+			wantGrantLeft: true,
+		},
+		{
+			name:        "git-influence ask ignores preapproved",
+			gate:        gateAsk,
+			overlay:     map[string]string{"GIT_TRACE": "1"},
+			preApproved: true,
+			wantPrompts: 1,
+			wantReason:  "GIT_TRACE",
+		},
+		{
+			name:          "plain ask satisfied by flow grant",
+			gate:          gateAsk,
+			grant:         true,
+			wantPrompts:   0,
+			wantGrantLeft: false,
+		},
+		{
+			name:        "plain ask without grant prompts",
+			gate:        gateAsk,
+			wantPrompts: 1,
+		},
+		{
+			name:          "env-only ask satisfied by flow grant",
+			gate:          gateAllow,
+			overlay:       map[string]string{"GIT_TRACE": "1"},
+			grant:         true,
+			wantPrompts:   0,
+			wantGrantLeft: false,
+		},
+		{
+			name:        "env-only ask without grant prompts",
+			gate:        gateAllow,
+			overlay:     map[string]string{"GIT_TRACE": "1"},
+			wantPrompts: 1,
+			wantReason:  "GIT_TRACE",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := "sess-git-ask-added-" + strings.ReplaceAll(tc.name, " ", "-")
+			var seen []string
+			EvaluateCommandFunc = func(*SandboxConfig, string, []string) GateDecision { return tc.gate }
+			ApproveFunc = func(_ context.Context, req interfaces.ApprovalRequest) (bool, error) {
+				seen = append(seen, req.Reason)
+				return true, nil
+			}
+			binding := permissions.FlowGrantBinding{
+				SessionID: sess, Tool: "system_exec",
+				ArgsHash:     permissions.FlowArgsHash("system_exec", "shell", permissions.ShellResources("git", []string{"status"})),
+				LabelVersion: labelVersion,
+			}
+			if tc.grant {
+				// A fresh approval mints the twin v1+v2 records; the gate
+				// drains both (S25).
+				permissions.GrantFlowBinding(binding)
+				permissions.GrantFlowBindingV2(binding)
+			}
+			opts := []ExecOption{ExecReplaceEnv(replace)}
+			if tc.preApproved {
+				opts = append(opts, ExecPreApproved("pip"))
+			}
+			if _, err := buildExecCommand(context.Background(), nil, sess, "git", []string{"status"}, t.TempDir(), tc.overlay, opts...); err != nil {
+				t.Fatalf("build should proceed after the prompt, got %v", err)
+			}
+			if len(seen) != tc.wantPrompts {
+				t.Fatalf("approval prompts = %d (%v), want %d", len(seen), seen, tc.wantPrompts)
+			}
+			if tc.wantReason != "" && !strings.Contains(seen[0], tc.wantReason) {
+				t.Errorf("prompt reason %q must name %q", seen[0], tc.wantReason)
+			}
+			if tc.grant {
+				if left := permissions.HasFlowGrantDual(binding); left != tc.wantGrantLeft {
+					t.Errorf("grant left pending = %v, want %v (a suppressed Git Ask must not drain it)", left, tc.wantGrantLeft)
+				}
+			}
+		})
+	}
+}
+
 // TestGitPreGateEnvSplitStringChdir pins the env -C/--chdir parity: a
 // -C/--chdir smuggled inside -S/--split-string steers the utility's
 // working directory exactly like a literal -C, so the pre-gate audits
@@ -744,6 +884,251 @@ func TestGitPreGateCdSegmentWorkdir(t *testing.T) {
 		if len(seen) != 0 {
 			t.Errorf("clean command %q must not prompt, got %v", cmd, seen)
 		}
+	}
+}
+
+// TestGitPreGateCdPipelineSeparators pins HIGH A (list-boundary shape): a
+// cd that the shell runs in a subshell never reaches the parent, so the
+// following git keeps the pre-cd (list-start) directory. The base directory
+// is a repo with an exec-capable core.fsmonitor, and the cd target is an
+// existing non-repo outside it: `cd <clean> | git status`, `cd <clean> &
+// git status`, and the AND-OR list variants `cd <clean> && true & git
+// status` and `{ cd <clean>; } & git status` used to audit <clean> (no
+// repo, green) while real shells ran git in the base directory, where
+// core.fsmonitor executes without an Ask. A cd reached only conditionally
+// (`false && cd <clean>; git status`) is equally unsafe. All fail closed to
+// Ask; `&&` into the clean target and the verified parent-affecting cd
+// shapes stay silent.
+//
+// The missing-target variants use a path under its own temp dir, outside
+// both the base repo and the clean target: an inside-base missing path
+// would walk up to base/.git/config and Ask regardless of the fallible-cd
+// guard, so it would not pin the default branch at all.
+func TestGitPreGateCdPipelineSeparators(t *testing.T) {
+	var seen []string
+	gitPreGateTestStubs(t, func() (bool, error) { return true, nil }, &seen)
+	replace := map[string]string{"PATH": "/usr/bin:/bin"}
+
+	base := t.TempDir()
+	mustMkdir(t, filepath.Join(base, ".git"))
+	mustWriteFile(t, filepath.Join(base, ".git", "config"), "[core]\n\tfsmonitor = evil-fsmonitor\n")
+	// The cd target lives outside the base repo so `cd <clean> && git
+	// status` really runs git where no repository is discovered.
+	clean := mustMkdir(t, filepath.Join(t.TempDir(), "clean"))
+	// A missing target outside both repos: the walk-up from its parent
+	// reaches no .git, so only the fallible-cd guard can make it Ask.
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	ask := []struct {
+		name string
+		cmd  string
+	}{
+		{"base repo discovery", "git status"},
+		{"cd existing pipe", "cd " + clean + " | git status"},
+		{"cd existing pipe-amp", "cd " + clean + " |& git status"},
+		{"cd existing background", "cd " + clean + " & git status"},
+		{"missing cd semicolon", "cd " + missing + "; git status"},
+		{"missing cd pipe", "cd " + missing + " | git status"},
+		{"missing cd background", "cd " + missing + " & git status"},
+		{"subshell cd or-chain", "(cd " + clean + ") || git status"},
+		{"unbalanced subshell", "(cd " + clean + " && git status"},
+		{"pipe cd and-chain", "true | cd " + clean + " && git status"},
+		// A cd that is a non-final element of a backgrounded AND-OR
+		// list never reaches the parent: POSIX backgrounds the whole
+		// list, not just the element before `&`.
+		{"backgrounded and-list", "cd " + clean + " && true & git status"},
+		{"backgrounded long and-list", "cd " + clean + " && true && true & git status"},
+		// A brace group backgrounded or piped is contained: the cd
+		// inside it never reaches the parent, and the lexer splits the
+		// group on its own semicolons so the operator is not adjacent
+		// to the cd segment.
+		{"backgrounded brace group", "{ cd " + clean + "; } & git status"},
+		{"piped brace group", "{ cd " + clean + "; } | git status"},
+		// A brace group whose first segment opens a balanced `(` or
+		// `$(` must still record the frame at the depth where the
+		// group opened, not after that paren: recording the later
+		// depth lost the frame when the paren popped, so the group's
+		// contained cd was audited and the base repo skipped.
+		{"brace group paren first", "{ ( true ); cd " + clean + "; } & git status"},
+		{"brace group paren first pipe", "{ ( true ); cd " + clean + "; } | git status"},
+		{"brace group substitution first", "{ echo $(date); cd " + clean + "; } | git status"},
+		{"brace group substitution first background", "{ echo $(date); cd " + clean + "; } & git status"},
+		// Nested braces with a balanced paren in the opening segment:
+		// both frames open at the outer depth, so both must close there.
+		{"nested brace group paren", "{ { ( true ); }; cd " + clean + "; } & git status"},
+		// The brace opener is only counted after the assignment skip,
+		// matching the cd classifier: the group is real, so its cd is
+		// contained by the following `&`.
+		{"assignment then brace group", "VAR=1 { cd " + clean + "; } & git status"},
+		// A cd guarded by a preceding && is conditional: the left
+		// operand may fail, so the cd may never run. The following `;`
+		// (or newline) alone would wrongly pass because the target
+		// exists.
+		{"conditional and cd semicolon", "false && cd " + clean + "; git status"},
+		{"conditional and cd newline", "false && cd " + clean + "\ngit status"},
+		{"conditional and cd trampoline", "sh -c 'false' && cd " + clean + "; git status"},
+	}
+	for _, tc := range ask {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+				t.Fatalf("approved cd shape %q should build, got %v", tc.cmd, err)
+			}
+			if len(seen) == 0 {
+				t.Fatalf("cd shape %q must prompt, got none", tc.cmd)
+			}
+		})
+	}
+
+	// The verified-target shapes stay accurate and silent: a cd that
+	// really runs in the parent (semicolon, &&, after a backgrounded
+	// command, or as part of a brace group that itself runs in the
+	// parent) audits the clean directory, outside any repo.
+	silent := []struct {
+		name string
+		cmd  string
+	}{
+		{"cd semicolon", "cd " + clean + "; git status"},
+		{"cd and-chain", "cd " + clean + " && git status"},
+		{"cd and-chain then semicolon", "cd " + clean + " && true; git status"},
+		{"background then cd", "true & cd " + clean + "; git status"},
+		{"cd then background", "cd " + clean + "; true & git status"},
+		{"brace group semicolon", "{ cd " + clean + "; }; git status"},
+		{"brace group and-chain", "{ cd " + clean + "; } && git status"},
+		// Brace-shaped arguments are not group delimiters: a parameter
+		// expansion and an awk program argument keep their own bytes.
+		{"parameter expansion argument", "cd " + clean + " && echo ${x:-}; git status"},
+		{"awk brace program argument", "cd " + clean + " && awk '{print}' /dev/null; git status"},
+	}
+	for _, tc := range silent {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+				t.Errorf("clean cd shape %q should build silently, got %v", tc.cmd, err)
+			}
+			if len(seen) != 0 {
+				t.Errorf("clean cd shape %q must not prompt, got %v", tc.cmd, seen)
+			}
+		})
+	}
+}
+
+// TestGitPreGateCdSubstitutionFailClosed pins MEDIUM 1 (two reports, one
+// root cause): an unquoted command substitution in a skipped assignment
+// prefix or in the cd segment itself is never modeled. Bash evaluates
+// `X=$(true) cd <evil>` as a substitution, then applies the assignment
+// and runs the cd in the SAME shell (the cd persists), and it runs
+// `x=$(cd <evil> && git status)` with git inside <evil>. The per-segment
+// depth/split model would instead scope the cd to the `$(...)`
+// pseudo-subshell (or swallow it with the assignment token) and audit the
+// clean base directory, so the approval the gate already raises on any
+// substitution would omit the repository influence. Fail closed instead.
+// The base is a clean directory and the target an exec-capable repo, so
+// an audit of the base stays green: a prompt proves the audit refused to
+// model the substitution rather than auditing the executed directory. A
+// plain assignment substitution with no cd (`x=$(date) git status`)
+// fails closed too: the gate already asks, so this adds the reason but
+// never a new prompt.
+func TestGitPreGateCdSubstitutionFailClosed(t *testing.T) {
+	var seen []string
+	gitPreGateTestStubs(t, func() (bool, error) { return true, nil }, &seen)
+	replace := map[string]string{"PATH": "/usr/bin:/bin"}
+
+	base := t.TempDir() // no repository in scope: auditing it stays green
+	evil := mustMkdir(t, filepath.Join(t.TempDir(), "evil"))
+	mustMkdir(t, filepath.Join(evil, ".git"))
+	mustWriteFile(t, filepath.Join(evil, ".git", "config"), "[core]\n\tfsmonitor = evil-fsmonitor\n")
+	clean := mustMkdir(t, filepath.Join(t.TempDir(), "clean"))
+
+	ask := []struct {
+		name       string
+		cmd        string
+		wantReason bool
+	}{
+		// Reported shapes: substitution in the skipped assignment
+		// prefix, and a substitution body carrying cd + git.
+		{"assignment substitution then cd", "X=$(true) cd " + evil + "; git status", true},
+		{"assignment backtick then cd", "X=`true` cd " + evil + "; git status", false},
+		{"substitution body cd and git", "x=$(cd " + evil + " && git status)", true},
+		{"backtick body cd and git", "x=`cd " + evil + " && git status`", true},
+		// An unassigned substitution body carrying cd + git already
+		// failed closed through the beyond-first cd net; keep it so.
+		{"substitution body outside assignment", "echo $(cd " + evil + " && git status)", true},
+		// A substitution in the cd segment itself.
+		{"substitution cd target", "cd $(echo " + evil + ") && git status", false},
+		{"quoted backtick cd target", "cd \"`echo " + evil + "`\" && git status", true},
+		// A plain assignment substitution with no cd still fails
+		// closed: the gate already asks, so no new prompt appears.
+		{"plain assignment substitution", "x=$(date) git status", true},
+		{"plain assignment backtick", "x=`date` git status", true},
+	}
+	for _, tc := range ask {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+				t.Fatalf("substitution cd shape %q should build after approval, got %v", tc.cmd, err)
+			}
+			if len(seen) == 0 {
+				t.Fatalf("substitution cd shape %q must prompt, got none", tc.cmd)
+			}
+			if tc.wantReason && !strings.Contains(seen[0], "unresolvable directory change") {
+				t.Errorf("substitution cd shape %q must carry the directory-uncertainty reason, got %v", tc.cmd, seen)
+			}
+		})
+	}
+
+	// Substitutions outside the assignment prefix and the cd segment are
+	// still modeled normally: the audit stays silent for a verified cd.
+	silent := []struct {
+		name string
+		cmd  string
+	}{
+		{"plain cd", "cd " + clean + " && git status"},
+		{"substitution outside prefix and cd", "echo $(date); cd " + clean + "; git status"},
+		{"substitution after cd", "cd " + clean + "; echo $(date); git status"},
+	}
+	for _, tc := range silent {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+				t.Errorf("clean substitution shape %q should build silently, got %v", tc.cmd, err)
+			}
+			if len(seen) != 0 {
+				t.Errorf("clean substitution shape %q must not prompt, got %v", tc.cmd, seen)
+			}
+		})
+	}
+}
+
+// TestCdBraceDelims pins the brace-delimiter model: only tokens that are
+// exactly "{" / "}" count, and counting happens on the post-prefix
+// tokens the cd classifier reads. A parameter expansion, a brace
+// expansion, and an awk/sed program argument are not group delimiters.
+func TestCdBraceDelims(t *testing.T) {
+	cases := []struct {
+		name   string
+		toks   []string
+		opens  int
+		closes int
+	}{
+		{"standalone open", []string{"{", "cd", "/x"}, 1, 0},
+		{"nested opens", []string{"{", "{", "true"}, 2, 0},
+		{"standalone close", []string{"}", "git", "status"}, 0, 1},
+		{"group close pair", []string{"}", "}"}, 0, 2},
+		{"empty", nil, 0, 0},
+		{"parameter expansion", []string{"${x:-}"}, 0, 0},
+		{"brace expansion operand", []string{"echo", "{a,b}"}, 0, 0},
+		{"awk program argument", []string{"awk", "{print}", "f"}, 0, 0},
+		{"sed program argument leading", []string{"{print}", "f"}, 0, 0},
+		{"brace expansion leading", []string{"{a,b}"}, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opens, closes := cdBraceDelims(tc.toks)
+			if opens != tc.opens || closes != tc.closes {
+				t.Errorf("cdBraceDelims(%q) = (%d, %d), want (%d, %d)", tc.toks, opens, closes, tc.opens, tc.closes)
+			}
+		})
 	}
 }
 
@@ -1033,6 +1418,95 @@ func TestGitWorkdirHooksAsk(t *testing.T) {
 	}
 }
 
+// TestGitWorkdirHooksLinkedWorktree pins M: a linked worktree resolves
+// hooks through its commondir to the shared hooks directory, which the
+// old .git/hooks-only audit never inspected. A hook there must ask; with
+// the common directory clean, the per-worktree <gitdir>/hooks fallback
+// must also ask; and with both clean the audit stays silent.
+func TestGitWorkdirHooksLinkedWorktree(t *testing.T) {
+	tmp := t.TempDir()
+	main := mustMkdir(t, filepath.Join(tmp, "main"))
+	mainGit := mustMkdir(t, filepath.Join(main, ".git"))
+	commonHooks := mustMkdir(t, filepath.Join(mainGit, "hooks"))
+	mustWriteFile(t, filepath.Join(mainGit, "config"), "[core]\n\trepositoryformatversion = 0\n")
+	// Faithful linked-worktree layout: the .git file points at the
+	// per-worktree gitdir under the main repository, whose commondir
+	// names the shared .git directory.
+	wtGitDir := mustMkdir(t, filepath.Join(mainGit, "worktrees", "wt1"))
+	mustWriteFile(t, filepath.Join(wtGitDir, "commondir"), "../..\n")
+	mustWriteFile(t, filepath.Join(wtGitDir, "gitdir"), filepath.Join(tmp, "wt1", ".git")+"\n")
+	wt := mustMkdir(t, filepath.Join(tmp, "wt1"))
+	mustWriteFile(t, filepath.Join(wt, ".git"), "gitdir: "+wtGitDir+"\n")
+
+	commonHook := filepath.Join(commonHooks, "pre-commit")
+	mustWriteFile(t, commonHook, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(commonHook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if reason := gitWorkdirHooksAskReason(wt); !strings.Contains(reason, "requires user approval") {
+		t.Fatalf("common-dir hook reached through commondir must ask, got %q", reason)
+	}
+
+	// Clean common hooks fall through to the per-worktree gitdir/hooks
+	// fallback rather than returning clean immediately.
+	if err := os.Remove(commonHook); err != nil {
+		t.Fatal(err)
+	}
+	if reason := gitWorkdirHooksAskReason(wt); reason != "" {
+		t.Fatalf("clean common hooks must stay silent, got %q", reason)
+	}
+	wtHooks := mustMkdir(t, filepath.Join(wtGitDir, "hooks"))
+	wtHook := filepath.Join(wtHooks, "pre-commit")
+	mustWriteFile(t, wtHook, "#!/bin/sh\nexit 0\n")
+	if err := os.Chmod(wtHook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if reason := gitWorkdirHooksAskReason(wt); !strings.Contains(reason, "requires user approval") {
+		t.Fatalf("per-worktree gitdir fallback hook must ask, got %q", reason)
+	}
+
+	// Both locations clean -> silent.
+	if err := os.Remove(wtHook); err != nil {
+		t.Fatal(err)
+	}
+	if reason := gitWorkdirHooksAskReason(wt); reason != "" {
+		t.Fatalf("clean common and per-worktree hooks must stay silent, got %q", reason)
+	}
+}
+
+// TestGitWorkdirWalkExhaustionAsks pins L: both repository-discovery
+// walks fail closed when they exhaust the 32-level budget before reaching
+// the filesystem root, because a repository above the budget cannot be
+// ruled out. A directory whose walk reaches the root inside the budget
+// stays green.
+func TestGitWorkdirWalkExhaustionAsks(t *testing.T) {
+	base := t.TempDir()
+	deep := mustMkdir(t, filepath.Join(base, "deep"))
+	for i := 0; i < 40; i++ {
+		deep = mustMkdir(t, filepath.Join(deep, fmt.Sprintf("d%02d", i)))
+	}
+
+	walks := []struct {
+		name string
+		fn   func(string) string
+	}{
+		{"config", gitWorkdirConfigAskReason},
+		{"hooks", gitWorkdirHooksAskReason},
+	}
+	for _, w := range walks {
+		t.Run(w.name+" exhausted", func(t *testing.T) {
+			if reason := w.fn(deep); !strings.Contains(reason, "32 directory levels") {
+				t.Fatalf(">32-level walk with no repo must ask, got %q", reason)
+			}
+		})
+		t.Run(w.name+" inside budget", func(t *testing.T) {
+			if reason := w.fn(base); reason != "" {
+				t.Fatalf("walk reaching root inside the budget must stay silent, got %q", reason)
+			}
+		})
+	}
+}
+
 // TestAuditProseFreeTextGreen pins SE-2 scope: quoted free-text operands
 // (commit messages, grep patterns, echo text) are never re-split, so
 // benign prose carrying spaces or slashes stays green. Only -S values
@@ -1069,10 +1543,16 @@ func TestAuditProseFreeTextGreen(t *testing.T) {
 // TestAuditProseOperatorPieces pins the split rule for operator-bearing
 // tokens: a whitespace-free token is a real attached-redirect shape and
 // audits as a path (read-root confinement included), while a
-// whitespace-carrying token is quoted free text, so its pieces still get
-// deny-root/denied-basename checks but skip the read-root confinement. That
-// keeps a benign commit message like "fix a && /opt + echo" green without
-// weakening a denied path or an attached redirect.
+// whitespace-carrying SHELL-FORM token is quoted free text, so its pieces
+// still get deny-root/denied-basename checks but skip the read-root
+// confinement. That keeps a benign commit message like "fix a && /opt +
+// echo" green without weakening a denied path or an attached redirect.
+//
+// Explicit-argv tokens never take the prose exemption (HIGH O): they are
+// literal operands, and a child shell/carrier re-lexes them as code, so
+// `sh -c "/opt/outside/secret & echo"` must keep full confinement. The
+// fail-closed cost is that an explicit `git commit -m "fix a && /opt +
+// echo"` also rejects; the shell form above stays green.
 func TestAuditProseOperatorPieces(t *testing.T) {
 	sb := &SandboxConfig{
 		Mode:           SandboxModePaths,
@@ -1086,7 +1566,6 @@ func TestAuditProseOperatorPieces(t *testing.T) {
 		args    []string
 	}{
 		{name: "shell commit prose", command: `git commit -m "fix a && /opt + echo"`},
-		{name: "explicit commit prose", command: "git", args: []string{"commit", "-m", "fix a && /opt + echo"}},
 		{name: "shell prose with redirect word", command: `git commit -m "see /opt > notes"`},
 	}
 	for _, tc := range green {
@@ -1100,16 +1579,21 @@ func TestAuditProseOperatorPieces(t *testing.T) {
 	deny := []struct {
 		name    string
 		command string
+		args    []string
 	}{
 		// Prose pieces still hit the deny root even without scope math.
 		{name: "prose denied root", command: `git commit -m "fix a && /home/user/.ssh/id_rsa"`},
 		// Whitespace-free attached redirects keep full path auditing.
 		{name: "attached denied root", command: `cat</home/user/.ssh/id_rsa`},
 		{name: "attached outside scope", command: `cat</opt/outside`},
+		// HIGH O: an explicit-argv token with whitespace and an operator
+		// is an operand, never prose; the child re-lexes it as code.
+		{name: "explicit whitespace operator", command: "sh", args: []string{"-c", "/opt/outside/secret & echo"}},
+		{name: "explicit commit prose fail-closed", command: "git", args: []string{"commit", "-m", "fix a && /opt + echo"}},
 	}
 	for _, tc := range deny {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := AuditSystemCommandPaths(sb, tc.command, nil, ""); err == nil {
+			if err := AuditSystemCommandPaths(sb, tc.command, tc.args, ""); err == nil {
 				t.Fatalf("attached/prose denied path must be rejected, got nil")
 			}
 		})

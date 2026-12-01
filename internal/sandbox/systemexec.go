@@ -447,6 +447,15 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 	// clear a benign case. Runs before the decision switch so Deny
 	// short-circuits exactly like a gate deny and Ask flows through the
 	// normal approval path below.
+	// gitAskAdded records that the pre-gate appended Git influence to an
+	// already-asking gate decision (env overlay, repository config,
+	// hooks, or a workdir override). A pre-dispatch flow grant was minted
+	// for the gate's reason alone and never evaluated that influence, so
+	// it must not silently satisfy the combined Ask: the human has to
+	// see the Git reason before execution. The Allow -> Ask conversion
+	// below is not flagged: the pre-dispatch gate allowed that call, so
+	// no grant exists to hide the appended reason.
+	gitAskAdded := false
 	if gitDeny, gitAsk := auditGitPreGate(command, args, workingDir, env, bo, sb); gitDeny != "" {
 		AuditCommandFunc(CommandAuditEntry{
 			Timestamp:   time.Now(),
@@ -472,6 +481,7 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 			// carry that reason into the approval prompt so the
 			// human reviews the full influence. Deny precedence
 			// is unchanged (deny never reaches this branch).
+			gitAskAdded = true
 			if decision.Reason == "" {
 				decision.Reason = gitAsk
 			} else {
@@ -519,9 +529,13 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 		}
 		// S9/H1: a flow Ask already approved at the ADK pre-dispatch
 		// carries its one-shot grant - consume it and skip a second
-		// prompt (the approval covers exactly this call).
+		// prompt (the approval covers exactly this call). A Git-influence
+		// Ask the grant never covered (gitAskAdded) skips consumption:
+		// the combined reason must reach the human, so fall through to
+		// the prompt below. The grant is left in place (not drained) so
+		// the next identical call re-prompts the same way.
 		flowApproved := false
-		{
+		if !gitAskAdded {
 			var lv uint64
 			if flowLabel != nil {
 				lv = flowLabel.Version
@@ -544,7 +558,7 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 				})
 			}
 		}
-		if !flowApproved && bo.preApproved && decision.Risk != RiskUnknown &&
+		if !flowApproved && !gitAskAdded && bo.preApproved && decision.Risk != RiskUnknown &&
 			decision.PolicyRule == nil && !strings.Contains(decision.Reason, "by permissions policy") {
 			// S22: a narrower gate already collected human approval for
 			// this exact call (S18 pip: name-shape + allowlist +
@@ -553,6 +567,8 @@ func buildExecCommand(ctx context.Context, sb *SandboxConfig, sessionID string, 
 			// asks still prompt (unknown-sink fail-closed), and
 			// permissions-policy / flow asks fall through to the prompt
 			// below - a pip approval never overrides those verdicts.
+			// A Git-influence Ask (gitAskAdded) also prompts: the
+			// carried approval predates the repository/env influence.
 			flowApproved = true
 			gateApproved = true
 			AuditCommandFunc(CommandAuditEntry{
@@ -2126,11 +2142,11 @@ func expandCdOperand(target string, lookupEnv func(string) (string, bool)) (stri
 // closed instead.
 var cdWrapperPrefixes = map[string]bool{"command": true, "builtin": true, "exec": true}
 
-// skipCdPrefixes skips leading VAR=val assignments and command/builtin/
-// exec delegation wrappers to reach the first operand of a shell
-// segment for cd/pushd/popd classification. Reuses isEnvAssignToken so
-// `VAR=1 cd /hook` tracks exactly like `cd /hook`.
-func skipCdPrefixes(toks []string) []string {
+// cdPrefixLen returns the length of the leading VAR=val assignment and
+// command/builtin/exec delegation prefix of a shell segment. Shared by
+// skipCdPrefixes and cdPrefixHasSubstitution so both agree on exactly
+// which tokens the classifier drops.
+func cdPrefixLen(toks []string) int {
 	i := 0
 	for i < len(toks) {
 		if isEnvAssignToken(toks[i]) {
@@ -2143,7 +2159,71 @@ func skipCdPrefixes(toks []string) []string {
 		}
 		break
 	}
-	return toks[i:]
+	return i
+}
+
+// skipCdPrefixes skips leading VAR=val assignments and command/builtin/
+// exec delegation wrappers to reach the first operand of a shell
+// segment for cd/pushd/popd classification. Reuses isEnvAssignToken so
+// `VAR=1 cd /hook` tracks exactly like `cd /hook`.
+func skipCdPrefixes(toks []string) []string {
+	return toks[cdPrefixLen(toks):]
+}
+
+// cdTokenHasSubstitution reports whether tok carries a command
+// substitution opener (`$(`) or a backtick. SplitCommandTokens strips
+// quote characters before the audit sees a token, so a quoted payload
+// is indistinguishable here; that is deliberate. The gate escalates
+// every substitution on a shell-form line (detectShellTricks), so
+// charging the token only appends the directory-uncertainty reason to
+// an approval the gate already requires - it never adds a prompt - and
+// erring toward review keeps an escaped or otherwise unmodelable opener
+// inside the approval too.
+func cdTokenHasSubstitution(tok string) bool {
+	return strings.Contains(tok, "$(") || strings.Contains(tok, "`")
+}
+
+// cdTokensHaveSubstitution reports whether any token carries an
+// unmodelable command substitution (see cdTokenHasSubstitution).
+func cdTokensHaveSubstitution(toks []string) bool {
+	for _, tok := range toks {
+		if cdTokenHasSubstitution(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// cdPrefixHasSubstitution reports whether the assignment/wrapper prefix
+// skipCdPrefixes consumes carries a command substitution
+// (`X=$(true) cd /evil`, `X=`true` cd /evil`). Bash runs the
+// substitution in a subshell and then applies the assignment to the
+// following command in the SAME shell, so the cd persists in the parent:
+// the segment depth model would scope that cd to a `$(...)` pseudo-
+// subshell and pop it, auditing the base directory while the shell runs
+// git in the cd target. The body is never modeled: the caller fails
+// closed instead (the gate already asks on the substitution, so the
+// approval simply carries the directory-uncertainty reason).
+func cdPrefixHasSubstitution(toks []string) bool {
+	return cdTokensHaveSubstitution(toks[:cdPrefixLen(toks)])
+}
+
+// cdBraceDelims counts leading standalone `{`/`}` brace-group delimiters
+// in a segment's post-prefix tokens. Counting after the assignment/
+// wrapper skip matches the lexer: stripCdGroupOpeners/skipCdPrefixes
+// classify `VAR=1 { cd /x` as a cd, so the brace model must open the
+// frame there too. Only a token that is exactly "{" or "}" counts: a
+// parameter expansion (`${x:-}`), a brace expansion, or an awk/sed
+// program argument (`{print}`, `{ print }` keeps its quotes stripped but
+// stays one token) is not a group delimiter.
+func cdBraceDelims(toks []string) (opens, closes int) {
+	for opens < len(toks) && toks[opens] == "{" {
+		opens++
+	}
+	for closes < len(toks) && toks[closes] == "}" {
+		closes++
+	}
+	return opens, closes
 }
 
 // isCdCommand reports whether tok names the cd/pushd/popd family for the
@@ -2165,6 +2245,13 @@ func isCdCommand(tok string) bool {
 // a guessed directory. Tokens containing a slash are excluded (a path
 // operand like /bin/cd never executes as the cd builtin).
 func cdTokenBeyondFirst(eff []string) bool {
+	// An assignment-only segment ("X=1") is consumed entirely by
+	// skipCdPrefixes, leaving no token to classify: nothing executes,
+	// so there is no cd beyond the first operand (and eff[1:] would
+	// panic on the empty slice).
+	if len(eff) < 2 {
+		return false
+	}
 	for _, tok := range eff[1:] {
 		if strings.Contains(tok, "/") {
 			continue
@@ -2368,16 +2455,33 @@ func resolveCdTarget(cur string, toks []string, lookupEnv func(string) (string, 
 	return shellClean(filepath.Join(cur, expanded)), true
 }
 
+// cdTargetIsDir reports whether path names an existing directory: the
+// cheap verification that a replayed cd (from a chain whose following
+// segment runs regardless of its result) would actually succeed. Any
+// stat error - missing, permission, or a non-directory - reports false,
+// so the caller fails closed rather than assuming the cd happened.
+func cdTargetIsDir(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
 // childEnvMap renders the effective child environment (ambient or
 // replace set plus the per-call overlay, scrubbed exactly like the
 // spawned process receives it) as a lookup map for cd-operand
 // expansion. Building it from buildEnvList keeps expansion honest: a
 // variable the scrub removes resolves the same way for `cd $VAR` as it
-// does for the child.
-func childEnvMap(env map[string]string, bo *execOptions) map[string]string {
+// does for the child. On Windows the map folds names to upper case and
+// keeps the later entry, matching os/exec's case-insensitive, last-wins
+// environment resolution; on Unix keys stay byte-exact and the first
+// entry wins, preserving the previous behavior.
+func childEnvMap(env map[string]string, bo *execOptions, caseInsensitive bool) map[string]string {
 	m := make(map[string]string)
 	for _, kv := range buildEnvList(env, bo) {
 		if k, v, ok := strings.Cut(kv, "="); ok {
+			if caseInsensitive {
+				m[strings.ToUpper(k)] = v
+				continue
+			}
 			if _, dup := m[k]; !dup {
 				m[k] = v
 			}
@@ -2494,23 +2598,18 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 	// environment (overlay over ambient/replace, scrubbed exactly like
 	// the spawned process receives it), so a variable the scrub removes
 	// resolves the same way for `cd $VAR` as it does for the child.
-	// The lookup folds case on Windows, matching the scrub.
+	// The lookup folds case on Windows, matching the scrub and the
+	// case-folded, last-wins map childEnvMap builds there.
 	var childEnv map[string]string
 	lookupEnv := func(key string) (string, bool) {
 		if childEnv == nil {
-			childEnv = childEnvMap(env, bo)
-		}
-		if v, ok := childEnv[key]; ok {
-			return v, true
+			childEnv = childEnvMap(env, bo, caseInsensitive)
 		}
 		if caseInsensitive {
-			for k, v := range childEnv {
-				if strings.EqualFold(k, key) {
-					return v, true
-				}
-			}
+			key = strings.ToUpper(key)
 		}
-		return "", false
+		v, ok := childEnv[key]
+		return v, ok
 	}
 	// Git-led segments with their effective (env-unwrapped) argv and the
 	// directory each runs in, in segment order: the explicit form is one
@@ -2523,15 +2622,20 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 	// tracked per segment: a cd inside (...) updates only the
 	// subshell-scoped directory (so `(cd /clean) && git status` audits
 	// the base directory), while a cd inside {...} persists exactly
-	// like a bare cd. A || around a tracked cd leaves the directory
-	// uncertain (the cd may have failed or run conditionally) and fails
-	// closed too. env(1) -C/--chdir operands steer the utility's
-	// directory and are resolved inline like a tracked cd. Assignments
-	// preserved through -S splices ride along in gitAssigns for the deny
-	// scan below. An unresolvable directory change (`cd -`,
-	// `pushd`/`popd`, an unknown $VAR, `~user`, a missing/unresolvable
-	// env -C operand) sets cdUnknown/envTrampolineUnknown and fails
-	// closed to approval below rather than auditing a guessed directory.
+	// like a bare cd unless the group itself is backgrounded or piped.
+	// The directory at the start of each AND-OR list is tracked too:
+	// `&` backgrounds the whole list, so a cd that is not its final
+	// element never reaches the parent and the following segment audits
+	// the list-start directory. A conditional cd (`x || cd /hook`,
+	// `x && cd /hook`) and an operator after a fallible cd leave the
+	// directory uncertain and fail closed. env(1) -C/--chdir operands
+	// steer the utility's directory and are resolved inline like a
+	// tracked cd. Assignments preserved through -S splices ride along in
+	// gitAssigns for the deny scan below. An unresolvable directory
+	// change (`cd -`, `pushd`/`popd`, an unknown $VAR, `~user`, a
+	// missing/unresolvable env -C operand) sets
+	// cdUnknown/envTrampolineUnknown and fails closed to approval below
+	// rather than auditing a guessed directory.
 	var gitAssigns [][]string
 	var gitDirs []string
 	cur := baseDir
@@ -2570,12 +2674,77 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 	} else {
 		depthStack := []string{cur}
 		cdSeen := []bool{false}
-		for _, sv := range splitShellSegmentsWithSeps(command) {
+		// Per subshell depth, the directory at the start of the current
+		// AND-OR list and whether a tracked cd ran anywhere in it. A
+		// `&` backgrounds the whole AND-OR list, so a cd that is not
+		// the list's last element never reaches the parent either:
+		// `cd <clean> && true & git status` runs git in the list-start
+		// directory. `;` and newlines start a fresh list; `&&`/`||`
+		// keep the current one.
+		listDir := []string{cur}
+		listCdSeen := []bool{false}
+		// Brace groups execute in the same shell, so a cd inside one
+		// persists through `;`/`&&` but is contained by a following `&`
+		// or `|` (the whole group then runs in a subshell). Each frame
+		// restores the outer list scope on `}`, and a just-closed group
+		// that changed directory is remembered so the next separator can
+		// contain it.
+		type braceFrame struct {
+			depth      int
+			listDir    string
+			listCdSeen bool
+			dirAtOpen  string
+		}
+		var braceStack []braceFrame
+		groupClosed := false
+		groupDepth := -1
+		segs := splitShellSegmentsWithSeps(command)
+		for idx, sv := range segs {
 			seg := sv.text
+			// Account for the operator preceding this segment at the
+			// depth where it appears (before any parens the segment
+			// itself opens).
+			sepTop := len(depthStack) - 1
+			switch sv.sep {
+			case ";", "\n", "\r":
+				listDir[sepTop] = depthStack[sepTop]
+				listCdSeen[sepTop] = false
+				groupClosed = false
+			case "&":
+				// POSIX backgrounds the whole AND-OR list ending at
+				// this `&`: a cd anywhere in it (including inside a
+				// brace group) ran in a subshell. Restore the
+				// list-start directory; an unknown start fails closed.
+				if listCdSeen[sepTop] {
+					if listDir[sepTop] == "" {
+						cdUnknown = true
+					} else {
+						depthStack[sepTop] = listDir[sepTop]
+					}
+				}
+				listDir[sepTop] = depthStack[sepTop]
+				listCdSeen[sepTop] = false
+				groupClosed = false
+			case "|", "|&":
+				// A just-closed brace group that changed directory was
+				// a pipeline element, so its change never reaches the
+				// parent. Fail closed rather than replaying a guessed
+				// directory for the surrounding list.
+				if groupClosed && groupDepth == sepTop {
+					cdUnknown = true
+				}
+				groupClosed = false
+			default:
+				// "" (first segment), "&&", "||": the current AND-OR
+				// list continues.
+				groupClosed = false
+			}
 			opens, closes := countSubshellParens(seg)
 			for k := 0; k < opens; k++ {
 				depthStack = append(depthStack, depthStack[len(depthStack)-1])
 				cdSeen = append(cdSeen, false)
+				listDir = append(listDir, depthStack[len(depthStack)-1])
+				listCdSeen = append(listCdSeen, false)
 			}
 			top := len(depthStack) - 1
 			// An unbalanced closer (more ) than open depth) cannot
@@ -2586,6 +2755,8 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 				for k := 0; k < closes && len(depthStack) > 1; k++ {
 					depthStack = depthStack[:len(depthStack)-1]
 					cdSeen = cdSeen[:len(cdSeen)-1]
+					listDir = listDir[:len(listDir)-1]
+					listCdSeen = listCdSeen[:len(listCdSeen)-1]
 				}
 			}
 			if unbalanced {
@@ -2595,6 +2766,76 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 			if len(toks) == 0 {
 				pop()
 				continue
+			}
+			// Compute the effective (prefix-skipped) tokens once: the
+			// brace model and the cd classifier read the same stream.
+			eff := skipCdPrefixes(toks)
+			// An assignment prefix carrying a command substitution
+			// (`X=$(true) cd /evil`, `X=`true` cd /evil`) applies to the
+			// following command in the SAME shell: bash runs the
+			// substitution in a subshell, then the cd in the parent, so
+			// the cd persists and the git segment runs in its target. The
+			// per-segment depth model would scope the cd to the `$(...)`
+			// pseudo-subshell and pop it, auditing the base directory
+			// while the shell runs elsewhere. Do not model the body: fail
+			// closed. The gate already asks on every substitution, so this
+			// only attaches the directory-uncertainty reason to that
+			// approval; it never adds a prompt.
+			if cdPrefixHasSubstitution(toks) {
+				cdUnknown = true
+			}
+			// A segment that starts with a standalone `{` opens a brace
+			// group in the same shell: save the outer list scope and
+			// start a fresh inner one before classifying the group's
+			// first command. A segment that starts with `}` closes it
+			// after the command below. Count after the assignment/
+			// wrapper skip so `VAR=1 { cd /x` opens like `{ cd /x`; only
+			// a token that is exactly "{" or "}" counts, so a brace in an
+			// argument, a quoted literal, a brace expansion, or `${VAR}`
+			// is not a group delimiter and must not reset the list scope.
+			//
+			// The frame is recorded at sepTop (the depth before this
+			// segment's own parens) because a brace opens where the
+			// segment starts: `{ ( true )` opens at the outer depth even
+			// though the segment then pushes a level for the balanced
+			// `(`. Recording the post-paren depth lost the frame when
+			// that paren popped, so groupClosed was never set and the
+			// outer list scope was never restored - a following `&`/`|`
+			// then audited the contained cd target while the shell ran git
+			// in the list-start directory.
+			braceOpens, braceCloses := cdBraceDelims(eff)
+			for k := 0; k < braceOpens; k++ {
+				braceStack = append(braceStack, braceFrame{
+					depth:      sepTop,
+					listDir:    listDir[sepTop],
+					listCdSeen: listCdSeen[sepTop],
+					dirAtOpen:  depthStack[sepTop],
+				})
+				listDir[sepTop] = depthStack[sepTop]
+				listCdSeen[sepTop] = false
+			}
+			closeBraces := func() {
+				for k := 0; k < braceCloses && len(braceStack) > 0; k++ {
+					f := braceStack[len(braceStack)-1]
+					braceStack = braceStack[:len(braceStack)-1]
+					d := f.depth
+					if d >= len(depthStack) {
+						// The recorded depth no longer exists: the
+						// close cannot be replayed, so the directory
+						// is unknown. Fail closed instead of silently
+						// dropping the group and auditing the base as
+						// if the group never changed directory.
+						cdUnknown = true
+						continue
+					}
+					changed := depthStack[d] != f.dirAtOpen
+					listDir[d] = f.listDir
+					listCdSeen[d] = f.listCdSeen || changed
+					if changed {
+						groupClosed = true
+						groupDepth = d
+					}
+				}
 			}
 			// env -C/--chdir on any segment steers that segment's
 			// utility even without git: record it here so a
@@ -2618,24 +2859,78 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 			// subshell-scoped directory (so `(cd /clean) && git`
 			// audits the base), while a cd inside {...} (no
 			// parens) persists exactly like a bare cd.
-			eff := skipCdPrefixes(toks)
 			stripped, _ := stripCdGroupOpeners(eff)
 			stripped = skipCdPrefixes(stripped)
 			if len(stripped) > 0 && isCdCommand(stripped[0]) {
-				// A || around the cd leaves the directory
-				// uncertain: `cd /hook || git` runs git in
-				// the pre-cd directory, and `x || cd /hook`
-				// runs the cd conditionally.
-				if sv.sep == "||" {
+				// A substitution in the cd segment itself (`cd $(...)`,
+				// `cd `...``) means the target cannot be modeled: the
+				// shell evaluates it in a subshell and may change the
+				// directory to any path. Fail closed rather than
+				// auditing a guessed directory (the gate already asks on
+				// the substitution, so the approval carries the reason).
+				if cdTokensHaveSubstitution(stripped) {
+					cdUnknown = true
+				}
+
+				// sv.sep is the operator PRECEDING the cd, so it
+				// decides whether the cd ran unconditionally. `||`
+				// (`x || cd /hook`) and `&&` (`x && cd /hook`) both
+				// run it conditionally: the left operand may have
+				// failed, so the cd may never run and the next
+				// segment then sees the pre-cd directory. A pipeline
+				// before the cd (`x | cd /hook`, `x |& cd /hook`)
+				// runs it in a subshell, so its directory change
+				// never reaches the parent either. (`&` before the
+				// cd is a plain sequential boundary: `x & cd /hook`
+				// changes the parent directory like `;`.) The
+				// opposite direction (`cd /hook || git`) is decided
+				// by the following operator: the default branch plus
+				// the target-existence check below fail closed when
+				// the cd may have failed.
+				if sv.sep == "||" || sv.sep == "&&" || sv.sep == "|" || sv.sep == "|&" {
 					cdUnknown = true
 				}
 				next, ok := resolveCdTarget(depthStack[top], stripped, lookupEnv)
 				if !ok {
 					cdUnknown = true
 				} else {
+					// A cd is fallible: with any following operator but
+					// && the next segment runs even when the cd fails, and
+					// it then runs in the pre-cd directory. Replaying the
+					// cd as successful would audit a directory git never
+					// runs in while skipping the real one (`cd /missing;
+					// git status` audits /missing but git runs in the base
+					// directory). If the target is not a verified existing
+					// directory the replay cannot assume success, so fail
+					// closed to approval. With && a failed cd skips the
+					// next segment entirely, so the target stays the single
+					// audited directory.
+					//
+					// A pipeline or background separator after the cd
+					// (`cd /clean | git`, `cd /clean |& git`,
+					// `cd /clean & git`) runs each element in its own
+					// subshell: the following segment keeps the pre-cd
+					// directory, so replaying the cd as the next segment's
+					// directory is wrong. Fail closed instead of auditing a
+					// directory git never runs in. This is safe regardless
+					// of whether the target exists: `cd <existing clean> |
+					// git status` still runs git in the base directory.
+					if idx+1 < len(segs) {
+						switch segs[idx+1].sep {
+						case "|", "|&", "&":
+							cdUnknown = true
+						case "&&":
+						default:
+							if depthStack[top] == "" || !cdTargetIsDir(next) {
+								cdUnknown = true
+							}
+						}
+					}
 					depthStack[top] = next
 					cdSeen[top] = true
+					listCdSeen[top] = true
 				}
+				closeBraces()
 				pop()
 				continue
 			}
@@ -2662,6 +2957,7 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 				envTrampolineUnknown = true
 			}
 			if !found {
+				closeBraces()
 				pop()
 				continue
 			}
@@ -2676,6 +2972,7 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 					envChdirSeen = true
 				}
 			}
+			closeBraces()
 			pop()
 		}
 		// An unclosed subshell depth cannot be replayed: the shell
@@ -2837,24 +3134,32 @@ func joinGitAskWithDir(keys []string, dirOverride bool) string {
 
 // gitWorkdirConfigAskReason audits the repository config visible from dir:
 // walking up to 32 levels for .git/config (following a .git gitdir file
-// for worktrees) plus its config.worktree sibling. When either config
-// sets an execution-capable key (pager, editor, fsmonitor, sshCommand,
-// askpass, external, difffilter, hooks path, tool cmd, filter/diff/merge
-// drivers, textconv, a ! shell alias, a ! submodule update, an
-// include/includeIf path, an ext:: URL or insteadOf rewrite, a
+// for worktrees) plus the worktree-scoped config.worktree file. When
+// either config sets an execution-capable key (pager, editor, fsmonitor,
+// sshCommand, askpass, external, difffilter, hooks path, tool cmd,
+// filter/diff/merge drivers, textconv, a ! shell alias, a ! submodule
+// update, an include/includeIf path, an ext:: URL or insteadOf rewrite, a
 // protocol.ext.allow enablement, or an unsafe credential helper), the
 // build asks: the gate classified a low-risk "git status" it cannot see
 // is influenced. Presence alone (no exec keys) stays green so ordinary
-// repositories keep working. No repository found within the walk cap
-// stays green. A config that cannot be read stays green too: git itself
-// errors on an unreadable repo, so there is nothing to execute silently.
-// A config past the 64KiB audit cap asks: the audit cannot clear hooks
-// it cannot read, so an oversize file fails closed to approval.
+// repositories keep working. A config that cannot be read stays green
+// too: git itself errors on an unreadable repo, so there is nothing to
+// execute silently. A config past the 64KiB audit cap asks: the audit
+// cannot clear hooks it cannot read, so an oversize file fails closed to
+// approval. Exhausting the 32-level walk before reaching the filesystem
+// root also asks (fail-closed): a repository above the budget cannot be
+// ruled out.
 func gitWorkdirConfigAskReason(dir string) string {
 	if dir == "" {
 		return ""
 	}
 	cur := filepath.Clean(dir)
+	// gitdirTarget holds the gitdir named by a .git gitdir pointer file.
+	// For a linked worktree it is the per-worktree directory
+	// (<main>/.git/worktrees/<name>), whose own config.worktree git
+	// reads when extensions.worktreeConfig is enabled - distinct from
+	// the shared config's sibling.
+	gitdirTarget := ""
 	for depth := 0; depth < 32; depth++ {
 		dotGit := filepath.Join(cur, ".git")
 		config := ""
@@ -2903,6 +3208,7 @@ func gitWorkdirConfigAskReason(dir string) string {
 				if config, bad = worktreeGitConfigPath(gd); bad {
 					return fmt.Sprintf("repository config %s is too large to audit and requires user approval", config)
 				}
+				gitdirTarget = gd
 			default:
 				// FIFO, socket, device, or anything else git
 				// itself could not use as a .git entry: not a
@@ -2914,12 +3220,20 @@ func gitWorkdirConfigAskReason(dir string) string {
 			if reason := auditGitConfigFile(config); reason != "" {
 				return reason
 			}
-			// Worktree-scoped overrides live in the config.worktree
-			// sibling (same directory as config): it re-enters git
-			// config parsing with full exec capability, so it is
-			// audited with the same capped read and hook set. A
-			// missing sibling stays green (git runs without it).
-			if reason := auditGitConfigWorktreeFile(filepath.Join(filepath.Dir(config), "config.worktree")); reason != "" {
+			// Worktree-scoped overrides live in config.worktree. A
+			// linked worktree reads its own <gitdir>/config.worktree
+			// (the gitdir named by the .git pointer file), not the
+			// common config's sibling: auditing the sibling alone
+			// missed the file git actually parses. A plain .git
+			// directory keeps the sibling under .git, and a
+			// --separate-git-dir pointer resolves to the same path
+			// either way. A missing file stays green (git runs
+			// without it).
+			wtConfig := filepath.Join(filepath.Dir(config), "config.worktree")
+			if gitdirTarget != "" {
+				wtConfig = filepath.Join(gitdirTarget, "config.worktree")
+			}
+			if reason := auditGitConfigWorktreeFile(wtConfig); reason != "" {
 				return reason
 			}
 			return ""
@@ -2930,8 +3244,10 @@ func gitWorkdirConfigAskReason(dir string) string {
 		}
 		cur = parent
 	}
-	// No .git found within the walk cap: no repository config in scope.
-	return ""
+	// The walk exhausted its 32-level budget without reaching the
+	// filesystem root: a repository outside the budget cannot be ruled
+	// out, so fail closed to approval instead of reporting clean.
+	return "repository discovery exceeded 32 directory levels without reaching the filesystem root and requires user approval"
 }
 
 // auditGitConfigFile audits one git config file with a capped read: an
@@ -2976,9 +3292,14 @@ func auditGitConfigWorktreeFile(path string) string {
 // holds an executable file that is not a stock ".sample" template, the
 // build asks: git runs that hook on the matching event, so a plain
 // "git status" (or commit, checkout, ...) the gate classified low-risk
-// executes it. No hooks directory, no executable non-sample hook, or an
-// unreadable hooks directory stays green. A hooks directory that cannot
-// be listed stays green too: git itself cannot run hooks it cannot read.
+// executes it. A linked worktree shares the common directory's hooks
+// (resolved through its commondir file), so that directory is audited
+// too; the per-worktree gitdir/hooks remains a fallback. No hooks
+// directory, no executable non-sample hook, or an unreadable hooks
+// directory stays green. A hooks directory that cannot be listed stays
+// green too: git itself cannot run hooks it cannot read. Exhausting the
+// 32-level walk before reaching the filesystem root asks (fail-closed):
+// a repository above the budget cannot be ruled out.
 func gitWorkdirHooksAskReason(dir string) string {
 	if dir == "" {
 		return ""
@@ -3029,8 +3350,22 @@ func gitWorkdirHooksAskReason(dir string) string {
 			}
 		}
 		if gitDir != "" {
-			if reason := auditGitHooksDir(filepath.Join(gitDir, "hooks")); reason != "" {
+			// A linked worktree's .git pointer names its per-worktree
+			// gitdir, but git resolves hooks from the shared common
+			// directory (its commondir file). Audit the common hooks
+			// directory git actually runs, then the per-worktree
+			// gitdir/hooks fallback so neither can hide a hook.
+			common, bad := gitCommonDir(gitDir)
+			if bad {
+				return fmt.Sprintf("repository hooks directory for %s is too large to audit and requires user approval", gitDir)
+			}
+			if reason := auditGitHooksDir(filepath.Join(common, "hooks")); reason != "" {
 				return reason
+			}
+			if common != filepath.Clean(gitDir) {
+				if reason := auditGitHooksDir(filepath.Join(gitDir, "hooks")); reason != "" {
+					return reason
+				}
 			}
 			return ""
 		}
@@ -3040,7 +3375,10 @@ func gitWorkdirHooksAskReason(dir string) string {
 		}
 		cur = parent
 	}
-	return ""
+	// The walk exhausted its 32-level budget without reaching the
+	// filesystem root: a repository outside the budget cannot be ruled
+	// out, so fail closed to approval instead of reporting clean.
+	return "repository discovery exceeded 32 directory levels without reaching the filesystem root and requires user approval"
 }
 
 // auditGitHooksDir reports an Ask reason when hooksDir holds an
@@ -3121,6 +3459,12 @@ func readCappedAuditFile(path string, limit int) (data []byte, tooLarge bool, er
 	if !fi.Mode().IsRegular() {
 		return nil, true, nil
 	}
+	// Residual race (no functional change): Lstat above and Open below are
+	// separate syscalls, so a path swapped to a FIFO between them would
+	// block Open. Go has no portable O_NONBLOCK-then-fstat open, and the
+	// audit only ever targets repository metadata paths the parent process
+	// controls; this stays a known DoS-on-race window (never a bypass)
+	// tracked as issue #177 rather than fixed here.
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
@@ -3136,33 +3480,42 @@ func readCappedAuditFile(path string, limit int) (data []byte, tooLarge bool, er
 	return data, false, nil
 }
 
-// worktreeGitConfigPath resolves the config file visible from a gitdir
+// gitCommonDir resolves the shared git directory visible from a gitdir
 // pointer target. A linked worktree gitdir
-// (<main>/.git/worktrees/<name>) holds no config of its own; the shared
-// config lives in the common dir named by its commondir file (usually
-// "../.."). When commondir is missing or empty, fall back to stripping a
-// trailing /worktrees/<name>, then to <gitdir>/config (covers a normal
-// .git dir and the --separate-git-dir layout). The commondir read is
-// capped like every other audit read: an unauditable commondir (FIFO,
-// oversize) reports bad so the caller fails closed instead of blocking
-// or guessing a config path it cannot verify.
-func worktreeGitConfigPath(gd string) (string, bool) {
+// (<main>/.git/worktrees/<name>) holds no hooks or config of its own; the
+// shared files live in the common dir named by its commondir file
+// (usually "../.."). When commondir is missing or empty, fall back to
+// stripping a trailing /worktrees/<name>, then to gd itself (covers a
+// normal .git dir and the --separate-git-dir layout). The commondir read
+// is capped like every other audit read: an unauditable commondir (FIFO,
+// oversize) reports bad so the caller fails closed instead of guessing a
+// directory it cannot verify.
+func gitCommonDir(gd string) (string, bool) {
 	gd = filepath.Clean(gd)
 	if data, tooLarge, err := readCappedAuditFile(filepath.Join(gd, "commondir"), gitAuditCap); err == nil {
 		if tooLarge {
-			return filepath.Join(gd, "config"), true
+			return gd, true
 		}
 		if cd := strings.TrimSpace(string(data)); cd != "" {
 			if !filepath.IsAbs(cd) {
 				cd = filepath.Join(gd, cd)
 			}
-			return filepath.Join(filepath.Clean(cd), "config"), false
+			return filepath.Clean(cd), false
 		}
 	}
 	if strings.EqualFold(filepath.Base(filepath.Dir(gd)), "worktrees") {
-		return filepath.Join(filepath.Dir(filepath.Dir(gd)), "config"), false
+		return filepath.Dir(filepath.Dir(gd)), false
 	}
-	return filepath.Join(gd, "config"), false
+	return gd, false
+}
+
+// worktreeGitConfigPath resolves the config file visible from a gitdir
+// pointer target through gitCommonDir. See gitCommonDir for the commondir
+// handling; an unauditable commondir reports bad so the caller fails
+// closed.
+func worktreeGitConfigPath(gd string) (string, bool) {
+	common, bad := gitCommonDir(gd)
+	return filepath.Join(common, "config"), bad
 }
 
 // gitConfigTextHasExecHook reports whether a git config text sets an
@@ -3564,7 +3917,7 @@ func auditSystemCommandPaths(sb *SandboxConfig, command string, args []string, w
 			return fmt.Errorf("command references env -S payload which could not be parsed and is rejected")
 		}
 		for _, e := range eff {
-			if err := auditPathToken(sb, e, base); err != nil {
+			if err := auditPathToken(sb, e, base, len(args) == 0); err != nil {
 				util.DebugWarn("system_exec_path_rejected", "command", command, "args", args, "error", err.Error())
 				return err
 			}
@@ -3574,7 +3927,7 @@ func auditSystemCommandPaths(sb *SandboxConfig, command string, args []string, w
 		}
 	}
 	for _, tok := range tokens {
-		if err := auditPathToken(sb, tok, base); err != nil {
+		if err := auditPathToken(sb, tok, base, len(args) == 0); err != nil {
 			util.DebugWarn("system_exec_path_rejected", "command", command, "args", args, "error", err.Error())
 			return err
 		}
@@ -3852,19 +4205,28 @@ func stripAuditRedirectEscape(p string) string {
 // cannot leave the sandbox; everything else passes, since bare words cannot
 // leave the confined working directory. Glob metacharacters are
 // pre-expanded because sh resolves them only after this audit runs.
-func auditPathToken(sb *SandboxConfig, tok, relativeBase string) error {
-	return auditPathTokenScoped(sb, tok, relativeBase, true)
+//
+// allowProse carries the token's provenance: true only for shell-form
+// tokens (args empty), where a whitespace-carrying token may be quoted free
+// text. Explicit argv tokens are literal operands, never prose, so a
+// multi-word argument with an operator keeps full path confinement
+// (HIGH O: `sh -c "/opt/outside/secret & echo"` arrived as one explicit
+// token and the prose exemption approved the absolute path).
+func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse bool) error {
+	return auditPathTokenScoped(sb, tok, relativeBase, true, allowProse)
 }
 
 // auditPathTokenScoped is auditPathToken with the read-root scope check made
 // optional. requireScope is false only for prose pieces split out of a
-// whitespace-carrying token (`git commit -m "fix a && /opt + echo"`): those
-// pieces are free text, so they still get the deny-root/denied-basename
-// checks (fail-closed) but are not required to resolve under a read root,
-// which would deny an ordinary commit message that happens to contain a
-// slash-prefixed word. A whitespace-free token is a real attached-redirect
-// shape (`cat</deny`, `cat>/deny`) and keeps full path auditing.
-func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireScope bool) error {
+// whitespace-carrying shell-form token (`git commit -m "fix a && /opt +
+// echo"`): those pieces are free text, so they still get the
+// deny-root/denied-basename checks (fail-closed) but are not required to
+// resolve under a read root, which would deny an ordinary commit message
+// that happens to contain a slash-prefixed word. A whitespace-free token is
+// a real attached-redirect shape (`cat</deny`, `cat>/deny`) and keeps full
+// path auditing. allowProse gates the whitespace heuristic to shell-form
+// tokens; explicit argv operands never take it.
+func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireScope, allowProse bool) error {
 	// Attached redirect targets (`cat</deny`, `cat>/deny`, `cat&>/deny`):
 	// the shell splits on the operator even without whitespace, so audit
 	// each piece as the path the shell opens. A whitespace-carrying token
@@ -3875,12 +4237,12 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	// below. SE-2 payloads ride the same helper because the SE-2 leg
 	// audits spliced operands through this function.
 	if targets := splitAuditRedirectTargets(strings.TrimSpace(tok)); targets != nil {
-		prose := strings.ContainsAny(tok, " \t\r\n")
+		prose := allowProse && strings.ContainsAny(tok, " \t\r\n")
 		for _, t := range targets {
 			if t == tok {
 				continue
 			}
-			if err := auditPathTokenScoped(sb, t, relativeBase, requireScope && !prose); err != nil {
+			if err := auditPathTokenScoped(sb, t, relativeBase, requireScope && !prose, allowProse); err != nil {
 				return err
 			}
 		}
@@ -3937,31 +4299,30 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 		}
 		return nil
 	}
-	// A POSIX-rooted token on Windows (leading "/": no drive letter,
-	// no backslash UNC volume) spells a current-drive path, not a UNC
-	// server. Only path-shaped leading-"/" tokens reach this branch;
-	// single-segment switches ("/s", "/all") took the relative option
-	// path above (shellTokenIsAbs). Collapse a doubled leading slash
-	// first, since Clean
-	// would otherwise preserve the UNC volume ("//home/..." stays
-	// server "home") and the deny match below would miss while scope
-	// fails with the wrong message. Forward-slash device forms
-	// ("//?/", "//./") were already rejected by
-	// checkPathAliasGlobal above; the remaining collapse only folds
-	// redundant separators, fail-closed (a forward-slash UNC spelling
-	// degrades to a drive-rooted denial, while backslash UNC is
-	// untouched).
-	// GOOS-gated: on Unix every "/..." token is already
-	// filepath.IsAbs and takes none of this path, so Linux behavior
-	// is unchanged.
-	if runtime.GOOS == "windows" && strings.HasPrefix(expanded, "/") {
-		for strings.HasPrefix(expanded, "//") {
-			expanded = expanded[1:]
-		}
-	}
+	// WIN-005: a UNC token (`\\server\share\...` or its forward-slash
+	// spelling `//server/share/...`) is absolute on Windows but its
+	// volume is a network authority, not a local drive. Preserve that
+	// authority: never collapse the doubled leading slash (that turned
+	// `//Windows/share/report.txt` into the trusted drive path
+	// `C:\Windows\share\report.txt`) and never canonicalize (the
+	// canonicalizer would degrade the share onto the current drive root
+	// and launder an outside share into a trusted path). Confine it like
+	// any absolute path below: a UNC share sits outside every local read
+	// root, so it is rejected unless the operator lists that share.
+	// filepath.VolumeName always reports a `//`-prefixed token as a volume
+	// (a share-less `//host` and a redundant `///host/share` included), so
+	// every doubled-separator spelling takes this branch and no separate
+	// ambiguity rejection is reachable.
+	uncToken := runtime.GOOS == "windows" && isUNCVolume(expanded)
 	// WIN-005: canonicalize absolute tokens (folds junctions, 8.3 short
-	// names, and case on Windows) before the deny/scope checks.
-	if canon, cerr := canonicalizePath(expanded, false); cerr == nil {
+	// names, and case on Windows) before the deny/scope checks. A UNC
+	// token keeps its network authority (see above); Clean only folds
+	// separator style and "."/".." components inside the share, which
+	// Rel/within need to compare a forward-slash spelling with a
+	// backslash read root.
+	if uncToken {
+		expanded = filepath.Clean(expanded)
+	} else if canon, cerr := canonicalizePath(expanded, false); cerr == nil {
 		expanded = canon
 	}
 	for _, d := range sb.DenyRoots {
@@ -3987,7 +4348,7 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	if pathInAny(expanded, sb.ReadRoots) || pathInAny(expanded, trustedExecDirs) {
 		return nil
 	}
-	return fmt.Errorf("command references path %q outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json or narrow the command", tok, sb.ReadRoots)
+	return fmt.Errorf("command references path %q outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json, narrow the command, or drop it from the explicit argv/carrier payload", tok, sb.ReadRoots)
 }
 
 // maxGlobMatches bounds how many shell-glob expansions are audited for a
@@ -4041,7 +4402,7 @@ func auditCandidatePaths(sb *SandboxConfig, candidates []string, tok string, req
 			return fmt.Errorf("command references %q which is a denied sensitive file", tok)
 		}
 		if requireScope && !pathInAny(candidate, sb.ReadRoots) && !pathInAny(candidate, trustedExecDirs) {
-			return fmt.Errorf("command references %q which resolves outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json or narrow the command", tok, sb.ReadRoots)
+			return fmt.Errorf("command references %q which resolves outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json, narrow the command, or drop it from the explicit argv/carrier payload", tok, sb.ReadRoots)
 		}
 	}
 	return nil
@@ -4075,6 +4436,15 @@ func pathInAny(path string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+// isUNCVolume reports whether p begins with a UNC volume (`\\server\share`
+// or `//server/share`), the Windows network-share form whose authority the
+// path audit must preserve. filepath.VolumeName returns "" on non-Windows
+// platforms, so callers gate this behind a GOOS check.
+func isUNCVolume(p string) bool {
+	vol := filepath.VolumeName(p)
+	return strings.HasPrefix(vol, `\\`) || strings.HasPrefix(vol, "//")
 }
 
 // SplitCommandTokens splits a shell command line into whitespace-delimited

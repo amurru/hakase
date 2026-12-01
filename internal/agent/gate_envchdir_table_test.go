@@ -700,6 +700,7 @@ func TestUtilityChdirFlagAsk(t *testing.T) {
 	green := []string{
 		`make`,
 		`make test`,
+		`env -S 'make test'`,
 		`make -j4 test`,
 		`tar -tf archive.tar`,
 		`tar -cf o.tar -- -C`,
@@ -1245,5 +1246,68 @@ func TestExpandSpliceOverApprox(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, []string{"ls", "foo"}) {
 		t.Errorf("expandEnvSplitString(ls -S foo) = %q, want [ls foo] (any-position over-approx)", got)
+	}
+}
+
+// TestGateEnvValueOperandSplitStringNotFlag pins CRITICAL D: a "-S" that
+// is the OPERAND of a value-taking env option is data, not a
+// split-string flag. `env -u -S rm ls -rf target` unsets the variable
+// "-S" and runs `rm ls -rf target`; the old scan spliced -S, swallowed
+// rm into -u's operand, and classified the remainder as a benign
+// `ls -rf target` (Allow under a blanket allow). The option scan and the
+// splice now consume the operand (envShortTakesNext/envLongTakesNext),
+// so the utility stays rm and the shape asks/denies, never allows.
+func TestGateEnvValueOperandSplitStringNotFlag(t *testing.T) {
+	rest := ss("-u", "-S", "rm", "ls", "-rf", "target")
+	if containsEnvSplitString(rest) {
+		t.Errorf("containsEnvSplitString(%q) = true, want false (-S is -u's operand)", rest)
+	}
+	if got, bad := expandEnvSplitString(rest); bad {
+		t.Fatalf("expandEnvSplitString(%q) = unknown, want identity", rest)
+	} else if !reflect.DeepEqual(got, rest) {
+		t.Errorf("expandEnvSplitString(%q) = %q, want identity", rest, got)
+	}
+	// Cluster and long spellings of the same value position: -uS/--unset
+	// consume the -S token, -iu/-iC consume the following token.
+	for _, rest := range [][]string{
+		ss("-uS", "rm", "ls"),
+		ss("-iu", "-S", "rm", "ls"),
+		ss("--unset", "-S", "rm", "ls"),
+	} {
+		if containsEnvSplitString(rest) {
+			t.Errorf("containsEnvSplitString(%q) = true, want false (operand position)", rest)
+		}
+	}
+	// A genuine flag after the operand still splices (no over-correction).
+	if got, bad := expandEnvSplitString(ss("-u", "FOO", "-S", "rm -rf /")); bad {
+		t.Fatalf("expandEnvSplitString(-u FOO -S ...) = unknown, want splice")
+	} else if !reflect.DeepEqual(got, ss("-u", "FOO", "rm", "-rf", "/")) {
+		t.Errorf("expandEnvSplitString(-u FOO -S ...) = %q, want splice after the operand", got)
+	}
+
+	sb := &sandbox.SandboxConfig{
+		Mode:        sandbox.SandboxModePaths,
+		Permissions: map[string]string{"system_exec": "ask"},
+	}
+	cases := []struct {
+		name string
+		cmd  string
+		args []string
+	}{
+		{name: "shell form", cmd: `env -u -S rm ls -rf target`},
+		{name: "explicit form", cmd: "env", args: ss("-u", "-S", "rm", "ls", "-rf", "target")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := EvaluateCommand(sb, tc.cmd, tc.args)
+			if d.Action == ActionAllow {
+				t.Errorf("EvaluateCommand(%q, %q) = allow (%s), want ask/deny (rm is the utility)", tc.cmd, tc.args, d.Reason)
+			}
+			// Pre-fix the splice resolved the utility to ls (Low), so the
+			// shape Allowed; rm must be classified (High) instead.
+			if d.Action != ActionAsk || d.Risk != RiskHigh {
+				t.Errorf("EvaluateCommand(%q, %q) = %s/%s, want ask/high (rm is the utility)", tc.cmd, tc.args, d.Action, d.Risk)
+			}
+		})
 	}
 }

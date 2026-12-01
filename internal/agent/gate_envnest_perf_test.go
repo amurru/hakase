@@ -173,6 +173,16 @@ func TestGateEnvPositionBudgetFailClosed(t *testing.T) {
 	if elapsed := time.Since(start); elapsed >= perfBudget(baseline, 64) {
 		t.Fatalf("over-budget scans took %v, baseline %v", elapsed, baseline)
 	}
+
+	// The env-resolved utility-chdir leg carries its own fail-closed
+	// budget: it must Ask on the same chain on its own, not only because
+	// envChdirAskReason runs earlier and its hard-deny/Ask circuit fires
+	// first. A buried `make -C` past the budget would otherwise be
+	// silently unaudited if the two budgets ever drift. Measured outside
+	// the bound above so the extra scan does not change that workload.
+	if reason := envResolvedUtilityChdirAskReason(seg); reason == "" {
+		t.Fatalf("over-budget chain must ask via the resolved-utility chdir leg, got empty")
+	}
 }
 
 // sudoShellArgv builds [sudo -s] x pairs followed by tail, the flat

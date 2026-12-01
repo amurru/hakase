@@ -105,6 +105,27 @@ func TestGatePermissionsAllowFailsClosedOnUnknown(t *testing.T) {
 	}
 }
 
+// TestGatePolicyRuleRetainedOnGateAsk pins F2: a gate Ask (the retained
+// interpreter/shell Ask) must not discard a policy Ask that carries the
+// matched rule. Carried approvals key on PolicyRule, so losing it re-prompts
+// on every call. `git -C /x status` raises the git-directory override Ask;
+// under a "shell * -> ask" policy the returned decision must cite the rule.
+func TestGatePolicyRuleRetainedOnGateAsk(t *testing.T) {
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectAsk},
+	}})
+	d := EvaluateCommand(nil, "git -C /x status", nil)
+	if d.Action != ActionAsk {
+		t.Fatalf("Action = %q, want ask (%s)", d.Action, d.Reason)
+	}
+	if d.PolicyRule == nil {
+		t.Fatalf("PolicyRule = nil, want the matched rule retained through the gate Ask (reason=%q)", d.Reason)
+	}
+	if d.PolicyRule.Resource != "*" {
+		t.Errorf("PolicyRule.Resource = %q, want *", d.PolicyRule.Resource)
+	}
+}
+
 // TestGateNoPolicyPreservesBehavior pins zero behavior change when no
 // policy is installed.
 func TestGateNoPolicyPreservesBehavior(t *testing.T) {

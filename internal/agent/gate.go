@@ -713,20 +713,201 @@ func hasFlag(argv []string, flag string) bool {
 	return false
 }
 
-// hasTarListFlag checks whether tar argv contains a list-only operation (-t, --list).
-func hasTarListFlag(argv []string) bool {
-	for _, a := range argv {
-		if a == "-t" || a == "--list" {
+// tarValueLongOptions are the long GNU tar options that take a required
+// argument. The next token is that option's value, never a flag: reading it
+// as one downgrades a write to a list (`tar --exclude -t -xf a.tar` would
+// see the bare -t exclude pattern and classify as a list operation).
+//
+// Direction of error matters. Over-consuming may only raise a listing from
+// Low to Medium (an avoidable extra Ask); under-consuming is the exploitable
+// direction, because it can downgrade a real write/extract to a list and let
+// it through at Low. Every entry must therefore be a genuine
+// mandatory-argument option, and future entries must be added conservatively:
+// only when GNU tar itself rejects the spelling without a value.
+//
+// Audited against GNU tar 1.35. Deliberately excluded because they take no
+// separate argument: --block-number, --atime-preserve[=METHOD],
+// --backup[=CONTROL], --checkpoint[=NUMBER], --occurrence[=NUMBER],
+// --one-top-level[=DIR], --totals[=SIGNAL] (optional values must be attached
+// with '='), plus every flag-only --no-*/--exclude-caches/--wildcards family
+// option. --xattrs, --checkpoint and --sparse are exact
+// no-separate-argument spellings that happen to prefix value options;
+// tarNoSeparateArgLongOptions keeps the abbreviation matcher from consuming
+// their next token.
+var tarValueLongOptions = map[string]bool{
+	"--add-file":                 true,
+	"--after-date":               true,
+	"--blocking-factor":          true,
+	"--checkpoint-action":        true,
+	"--directory":                true,
+	"--exclude":                  true,
+	"--exclude-from":             true,
+	"--exclude-ignore":           true,
+	"--exclude-ignore-recursive": true,
+	"--exclude-tag":              true,
+	"--exclude-tag-all":          true,
+	"--exclude-tag-under":        true,
+	"--file":                     true,
+	"--files-from":               true,
+	"--format":                   true,
+	"--group":                    true,
+	"--group-map":                true,
+	"--hole-detection":           true,
+	"--index-file":               true,
+	"--info-script":              true,
+	"--label":                    true,
+	"--level":                    true,
+	"--listed-incremental":       true,
+	"--mode":                     true,
+	"--mtime":                    true,
+	"--new-volume-script":        true,
+	"--newer":                    true,
+	"--newer-mtime":              true,
+	"--no-quote-chars":           true,
+	"--owner":                    true,
+	"--owner-map":                true,
+	"--pax-option":               true,
+	"--quote-chars":              true,
+	"--quoting-style":            true,
+	"--record-size":              true,
+	"--rmt-command":              true,
+	"--rsh-command":              true,
+	"--sort":                     true,
+	"--sparse-version":           true,
+	"--starting-file":            true,
+	"--strip-components":         true,
+	"--suffix":                   true,
+	"--tape-length":              true,
+	"--to-command":               true,
+	"--transform":                true,
+	"--use-compress-program":     true,
+	"--volno-file":               true,
+	"--warning":                  true,
+	"--xattrs-exclude":           true,
+	"--xattrs-include":           true,
+	"--xform":                    true,
+}
+
+// tarValueLongOptionPrefix reports whether name is a prefix of a known
+// value-taking long option. GNU tar accepts unique abbreviations, so
+// `--trans` means `--transform`; treating it as an unknown option would let
+// the abbreviated spelling read the following -t as a list flag. Prefix
+// over-consumption is safe in the same direction as the table: it may only
+// raise Low to Medium, never lower a real value-taking option to
+// non-consuming. Under-consumption is the exploitable direction.
+func tarValueLongOptionPrefix(name string) bool {
+	if len(name) < 3 {
+		return false
+	}
+	for opt := range tarValueLongOptions {
+		if strings.HasPrefix(opt, name) {
 			return true
-		}
-		// Combined short flags like -tvf, -xvf, etc.
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
-			if strings.Contains(a, "t") {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+// tarNoSeparateArgLongOptions are exact GNU tar spellings that never consume
+// the next token: they take no argument (--xattrs, --sparse) or only an
+// attached optional one (--checkpoint[=NUMBER]). Several are strict prefixes
+// of value-taking options (--xattrs of --xattrs-include/--xattrs-exclude,
+// --checkpoint of --checkpoint-action, --sparse of --sparse-version), so an
+// exact match must beat the abbreviation prefix test: GNU getopt_long is
+// exact-first and never treats an exact non-argument spelling as an
+// abbreviation. Listing only verified no-separate-argument spellings keeps
+// the fix safe; omitting a real value option here would under-consume, so do
+// not extend this set speculatively.
+var tarNoSeparateArgLongOptions = map[string]bool{
+	"--checkpoint": true,
+	"--sparse":     true,
+	"--xattrs":     true,
+}
+
+// tarLongOptionConsumesNextToken reports whether a bare long option (no
+// attached =value) takes the following token as its argument. Exact matches
+// are resolved before the abbreviation test, mirroring GNU getopt_long:
+// value-taking exact spellings consume, no-separate-argument exact spellings
+// do not, and only then does a unique-prefix abbreviation consume.
+func tarLongOptionConsumesNextToken(name string) bool {
+	if tarValueLongOptions[name] {
+		return true
+	}
+	if tarNoSeparateArgLongOptions[name] {
+		return false
+	}
+	return tarValueLongOptionPrefix(name)
+}
+
+// tarValueShortOptions are the short tar options that take a required
+// argument, mirroring tar's getopt. The two cases are distinct: a trailing
+// value-taking letter (the f in -xf) consumes the next token as its value,
+// while a non-trailing one (the f in -f- or -f-t) consumes the rest of its
+// cluster as the attached value. Same err-toward-consuming rationale as the
+// long table.
+var tarValueShortOptions = map[byte]bool{
+	'b': true, 'C': true, 'e': true, 'f': true, 'F': true, 'g': true,
+	'H': true, 'I': true, 'K': true, 'L': true, 'N': true, 'T': true,
+	'V': true, 'X': true,
+}
+
+// hasTarListFlag checks whether tar argv contains a list-only operation
+// (-t, --list). Value-taking options are consumed first: each of tar's
+// required-argument options (--file and the rest of tarValueLongOptions, or
+// a short cluster with a value-taking letter) takes the following token as
+// its value, so `tar -xf -t` extracts the archive named "-t" and
+// `tar --exclude -t -xf a.tar` extracts with "-t" as the exclude pattern -
+// neither is a list operation (the raw scan used to see the bare "-t" and
+// downgrade an extract to RiskLow). Short clusters are walked left to right
+// exactly like tar's getopt, where the two cases are distinct: a trailing
+// value-taking letter (the f in -xf) consumes the next token as its value,
+// while a non-trailing one (the f in -f- or -f-t) consumes the rest of its
+// cluster as the attached value.
+func hasTarListFlag(argv []string) bool {
+	list := false
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		if a == "--list" {
+			list = true
+			continue
+		}
+		if strings.HasPrefix(a, "--") {
+			// Bare long options consume the next token as their value;
+			// --name=value carries it attached. Exact
+			// no-separate-argument spellings (--xattrs, --checkpoint,
+			// --sparse) win over the abbreviation test so they do not eat
+			// the following -t.
+			name, _, hasValue := strings.Cut(a, "=")
+			if !hasValue && tarLongOptionConsumesNextToken(name) {
+				i++
+			}
+			continue
+		}
+		// Combined short flags like -tvf, -xvf, -xCfdir. Walk the cluster
+		// so a t before a value-taking letter counts and a t consumed as
+		// that letter's value does not.
+		if len(a) > 1 && a[0] == '-' {
+			rest := a[1:]
+			for j := 0; j < len(rest); j++ {
+				if rest[j] == 't' {
+					list = true
+				}
+				if tarValueShortOptions[rest[j]] {
+					if j == len(rest)-1 {
+						// Trailing value-taking letter: the next token
+						// is its value.
+						i++
+					}
+					// Otherwise the rest of the cluster is the attached
+					// value; nothing after it is a flag.
+					break
+				}
+			}
+		}
+	}
+	return list
 }
 
 // hasRecursiveFlag checks argv for -R, -r, --recursive.
@@ -2058,6 +2239,14 @@ func shellAskLegs(seg []string, gitRisk CommandRisk) *GateDecision {
 	if reason := utilityChdirAskReason(seg); reason != "" {
 		return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: reason}
 	}
+	// F3: an env -S/--split-string payload is one argv token, so a
+	// utility's -C/--directory inside it is invisible to the raw scan
+	// above ("env -S 'make -C project'" sees a single non-binary word).
+	// Run the same chdir leg on every env-resolved tail in command
+	// position; a payload without -C ("env -S 'make test'") stays green.
+	if reason := envResolvedUtilityChdirAskReason(seg); reason != "" {
+		return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: reason}
+	}
 	if reason := toolOptionEnvAskReason(seg); reason != "" {
 		return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: reason}
 	}
@@ -2346,18 +2535,27 @@ func carrierPayloadAskEscalation(payload string, depth int) *GateDecision {
 // hard-deny content, Ask for opaque interpreter code or an unresolvable
 // Ask-only tail), nil when clean. Payloads that fail to parse are
 // fail-closed to Ask (unparseable code must not run silently under allow).
+//
+// HIGH F (carrier leg): within one payload, an Ask from an earlier segment
+// must not suppress a later segment's script-content Deny, exactly like the
+// direct interpreter loop ("sh -c 'python3 -c \"print(1)\" ; bash evil.sh'"
+// asked on the opaque -c and never read the second segment's rm -rf /).
+// Deny is authoritative and returns immediately; the first Ask is retained
+// and returned only after every segment and the Ask-only payload legs have
+// been scanned.
 func carrierInterpreterEscalation(payload string) *GateDecision {
 	segs := shellSegmentArgvs(payload)
 	if len(segs) == 0 {
 		return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: "unparseable shell-carrier payload requires user approval"}
 	}
+	var payloadAsk *GateDecision
 	for _, seg := range segs {
 		if len(seg) == 0 {
 			continue
 		}
 		for _, tail := range interpreterTails(seg) {
-			if d := interpreterTailEscalation(tail); d != nil {
-				return d
+			if d, deny := deferAskNote(&payloadAsk, interpreterTailEscalation(tail)); deny {
+				return &d
 			}
 		}
 	}
@@ -2366,10 +2564,43 @@ func carrierInterpreterEscalation(payload string) *GateDecision {
 	// them on the same re-lexed payload after the interpreter legs. Keep
 	// the interpreter verdict first: an opaque-code Ask stays the more
 	// specific reason.
-	if d := carrierPayloadAskEscalation(payload, 0); d != nil {
-		return d
+	if d, deny := deferAskNote(&payloadAsk, carrierPayloadAskEscalation(payload, 0)); deny {
+		return &d
 	}
-	return nil
+	return payloadAsk
+}
+
+// deferAskNote folds one escalation verdict into a deferred Ask: an Ask is
+// remembered (first wins) and reported as "keep scanning". Only a Deny is
+// authoritative and returned for an immediate caller return, keeping Deny
+// above an earlier Ask. Every other verdict - including a future Allow - is
+// never authoritative: it is downgraded to a deferred Ask so scanning
+// continues and the circuit can only fail closed to Ask, never Allow. Shared
+// by the direct interpreter loop and the shell-carrier payload circuit so
+// the two verdicts cannot drift.
+func deferAskNote(ask **GateDecision, d *GateDecision) (GateDecision, bool) {
+	if d == nil {
+		return GateDecision{}, false
+	}
+	switch d.Action {
+	case ActionAsk:
+		if *ask == nil {
+			*ask = d
+		}
+		return GateDecision{}, false
+	case ActionDeny:
+		return *d, true
+	default:
+		// Fail closed: an unexpected verdict (Allow or any future
+		// action) must not be returned as authoritative. Fold it into
+		// the deferred Ask, preserving its risk and reason.
+		if *ask == nil {
+			askCopy := *d
+			askCopy.Action = ActionAsk
+			*ask = &askCopy
+		}
+		return GateDecision{}, false
+	}
 }
 
 // maxCarrierPayloadDepth bounds nested shell-carrier payload unwrapping. A
@@ -3366,6 +3597,34 @@ func stripQuotedRegions(s string) string {
 	return b.String()
 }
 
+// asciiLower folds ASCII A-Z to a-z and leaves every other byte intact.
+// Unlike strings.ToLower it is byte-length preserving, so offsets computed
+// in the folded string are valid indices into the original: Unicode case
+// folding can grow a rune (U+023A "Ⱥ" 2 bytes -> U+2C65 "ⱥ" 3 bytes), which
+// shifted every later offset in checkExecFlagInString and could both panic
+// (start past len(s)) and hide a tar hard-deny. The scanned binary names
+// (tar/gtar/bsdtar/sort/make) are ASCII, so ASCII folding is the exact
+// case-insensitivity the matcher needs.
+func asciiLower(s string) string {
+	upper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			upper = true
+			break
+		}
+	}
+	if !upper {
+		return s
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
 // checkExecFlagInString is the string-leg twin of checkExecFlagHardDeny
 // (F4): substitution bodies and packed payloads tokenize with affixed
 // closers, so the argv leg alone misses them. Quoted regions are stripped
@@ -3379,7 +3638,9 @@ func stripQuotedRegions(s string) string {
 // ("make$IFS-f evil.mk") denies like the literal.
 func checkExecFlagInString(s string) string {
 	s = stripQuotedRegions(s)
-	lowered := strings.ToLower(s)
+	// ASCII-only fold: offsets below index the ORIGINAL s, so the folded
+	// view must stay byte-identical in length (CRITICAL C).
+	lowered := asciiLower(s)
 	for _, bin := range []string{"tar", "gtar", "bsdtar", "sort", "make"} {
 		for pos := 0; pos < len(lowered); {
 			idx := strings.Index(lowered[pos:], bin)
@@ -4931,6 +5192,35 @@ func utilityChdirAskReason(seg []string) string {
 	return ""
 }
 
+// envResolvedUtilityChdirAskReason is the env-aware twin of
+// utilityChdirAskReason: a make/tar -C hidden inside an env
+// -S/--split-string payload arrives as one argv token, so the raw scan
+// cannot resolve the utility. Run the same leg on every env-resolved tail
+// in command position (the helper already filters "echo env ..." prose).
+// A payload with no chdir override ("env -S 'make test'") stays green.
+//
+// Budget exhaustion fails closed on its own: a chain longer than the shared
+// env-position budget could hide a -C in the unscanned remainder, so the leg
+// must Ask even when no earlier leg (envChdirAskReason's hard deny) fires.
+// The Ask must not depend on that ordering.
+func envResolvedUtilityChdirAskReason(seg []string) string {
+	reason := ""
+	over := forEachEnvPosition(seg, true, true, func(_ int, eff []string) bool {
+		if r := utilityChdirAskReason(eff); r != "" {
+			reason = r
+			return false
+		}
+		return true
+	})
+	if reason != "" {
+		return reason
+	}
+	if over {
+		return envSplitNestingReason
+	}
+	return ""
+}
+
 // chmodAskRoots are the system roots whose recursive-777 subpaths Ask
 // (exact roots already Deny): "chmod -R 777 /etc/ssh" must never Allow.
 var chmodAskRoots = []string{"/etc", "/usr", "/boot", "/var", "/home", "/root"}
@@ -5333,6 +5623,42 @@ func envShortSplitPos(a string) int {
 	return -1
 }
 
+// envShortTakesNext reports whether the first value-taking member of a
+// short cluster (C/u/a/S, left to right like getopt) is trailing, so the
+// FOLLOWING token is its operand and sits in value position, not option
+// position. `-u`/`-iu`/`-iC` take the next token; `-uC`, `-CS`, `-iSrm`
+// take the attached remainder instead. The env option scan and
+// expandEnvSplitOnce use this to avoid mistaking an operand for a flag:
+// `env -u -S rm ls -rf target` unsets the variable "-S" and runs rm, so
+// the -S must never be spliced (the old scan dropped rm into -u's
+// operand and let the gate classify the rest as a benign ls).
+func envShortTakesNext(a string) bool {
+	for k := 1; k < len(a); k++ {
+		switch a[k] {
+		case 'C', 'u', 'a', 'S':
+			return k+1 >= len(a)
+		}
+	}
+	return false
+}
+
+// envLongTakesNext reports whether a long env option token without an
+// attached "=value" consumes the following token as its operand
+// (--unset/-u, --chdir/-C, --argv0/-a, and --split-string, whose operand
+// is the split string). An attached "=value" never consumes the next
+// token. Unknown/ambiguous longs consume nothing (fail-closed callers).
+func envLongTakesNext(a string) bool {
+	name := strings.TrimPrefix(a, "--")
+	if strings.IndexByte(name, '=') >= 0 {
+		return false
+	}
+	switch resolveEnvLong(name) {
+	case envLongSplitString, envLongTakesValue:
+		return true
+	}
+	return false
+}
+
 // envLongOptions is the known env(1) long-option set used for unique-prefix
 // resolution (getopt_long abbreviations: --s -> --split-string,
 // --ch -> --chdir, --u -> --unset). The sandbox leaf owns the canonical
@@ -5413,9 +5739,13 @@ const envSplitUnknown = "__env_split_unknown__"
 // TestExpandSpliceOverApprox; keep the option-position table in sync
 // with the sandbox mirror (TestSpliceEnvLayerTable) by construction.
 //
-// When the stream has no -S/--split-string before "--", expansion is the
-// identity and the input slice is returned as-is (no copy); every caller
-// treats the stream as read-only.
+// When the stream has no -S/--split-string in option position before "--",
+// expansion is the identity and the input slice is returned as-is (no
+// copy); every caller treats the stream as read-only. A "-S" consumed as
+// the operand of a preceding value-taking option is data, not a flag
+// (envShortTakesNext + envLongTakesNext, mirroring unwrapEnvTrampoline's
+// left-to-right getopt walk), so `env -u -S rm ls -rf target` expands to
+// itself and the utility stays rm.
 func expandEnvSplitString(rest []string) ([]string, bool) {
 	if !containsEnvSplitString(rest) {
 		// No -S/--split-string before "--": expansion is the identity.
@@ -5454,6 +5784,12 @@ func expandEnvSplitString(rest []string) ([]string, bool) {
 // over-approximation: a -S behind a nested env utility still re-enters),
 // unlike the sandbox splice which stops at the utility. See the
 // expandEnvSplitString contract and TestExpandSpliceOverApprox.
+//
+// Value positions are not option positions: a token consumed as the
+// operand of a preceding value-taking option (-u/-C/-a, --unset/--chdir/
+// --argv0, and a long --split-string without "=") is data, so a "-S" there
+// is never a flag. This mirrors the getopt left-to-right rule in
+// unwrapEnvTrampoline (envShortTakesNext + envLongTakesNext).
 func containsEnvSplitString(rest []string) bool {
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -5465,13 +5801,24 @@ func containsEnvSplitString(rest []string) bool {
 			if idx := strings.IndexByte(name, '='); idx >= 0 {
 				name = name[:idx]
 			}
-			if resolveEnvLong(name) == envLongSplitString {
+			kind := resolveEnvLong(name)
+			if kind == envLongSplitString {
 				return true
+			}
+			if envLongTakesNext(a) {
+				// Operand is data, not a flag position.
+				i++
 			}
 			continue
 		}
-		if len(a) > 1 && a[0] == '-' && envShortSplitPos(a) >= 0 {
-			return true
+		if len(a) > 1 && a[0] == '-' {
+			if envShortSplitPos(a) >= 0 {
+				return true
+			}
+			if envShortTakesNext(a) {
+				// Operand is data, not a flag position.
+				i++
+			}
 		}
 	}
 	return false
@@ -5523,6 +5870,20 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 				expanded = append(expanded, toks...)
 				continue
 			}
+			// A separate-value long option consumes its operand: the
+			// operand is data, never a -S flag. Keep it verbatim so the
+			// utility position stays visible (CRITICAL D: -u/--unset
+			// taking "-S" must not splice the rest of the line).
+			if !hasVal && envLongTakesNext(a) {
+				if i+1 >= len(rest) {
+					// Trailing value-taker without its operand: fail
+					// closed like unwrapEnvTrampoline (never bare env).
+					return []string{envSplitUnknown}, true
+				}
+				expanded = append(expanded, a, rest[i+1])
+				i++
+				continue
+			}
 			expanded = append(expanded, a)
 			continue
 		}
@@ -5550,6 +5911,18 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 					expanded = append(expanded, "-"+prefix)
 				}
 				expanded = append(expanded, toks...)
+				continue
+			}
+			// A trailing value-taking cluster member (-u/-C/-a) consumes
+			// the next token as its operand; the operand is data, never a
+			// -S flag (CRITICAL D: `env -u -S rm ls -rf target` unsets
+			// "-S" and runs rm). Keep both tokens verbatim.
+			if envShortTakesNext(a) {
+				if i+1 >= len(rest) {
+					return []string{envSplitUnknown}, true
+				}
+				expanded = append(expanded, a, rest[i+1])
+				i++
 				continue
 			}
 			expanded = append(expanded, a)
@@ -6451,6 +6824,12 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 			interpArgvs = append(interpArgvs, shellSegmentArgvs(decoded)...)
 		}
 	}
+	// HIGH F: an Ask from one segment must not suppress a later segment's
+	// script-content Deny. Deny is authoritative and returns immediately;
+	// the first Ask is remembered and returned only after every segment has
+	// been scanned ("python3 -c ... ; bash evil.sh" asks on the opaque -c
+	// and then finds the rm -rf / in evil.sh, so it must Deny).
+	var interpAsk *GateDecision
 	for _, seg := range interpArgvs {
 		if len(seg) == 0 {
 			continue
@@ -6460,8 +6839,8 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// every env-unwrapped tail. Quoted text stays one token, so echo
 		// green is preserved.
 		for _, tail := range interpreterTails(seg) {
-			if d := interpreterTailEscalation(tail); d != nil {
-				return *d
+			if d, deny := deferAskNote(&interpAsk, interpreterTailEscalation(tail)); deny {
+				return d
 			}
 		}
 		// The Ask-only fail-closed leaves (code tools, git config/env,
@@ -6470,8 +6849,8 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// command) are shared with the shell-carrier payload circuit so
 		// the two verdicts cannot drift. Hard-deny already ran above, so
 		// a known exec-capable form still Denies; these legs only Ask.
-		if d := shellAskLegs(seg, risk); d != nil {
-			return *d
+		if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
+			return d
 		}
 		// Shell-mode carriers hide interpreter invocations and
 		// unresolvable tails as data ("sudo -s 'python3 evil.py'",
@@ -6490,11 +6869,24 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 				continue
 			}
 			for _, p := range shellCarrierPayloadsAt(seg, i) {
-				if d := carrierInterpreterEscalation(p); d != nil {
-					return *d
+				if d, deny := deferAskNote(&interpAsk, carrierInterpreterEscalation(p)); deny {
+					return d
 				}
 			}
 		}
+	}
+	if interpAsk != nil {
+		// F2: a retained gate Ask must not discard a policy Ask that
+		// carries the matched rule. Carried approvals are keyed on
+		// PolicyRule, so returning the bare gate Ask here dropped the
+		// rule and re-prompted on every call ("policy shell * -> ask"
+		// on "git -C /x status" lost the rule behind the git-directory
+		// override Ask). Prefer the policy Ask when it has a rule;
+		// otherwise keep the more specific gate reason.
+		if policyAsk != nil && policyAsk.PolicyRule != nil {
+			return *policyAsk
+		}
+		return *interpAsk
 	}
 	// Quote-stripped string legs for wrapper-prefixed forms whose argv
 	// hides the payload ("sudo chmod -R 777 /etc/ssh"): quoted text is

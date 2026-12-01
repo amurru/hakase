@@ -2317,3 +2317,278 @@ func TestGateFailClosedPins(t *testing.T) {
 		})
 	}
 }
+
+// TestExecFlagStringFoldByteLength pins CRITICAL C: the string-leg fold is
+// ASCII-only and byte-length preserving. It used to call strings.ToLower,
+// which grows some runes (U+023A "Ⱥ" 2 bytes -> U+2C65 "ⱥ" 3 bytes) while
+// the match offsets still indexed the ORIGINAL string: one U+023A before
+// "tar" shifted start onto the 't', the word-boundary check saw a word char
+// and skipped the match (missed tar hard-deny), and 40 of them pushed start
+// past len(s) (panic). Every form must Deny.
+func TestExecFlagStringFoldByteLength(t *testing.T) {
+	prefixes := []string{
+		"Ⱥ",                     // single: 2 -> 3 bytes under strings.ToLower
+		strings.Repeat("Ⱥ", 40), // start past len(s) -> panic before the fix
+	}
+	sb := round2AllowSB()
+	for _, prefix := range prefixes {
+		// Attached (no space) so the argv leg cannot see a clean "tar"
+		// word: only the string leg can catch the packed payload, which
+		// is exactly the leg whose fold offset was wrong.
+		cmd := prefix + "tar --checkpoint-action=exec=sh"
+		if reason := checkExecFlagInString(cmd); reason == "" {
+			t.Errorf("checkExecFlagInString(%q) = empty, want tar hard-deny", cmd)
+		}
+		d := EvaluateCommand(sb, cmd, nil)
+		if d.Action != ActionDeny {
+			t.Errorf("EvaluateCommand(%q) = %s, want deny (%s)", cmd, d.Action, d.Reason)
+		}
+	}
+	// The ASCII fold still lowercases the matcher input (uppercase TAR) and
+	// leaves multi-byte text byte-identical.
+	if got, want := len(asciiLower("ȺTAR Ⱥ")), len("ȺTAR Ⱥ"); got != want {
+		t.Errorf("asciiLower length = %d, want byte-identical %d", got, want)
+	}
+	if reason := checkExecFlagInString("TAR --checkpoint-action=exec=sh"); reason == "" {
+		t.Error("checkExecFlagInString(TAR ...) = empty, want ASCII case-folded hard-deny")
+	}
+}
+
+// TestInterpreterAskDoesNotMaskLaterDeny pins HIGH F: an Ask from one
+// segment must not return before a later segment's script-content Deny.
+// `python3 -c ... ; bash evil.sh` asked on the opaque -c and never read the
+// second segment, so an rm -rf / script Allowed to the approval prompt as a
+// plain Ask. Deny is authoritative and must win; a first Ask is still
+// returned when no later segment denies.
+func TestInterpreterAskDoesNotMaskLaterDeny(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX-only: bash script content scan")
+	}
+	dir := t.TempDir()
+	evil := filepath.Join(dir, "evil.sh")
+	if err := os.WriteFile(evil, []byte("#!/bin/bash\nrm -rf /\n"), 0o755); err != nil {
+		t.Fatalf("write evil.sh: %v", err)
+	}
+	benign := filepath.Join(dir, "benign.sh")
+	if err := os.WriteFile(benign, []byte("#!/bin/bash\necho hello\n"), 0o755); err != nil {
+		t.Fatalf("write benign.sh: %v", err)
+	}
+	sb := round2AllowSB()
+
+	cmd := `python3 -c 'print(1)' ; bash ` + evil
+	d := EvaluateCommand(sb, cmd, nil)
+	if d.Action != ActionDeny {
+		t.Fatalf("EvaluateCommand(%q) = %s, want deny (%s)", cmd, d.Action, d.Reason)
+	}
+	if !strings.Contains(d.Reason, "script contains:") {
+		t.Errorf("EvaluateCommand(%q) reason = %q, want script-content deny", cmd, d.Reason)
+	}
+
+	// Control: with no later Deny the first Ask is still returned.
+	cmd = `python3 -c 'print(1)' ; bash ` + benign
+	if d := EvaluateCommand(sb, cmd, nil); d.Action != ActionAsk {
+		t.Errorf("EvaluateCommand(%q) = %s, want ask (%s)", cmd, d.Action, d.Reason)
+	}
+
+	// Shell-carrier forms (HIGH F carrier leg): the payload re-lexes into
+	// the same two segments, so carrierInterpreterEscalation must also
+	// defer the first segment's opaque-code Ask and let the later
+	// script-content Deny win. It previously returned the Ask from the
+	// first tail, masking the rm -rf / in evil.sh.
+	carriers := []struct {
+		name string
+		cmd  string
+	}{
+		{"sh -c", `sh -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
+		{"bash -c", `bash -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
+		{"sudo -s", `sudo -s 'python3 -c "print(1)" ; bash ` + evil + `'`},
+		{"su -c", `su -c 'python3 -c "print(1)" ; bash ` + evil + `'`},
+	}
+	for _, tc := range carriers {
+		d := EvaluateCommand(sb, tc.cmd, nil)
+		if d.Action != ActionDeny {
+			t.Errorf("EvaluateCommand(%q) [%s] = %s, want deny (%s)", tc.cmd, tc.name, d.Action, d.Reason)
+			continue
+		}
+		if !strings.Contains(d.Reason, "script contains:") {
+			t.Errorf("EvaluateCommand(%q) [%s] reason = %q, want script-content deny", tc.cmd, tc.name, d.Reason)
+		}
+	}
+
+	// The carrier Ask is still returned when the later segment is benign.
+	// Every carrier shape in the deny table above needs a benign control:
+	// sudo -s and su -c must Ask on an opaque-code payload, never Deny.
+	for _, tc := range []string{
+		`sh -c 'python3 -c "print(1)" ; bash ` + benign + `'`,
+		`bash -c 'python3 -c "print(1)" ; bash ` + benign + `'`,
+		`sudo -s 'python3 -c "print(1)" ; bash ` + benign + `'`,
+		`su -c 'python3 -c "print(1)" ; bash ` + benign + `'`,
+	} {
+		if d := EvaluateCommand(sb, tc, nil); d.Action != ActionAsk {
+			t.Errorf("EvaluateCommand(%q) = %s, want ask (%s)", tc, d.Action, d.Reason)
+		}
+	}
+}
+
+// TestHasTarListFlagValueOptions pins HIGH B: every required-argument tar
+// option consumes its value, so a following -t is data, not a list flag.
+// `tar --exclude -t -xf a.tar` extracts with "-t" as the exclude pattern;
+// the old scan saw the bare -t and classified the extract RiskLow, which
+// allowed it under system_exec: ask (medium threshold). Over-consuming a
+// no-argument option only over-Asks, so the tables err toward consuming -
+// except for exact no-separate-argument spellings (--xattrs, --checkpoint,
+// --sparse), which must beat the abbreviation test and stay Low.
+func TestHasTarListFlagValueOptions(t *testing.T) {
+	cases := []struct {
+		name string
+		argv []string
+		want CommandRisk
+	}{
+		{name: "short f consumes -t", argv: ss("tar", "-xf", "-t"), want: RiskMedium},
+		{name: "short X consumes -t", argv: ss("tar", "-X", "-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "attached short consumes rest", argv: ss("tar", "-X-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "long exclude consumes -t", argv: ss("tar", "--exclude", "-t", "-xf", "a.tar"), want: RiskMedium},
+		// --trans is a unique abbreviation GNU tar accepts for --transform.
+		// The old pin used --excl, which real tar rejects with "option
+		// '--excl' is ambiguous" (exit 64) because the candidate options
+		// disagree on whether they take an argument. The prefix matcher
+		// still consumes --excl (the safe over-Ask direction), but no argv
+		// tar actually executes reaches that spelling.
+		{name: "abbreviated long transform consumes -t", argv: ss("tar", "--trans", "-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "long exclude attached keeps -t", argv: ss("tar", "--exclude=-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "long files-from consumes -t", argv: ss("tar", "--files-from", "-t", "-x"), want: RiskMedium},
+		{name: "long transform consumes -t", argv: ss("tar", "--transform", "-t", "-xf", "a.tar"), want: RiskMedium},
+		// Value-taking options GNU tar 1.35 accepted while consuming the
+		// literal -t as their argument (verified against tar 1.35). Each one
+		// used to leave the bare -t visible and classify a real archive
+		// write as a RiskLow list.
+		{name: "long newer-mtime consumes -t", argv: ss("tar", "--newer-mtime", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long volno-file consumes -t", argv: ss("tar", "--volno-file", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long quote-chars consumes -t", argv: ss("tar", "--quote-chars", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long no-quote-chars consumes -t", argv: ss("tar", "--no-quote-chars", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long quoting-style consumes -t", argv: ss("tar", "--quoting-style", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long warning consumes -t", argv: ss("tar", "--warning", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long index-file consumes -t", argv: ss("tar", "--index-file", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long group-map consumes -t", argv: ss("tar", "--group-map", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long owner-map consumes -t", argv: ss("tar", "--owner-map", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long add-file consumes -t", argv: ss("tar", "--add-file", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long xform consumes -t", argv: ss("tar", "--xform", "-t", "-cf", "out.tar", "."), want: RiskMedium},
+		{name: "long use-compress consumes -t", argv: ss("tar", "--use-compress-program", "-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "long to-command consumes -t", argv: ss("tar", "--to-command", "-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "long checkpoint-action consumes -t", argv: ss("tar", "--checkpoint-action", "-t", "-xf", "a.tar"), want: RiskMedium},
+		{name: "short b consumes -t", argv: ss("tar", "-xb", "-t", "a.tar"), want: RiskMedium},
+		{name: "short L consumes -t", argv: ss("tar", "-xL", "-t", "a.tar"), want: RiskMedium},
+		{name: "short V consumes -t", argv: ss("tar", "-xV", "-t", "a.tar"), want: RiskMedium},
+		{name: "short T consumes -t", argv: ss("tar", "-xT", "-t", "a.tar"), want: RiskMedium},
+		{name: "short K consumes -t", argv: ss("tar", "-xK", "-t", "a.tar"), want: RiskMedium},
+		{name: "short H consumes -t", argv: ss("tar", "-xH", "-t", "a.tar"), want: RiskMedium},
+		{name: "short e consumes -t", argv: ss("tar", "-xe", "-t", "a.tar"), want: RiskMedium},
+		// List shapes stay Low with value options in front of them.
+		{name: "list", argv: ss("tar", "-tf", "a.tar"), want: RiskLow},
+		{name: "verbose list", argv: ss("tar", "-tvf", "a.tar"), want: RiskLow},
+		{name: "exclude then list", argv: ss("tar", "--exclude", "x", "-tf", "a.tar"), want: RiskLow},
+		// Exact no-separate-argument spellings are valid listings and must
+		// stay Low. Each is a strict prefix of a value-taking option, so the
+		// abbreviation test used to consume the following -tf and raise an
+		// avoidable Medium prompt for a read-only listing.
+		{name: "xattrs is no-arg", argv: ss("tar", "--xattrs", "-tf", "a.tar"), want: RiskLow},
+		{name: "checkpoint is no-arg", argv: ss("tar", "--checkpoint", "-tf", "a.tar"), want: RiskLow},
+		{name: "sparse is no-arg", argv: ss("tar", "--sparse", "-tf", "a.tar"), want: RiskLow},
+		// Extract stays Medium.
+		{name: "extract", argv: ss("tar", "-xf", "archive.tar"), want: RiskMedium},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyRisk(tc.argv); got != tc.want {
+				t.Errorf("classifyRisk(%q) = %s, want %s", tc.argv, got, tc.want)
+			}
+			if got := hasTarListFlag(tc.argv); got != (tc.want == RiskLow) {
+				t.Errorf("hasTarListFlag(%q) = %v, want %v", tc.argv, got, tc.want == RiskLow)
+			}
+		})
+	}
+
+	// End-to-end, the exact live repro: -t is the option's value, so the
+	// real command writes/extracts and must Ask under the medium threshold.
+	// The pre-fix classification was Low and Allowed.
+	sb := &sandbox.SandboxConfig{
+		Mode:        sandbox.SandboxModePaths,
+		Permissions: map[string]string{"system_exec": "ask"},
+	}
+	for _, cmd := range []string{
+		"tar --exclude -t -xf a.tar",
+		"tar -xf -t",
+		"tar --newer-mtime -t -cf out.tar .",
+		"tar --volno-file -t -cf out.tar .",
+		"tar --quote-chars -t -cf out.tar .",
+		"tar --no-quote-chars -t -cf out.tar .",
+		"tar --quoting-style -t -cf out.tar .",
+		"tar --warning -t -cf out.tar .",
+		"tar --index-file -t -cf out.tar .",
+		"tar --group-map -t -cf out.tar .",
+		"tar --owner-map -t -cf out.tar .",
+		"tar --add-file -t -cf out.tar .",
+		"tar --xform -t -cf out.tar .",
+	} {
+		d := EvaluateCommand(sb, cmd, nil)
+		if d.Action != ActionAsk || d.Risk != RiskMedium {
+			t.Errorf("EvaluateCommand(%q) = %s/%s, want ask/medium (%s)", cmd, d.Action, d.Risk, d.Reason)
+		}
+	}
+
+	// Exact no-separate-argument spellings are genuine read-only listings:
+	// Low and Allowed under the ask threshold, not an avoidable Ask.
+	for _, cmd := range []string{
+		"tar --xattrs -tf a.tar",
+		"tar --checkpoint -tf a.tar",
+		"tar --sparse -tf a.tar",
+	} {
+		d := EvaluateCommand(sb, cmd, nil)
+		if d.Action != ActionAllow || d.Risk != RiskLow {
+			t.Errorf("EvaluateCommand(%q) = %s/%s, want allow/low (%s)", cmd, d.Action, d.Risk, d.Reason)
+		}
+	}
+}
+
+// TestDeferAskNoteFailClosedContract pins LOW D: only Deny is
+// authoritative. An Ask is deferred (first wins, scanning continues), and
+// any unexpected verdict - including a future Allow - is downgraded to the
+// deferred Ask, never returned as authoritative.
+func TestDeferAskNoteFailClosedContract(t *testing.T) {
+	var ask *GateDecision
+	if d, deny := deferAskNote(&ask, nil); deny || ask != nil {
+		t.Fatalf("nil verdict = (%v, %v), ask=%v, want no-op", d, deny, ask)
+	}
+	first := &GateDecision{Action: ActionAsk, Risk: RiskMedium, Reason: "first"}
+	if d, deny := deferAskNote(&ask, first); deny || ask != first {
+		t.Fatalf("Ask verdict = (%v, %v), ask=%v, want deferred", d, deny, ask)
+	}
+	second := &GateDecision{Action: ActionAsk, Risk: RiskHigh, Reason: "second"}
+	if d, deny := deferAskNote(&ask, second); deny || ask != first {
+		t.Fatalf("second Ask = (%v, %v), ask=%v, want first retained", d, deny, ask)
+	}
+
+	// An unexpected Allow is never authoritative: with a retained Ask it
+	// keeps scanning and leaves the Ask in place.
+	allow := &GateDecision{Action: ActionAllow, Risk: RiskLow, Reason: "unexpected allow"}
+	if d, deny := deferAskNote(&ask, allow); deny {
+		t.Fatalf("Allow verdict returned authoritative (%v)", d)
+	}
+	if ask != first {
+		t.Fatalf("Allow verdict replaced the retained Ask: %v", ask)
+	}
+	// With no earlier Ask, the downgraded Allow surfaces as the Ask.
+	var fresh *GateDecision
+	if d, deny := deferAskNote(&fresh, allow); deny {
+		t.Fatalf("Allow verdict returned authoritative (%v)", d)
+	}
+	if fresh == nil || fresh.Action != ActionAsk || fresh.Risk != RiskLow || fresh.Reason != "unexpected allow" {
+		t.Fatalf("Allow verdict folded to %+v, want ask/low", fresh)
+	}
+
+	// Deny is authoritative and returned immediately.
+	denyDec := &GateDecision{Action: ActionDeny, Risk: RiskHigh, Reason: "deny"}
+	if d, deny := deferAskNote(&ask, denyDec); !deny || d.Action != ActionDeny {
+		t.Fatalf("Deny verdict = (%v, %v), want authoritative deny", d, deny)
+	}
+}

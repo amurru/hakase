@@ -333,6 +333,73 @@ func TestAuditWindowsRootedBackslashTokens(t *testing.T) {
 	}
 }
 
+// TestAuditWindowsUNCShareConfined pins the UNC-authority fix (HIGH P):
+// `//Windows/share/report.txt` is a forward-slash UNC share naming server
+// "Windows". The old audit collapsed the doubled leading slash and then
+// canonicalized it into the trusted drive path `C:\Windows\share\
+// report.txt`, so the audit approved the token while the child opened the
+// network share. UNC authority must survive the audit and be confined like
+// any absolute path, in both separator spellings and both argv forms.
+//
+// Windows-only (//go:build windows): compiled by `GOOS=windows go vet` and
+// `GOOS=windows go test -c` in a Linux checkout, and executed by the
+// `windows` job in .github/workflows/test.yml on windows-latest, which runs
+// the full `go test ./...` suite. It never runs on a Linux host.
+func TestAuditWindowsUNCShareConfined(t *testing.T) {
+	ws := t.TempDir()
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{ws}),
+		ReadRoots:      normalizeRoots([]string{ws}),
+	}
+	// Keep the real trusted set: the reported bypass relied on C:\Windows
+	// being trusted, so the share must reject on its own authority.
+	cases := []struct {
+		name    string
+		command string
+		args    []string
+	}{
+		{name: "forward-slash shell form", command: `type //Windows/share/report.txt`},
+		{name: "backslash shell form", command: `type \\Windows\share\report.txt`},
+		{name: "forward-slash explicit", command: "type", args: []string{"//Windows/share/report.txt"}},
+		{name: "backslash explicit", command: "type", args: []string{`\\Windows\share\report.txt`}},
+		{name: "backslash UNC with spaces explicit", command: "type", args: []string{`\\Windows\share\a b.txt`}},
+		// Redundant leading separators take the same UNC-authority branch:
+		// filepath.VolumeName reports a `//`-prefixed token as a volume even
+		// without a parseable share, so there is no separate "ambiguous
+		// prefix" verdict to reach - the token is confined, not collapsed
+		// onto the current drive's trusted root.
+		{name: "triple-slash variant", command: `type ///Windows/share/report.txt`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := AuditSystemCommandPaths(sb, tc.command, tc.args, ws)
+			if err == nil {
+				t.Fatalf("AuditSystemCommandPaths(%q, %v): expected UNC rejection, got nil", tc.command, tc.args)
+			}
+			// Pin the verdict to the read-root confinement error: the
+			// share's network authority makes it sit outside every local
+			// read root, so this is the only rejection it can produce.
+			if !strings.Contains(err.Error(), "outside the sandbox") {
+				t.Fatalf("error %q must name UNC read-root confinement", err)
+			}
+		})
+	}
+
+	// Control: an operator-listed UNC read root admits that exact share, so
+	// the rejection is confinement, not a blanket denial.
+	sbUNC := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{ws}),
+		ReadRoots:      append(normalizeRoots([]string{ws}), `\\server\share`),
+	}
+	for _, command := range []string{`type \\server\share\report.txt`, `type //server/share/report.txt`} {
+		if err := AuditSystemCommandPaths(sbUNC, command, nil, ws); err != nil {
+			t.Errorf("operator-listed UNC read root must allow %q, got %v", command, err)
+		}
+	}
+}
+
 // TestAuditWindowsEmbeddedBackslashEscapes pins the embedded-backslash fix:
 // on Windows a backslash is a path separator, never a shell escape. The old
 // unescape folded "..\..\secret" into the in-workspace name "....secret", so
@@ -385,6 +452,355 @@ func TestAuditWindowsEmbeddedBackslashEscapes(t *testing.T) {
 	// rejection is the escape/denied shape, not a blanket denial.
 	if err := AuditSystemCommandPaths(sb, `cat sub\notes.txt`, nil, ws); err != nil {
 		t.Fatalf(`cat sub\notes.txt must be allowed, got %v`, err)
+	}
+}
+
+// TestAuditWindowsMixedSeparatorDevicePrefix pins the mixed-separator
+// device-prefix spellings. checkPathAlias rejects the literal `\\?\` /
+// `\\.\` forms and the forward-slash `//?/` / `//./` forms.
+//
+// The single-leading-backslash form `\/?/C:\x` (its first two bytes are `\`
+// then `/`) is none of those, and it is NOT newly rejected. Go's filepath
+// still recognizes it as a Root Local Device path - pathHasPrefixFold treats
+// `/` and `\` as equivalent, so VolumeName's `\\?` branch matches - but the
+// reported volume is `\/?/C:`, which starts with neither `\\` nor `//`, so
+// isUNCVolume is false and the audit takes the ordinary absolute
+// canonicalization path, exactly as at HEAD: filepath.Abs Clean's the
+// absolute form, Clean's trailing FromSlash runs over the WHOLE reassembled
+// path (volume included), yielding `\\?\C:\x`, and canonicalizePath's `\\?\`
+// fold (in pathcanonical_windows.go) strips that prefix, leaving the
+// drive-qualified `C:\x` that the os.Stat probe resolves. The assertions for
+// this spelling therefore document unchanged HEAD behavior: denied outside
+// every read root, and folded to the plain drive path at the
+// canonicalization layer.
+//
+// The spelling the isUNCVolume gate newly classifies as UNC is the
+// DOUBLE-backslash mixed device form `\\?/C:\x` (VolumeName `\\?/C:`, which
+// does start with `\\`), as is the literal `\\?\C:\x` - the latter HEAD
+// already rejected earlier via checkPathAliasGlobal. A token so classified is
+// confined as an absolute path instead of being folded to its plain drive
+// spelling, so it is refused when it sits outside every read root. Refusing a
+// device namespace rather than normalizing it is the fail-closed verdict (the
+// namespace bypasses Win32 normalization entirely); this is a tightening of
+// the `\\?/` spelling, not a functional regression.
+//
+// The sibling `\/?/UNC\server\share\x` spelling is the single-backslash form,
+// so it is not classified UNC either: it takes the same Root Local Device
+// branch but names a UNC share. After Clean it is
+// `\\?\UNC\server\share\x`; a naive prefix strip left the RELATIVE
+// `UNC\server\share\x`, which os.Stat resolved against the process CWD. An
+// attacker who planted a `UNC` entry in the working directory was therefore
+// approved for `C:\cwd\UNC\server\share\x` while the child opened
+// `\\server\share\x`. canonicalizePath now folds that device form back to
+// `\\server\share\x` (or refuses a non-rooted remainder), so the share is
+// confined on its own authority; the body plants the decoy and asserts the
+// rejection.
+//
+// Ground truth: this test executes only on the windows-latest CI job (the
+// `windows` job in .github/workflows/test.yml runs the full `go test ./...`
+// suite there), and is never run on a Linux host - a Linux checkout only
+// compile-checks it with `GOOS=windows go vet` and `GOOS=windows go test -c`.
+// The Win32 resolution of these exotic spellings is taken from Go's
+// path/filepath and internal/filepathlite source plus Microsoft's Win32
+// path-format documentation, not from a runtime probe on the host that
+// authored the test.
+func TestAuditWindowsMixedSeparatorDevicePrefix(t *testing.T) {
+	ws := t.TempDir()
+	vol := filepath.VolumeName(ws)
+	if len(vol) != 2 || vol[1] != ':' {
+		t.Skipf("temp workspace %q is not on a drive-letter volume", ws)
+	}
+	// Measure confinement against the read roots alone; a trusted system
+	// dir must not be able to mask the verdict.
+	origTrusted := trustedExecDirs
+	trustedExecDirs = nil
+	t.Cleanup(func() { trustedExecDirs = origTrusted })
+
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{ws}),
+		ReadRoots:      normalizeRoots([]string{ws}),
+	}
+
+	// Outside the read root. `\/?/C:\x` is unchanged from HEAD: isUNCVolume
+	// is false for the single-`\` spelling, so canonicalizePath folds it to
+	// `C:\x` and it is confined exactly like that plain path. `\\?/C:\x` is
+	// the double-`\` spelling the isUNCVolume gate newly classifies UNC; it
+	// is confined as an absolute device path and refused here because it sits
+	// outside every read root. (The literal `\\?\C:\x` never reaches this
+	// branch: checkPathAliasGlobal rejects the device namespace first.)
+	for _, tok := range []string{`\/?/C:\x`, `\\?/C:\x`, `C:\x`} {
+		err := AuditSystemCommandPaths(sb, "type", []string{tok}, ws)
+		if err == nil {
+			t.Fatalf("AuditSystemCommandPaths(%q): expected read-root confinement, got nil", tok)
+		}
+		if !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("AuditSystemCommandPaths(%q): want outside-sandbox confinement, got %v", tok, err)
+		}
+	}
+
+	// Inside the read root: the single-`\` mixed prefix applied to the
+	// workspace names the same in-root path as the plain absolute spelling.
+	// Pin that at the canonicalization layer this file hardens: the audit's
+	// verdict for a device-shaped token also depends on how systemexec.go
+	// classifies it (device drive vs UNC), which is outside this test's
+	// surface; the `\\?/` spelling's audit verdict is asserted above.
+	inside := `\/?/` + ws
+	gotInside, err := canonicalizePath(inside, false)
+	if err != nil {
+		t.Fatalf("canonicalizePath(%q): %v", inside, err)
+	}
+	if !within(ws, gotInside) {
+		t.Fatalf("canonicalizePath(%q) = %q, want a path under %q", inside, gotInside, ws)
+	}
+
+	// Sibling device-UNC spelling: Clean folds it to
+	// `\\?\UNC\server\share\x`, whose prefix strip used to leave the
+	// relative `UNC\server\share\x` for os.Stat to resolve against the CWD.
+	// Plant that tree in the working directory and make it the process CWD,
+	// so the pre-fix code would have passed the audit by resolving the
+	// decoy inside the read root.
+	uncDecoy := filepath.Join(ws, "UNC", "server", "share")
+	if err := os.MkdirAll(uncDecoy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(uncDecoy, "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(ws)
+	for _, tok := range []string{`\/?/UNC/server/share/x`, `\/?/UNC\server\share\x`} {
+		err := AuditSystemCommandPaths(sb, "type", []string{tok}, ws)
+		if err == nil {
+			t.Fatalf("AuditSystemCommandPaths(%q): device-UNC spelling must be rejected, got nil", tok)
+		}
+		if !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("AuditSystemCommandPaths(%q): want outside-sandbox rejection, got %v", tok, err)
+		}
+	}
+}
+
+// TestCanonicalizePathDeviceForms pins canonicalizePath's handling of the
+// Root Local Device spellings that filepath.Abs returns when a
+// mixed-separator token is folded by Clean's FromSlash pass:
+//
+//   - `\\?\C:\x` -> `C:\x` (drive-qualified remainder, unchanged)
+//   - `\/?/C:\x` -> `C:\x` (the same drive path through the mixed spelling)
+//   - `\\?\UNC\server\share\x` -> `\\server\share\x` (device UNC folded back
+//     to its network authority, never resolved against the CWD)
+//   - `\/?/UNC/server/share/x` -> the same UNC authority
+//   - `\\?\relative\x` -> error (a remainder that is neither rooted nor
+//     drive-qualified is refused, never resolved against the CWD)
+//
+// The device-fold itself is asserted directly on foldDeviceRemainder, so the
+// UNC cases never open an SMB share on the runner. The end-to-end cases use a
+// CWD that holds a decoy `relative\x` tree: the pre-fix prefix strip resolved
+// that relative remainder against the CWD, so the assertions below fail if the
+// regression returns.
+//
+// Ground truth: executes only on the windows-latest CI job; a Linux checkout
+// only compile-checks it with `GOOS=windows go vet` and `GOOS=windows go
+// test -c`. The Win32 behaviour of the exotic spellings is taken from Go's
+// path/filepath and internal/filepathlite source plus Microsoft's Win32
+// path-format documentation, not from a runtime probe on this host.
+func TestCanonicalizePathDeviceForms(t *testing.T) {
+	// Clean folds the mixed separators inside the volume too: FromSlash runs
+	// over the whole reassembled path, producing the device spelling with no
+	// handle probe involved.
+	for _, tc := range []struct{ in, want string }{
+		{`\/?/C:\x`, `\\?\C:\x`},
+		{`\/?/UNC/server/share/x`, `\\?\UNC\server\share\x`},
+		{`\/?/relative/x`, `\\?\relative\x`},
+	} {
+		if got := filepath.Clean(tc.in); got != tc.want {
+			t.Errorf("filepath.Clean(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// String fold: no handle probe, so the UNC cases never touch the network.
+	foldCases := []struct {
+		rest string
+		want string
+		ok   bool
+	}{
+		{rest: `C:\x`, want: `C:\x`, ok: true},
+		{rest: `\x`, want: `\x`, ok: true},
+		{rest: `UNC\server\share\x`, want: `\\server\share\x`, ok: true},
+		{rest: `unc\server\share\x`, want: `\\server\share\x`, ok: true}, // device names are case-insensitive
+		{rest: `UNC\server\share`, want: `\\server\share`, ok: true},
+		{rest: `relative\x`, ok: false},
+		{rest: `UNC`, ok: false}, // malformed: no server/share component
+		{rest: `Volume{abc}\x`, ok: false},
+		{rest: `C:x`, ok: false}, // drive-relative, not anchored
+	}
+	for _, tc := range foldCases {
+		got, ok := foldDeviceRemainder(tc.rest)
+		if ok != tc.ok {
+			t.Errorf("foldDeviceRemainder(%q): ok=%v, want %v", tc.rest, ok, tc.ok)
+			continue
+		}
+		if ok && got != tc.want {
+			t.Errorf("foldDeviceRemainder(%q): got %q, want %q", tc.rest, got, tc.want)
+		}
+	}
+
+	// Tie the fold to the value the prefix strip actually produces:
+	// Clean keeps the `\\?\` device prefix, the strip removes it, and the
+	// remainder folds to the real share.
+	rest := strings.TrimPrefix(filepath.Clean(`\\?\UNC\server\share\x`), `\\?\`)
+	if rest != `UNC\server\share\x` {
+		t.Fatalf("device-UNC prefix strip: got %q, want %q", rest, `UNC\server\share\x`)
+	}
+	if got, ok := foldDeviceRemainder(rest); !ok || got != `\\server\share\x` {
+		t.Errorf("pipeline fold of device UNC: got %q, ok=%v, want %q", got, ok, `\\server\share\x`)
+	}
+
+	// End-to-end drive forms canonicalize to the plain drive path. Plant a
+	// decoy relative tree in the CWD so a CWD-relative resolution would be
+	// observable below.
+	decoyRoot := t.TempDir()
+	vol := filepath.VolumeName(decoyRoot)
+	if len(vol) != 2 || vol[1] != ':' {
+		t.Skipf("temp dir %q is not on a drive-letter volume", decoyRoot)
+	}
+	if err := os.MkdirAll(filepath.Join(decoyRoot, "relative"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(decoyRoot, "relative", "x"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(decoyRoot)
+
+	wantDrive := vol + `\x`
+	for _, tok := range []string{`\\?\` + wantDrive, `\/?/` + wantDrive} {
+		got, err := canonicalizePath(tok, false)
+		if err != nil {
+			t.Errorf("canonicalizePath(%q): %v", tok, err)
+			continue
+		}
+		if !strings.EqualFold(got, wantDrive) {
+			t.Errorf("canonicalizePath(%q): got %q, want %q", tok, got, wantDrive)
+		}
+	}
+
+	// The mixed-separator spelling of an in-root drive path canonicalizes to
+	// that same in-root path, so the fold never turns it into an out-of-root
+	// token.
+	inRoot := `\/?/` + decoyRoot
+	if got, err := canonicalizePath(inRoot, false); err != nil {
+		t.Fatalf("canonicalizePath(%q): %v", inRoot, err)
+	} else if !within(decoyRoot, got) {
+		t.Fatalf("canonicalizePath(%q) = %q, want a path under %q", inRoot, got, decoyRoot)
+	}
+
+	// A device remainder that is neither rooted nor drive-qualified is
+	// refused rather than resolved against the CWD (the decoy would
+	// otherwise be returned).
+	if got, err := canonicalizePath(`\\?\relative\x`, false); err == nil {
+		t.Fatalf(`canonicalizePath(\\?\relative\x): expected refusal, got %q`, got)
+	} else if !strings.Contains(err.Error(), "not rooted or drive-qualified") {
+		t.Fatalf(`canonicalizePath(\\?\relative\x): want refusal error, got %v`, err)
+	}
+}
+
+// TestPlainFinalPathDeviceForms pins the exit-side device fold in
+// finalPathByHandle: every caller of canonicalizePath (ResolveScopedPath,
+// auditCandidatePaths, DeniedPath) must receive an absolute path, so a
+// GetFinalPathNameByHandle result for a UNC share has to fold back to
+// `\\server\share\x` rather than the relative `UNC\server\share\x` a bare
+// prefix strip leaves behind. The refusal case keeps a device remainder that
+// is neither rooted nor drive-qualified (a drive-letter-less `Volume{...}`)
+// from being mistaken for an on-disk authority.
+//
+// Ground truth: executes only on the windows-latest CI job (the `windows` job
+// in .github/workflows/test.yml runs the full `go test ./...` suite there);
+// a Linux checkout only compile-checks it with `GOOS=windows go vet` and
+// `GOOS=windows go test -c`. The device spelling is taken from Go's
+// path/filepath source (VOLUME_NAME_DOS returns a Root Local Device path) plus
+// Microsoft's Win32 path-format documentation, not from a runtime probe on
+// this host.
+func TestPlainFinalPathDeviceForms(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: `\\?\C:\x`, want: `C:\x`},
+		{in: `\\?\UNC\server\share\x`, want: `\\server\share\x`},
+		{in: `\\?\unc\server\share\x`, want: `\\server\share\x`}, // device names are case-insensitive
+		{in: `C:\x`, want: `C:\x`},                               // already plain; the fold must be a no-op
+		{in: `\\?\Volume{6a1f2c3e}\x`, wantErr: true},
+	} {
+		got, err := plainFinalPath(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("plainFinalPath(%q): expected refusal, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("plainFinalPath(%q): %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("plainFinalPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if !filepath.IsAbs(got) {
+			t.Errorf("plainFinalPath(%q) = %q, want an absolute result", tc.in, got)
+		}
+	}
+}
+
+// TestCanonicalRootDeviceNamespace pins canonicalRoot's exclusion of device
+// namespaces from the UNC pass-through. `\\?\C:\ws` is reported by
+// filepath.VolumeName as a `\\`-shaped volume, so the old isUNCVolume guard
+// returned it verbatim; a candidate canonicalized to the plain `C:\ws\...`
+// then failed `within` against it (and a token spelled in device form could
+// match the raw root while canonicalized deny-root comparisons missed it).
+// A root written in device spelling must instead canonicalize to the same
+// plain form as its candidates, while a genuine `\\server\share` root keeps
+// its network authority as written.
+//
+// Ground truth: executes only on the windows-latest CI job (the `windows` job
+// in .github/workflows/test.yml runs the full `go test ./...` suite there);
+// a Linux checkout only compile-checks it with `GOOS=windows go vet` and
+// `GOOS=windows go test -c`. The device and UNC volume forms are taken from Go's
+// path/filepath and internal/filepathlite source plus Microsoft's Win32
+// path-format documentation, not from a runtime probe on this host.
+func TestCanonicalRootDeviceNamespace(t *testing.T) {
+	// String classification: only a device prefix - in either separator
+	// style - is excluded from the UNC pass-through.
+	for _, p := range []string{`\\?\C:\x`, `\\.\C:\x`, `//?/C:/x`, `//./C:/x`, `\\?\UNC\server\share`} {
+		if !isDeviceNamespacePath(p) {
+			t.Errorf("isDeviceNamespacePath(%q) = false, want true", p)
+		}
+	}
+	for _, p := range []string{`\\server\share`, `//server/share`, `C:\x`, `\x`, `\\?`, `\\.`, ``} {
+		if isDeviceNamespacePath(p) {
+			t.Errorf("isDeviceNamespacePath(%q) = true, want false", p)
+		}
+	}
+
+	dir := t.TempDir()
+	vol := filepath.VolumeName(dir)
+	if len(vol) != 2 || vol[1] != ':' {
+		t.Skipf("temp dir %q is not on a drive-letter volume", dir)
+	}
+	want, err := canonicalizePath(dir, false)
+	if err != nil {
+		t.Fatalf("canonicalizePath(%q): %v", dir, err)
+	}
+	candidate := filepath.Join(want, "candidate.txt")
+	if got := canonicalRoot(`\\?\` + dir); !strings.EqualFold(got, want) {
+		t.Errorf("canonicalRoot(device root) = %q, want the plain canonical form %q", got, want)
+	}
+	if !within(`\\?\`+dir, candidate) {
+		t.Errorf("within(device root, %q) = false; a device-spelled root must confine its canonical candidates", candidate)
+	}
+
+	// A genuine UNC root keeps its authority: canonicalizePath would degrade
+	// the share onto the current drive, so the pass-through must stay.
+	if got, want := canonicalRoot(`\\server\share`), `\\server\share`; got != want {
+		t.Errorf("canonicalRoot(UNC root) = %q, want the root as written %q", got, want)
 	}
 }
 
