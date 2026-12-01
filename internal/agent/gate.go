@@ -885,6 +885,29 @@ func hasTarListFlag(argv []string) bool {
 			}
 			continue
 		}
+		// GNU tar old option style: only the first word after the binary
+		// may be a dashless option cluster ("tar tf a.tar" is "tar -tf
+		// a.tar"), so walk it exactly like the dashed form below.
+		// Later dashless words are operands.
+		if i == 1 && a != "" && a[0] != '-' {
+			rest := a
+			for j := 0; j < len(rest); j++ {
+				if rest[j] == 't' {
+					list = true
+				}
+				if tarValueShortOptions[rest[j]] {
+					if j == len(rest)-1 {
+						// Trailing value-taking letter: the next token
+						// is its value.
+						i++
+					}
+					// Otherwise the rest of the cluster is the attached
+					// value; nothing after it is a flag.
+					break
+				}
+			}
+			continue
+		}
 		// Combined short flags like -tvf, -xvf, -xCfdir. Walk the cluster
 		// so a t before a value-taking letter counts and a t consumed as
 		// that letter's value does not.
@@ -2497,12 +2520,13 @@ func unresolvedCommandAskReason(seg []string) string {
 // expansion packed inside the quoted operand). Payloads that cannot be
 // re-lexed are left to carrierInterpreterEscalation's fail-closed Ask.
 func carrierPayloadAskEscalation(payload string, depth int) *GateDecision {
+	var payloadAsk *GateDecision
 	for _, seg := range shellSegmentArgvs(payload) {
 		if len(seg) == 0 {
 			continue
 		}
-		if d := shellAskLegs(seg, RiskUnknown); d != nil {
-			return d
+		if d, deny := deferAskNote(&payloadAsk, shellAskLegs(seg, RiskUnknown)); deny {
+			return &d
 		}
 		for i, tok := range seg {
 			if tok == "" || strings.HasPrefix(tok, "-") || envAssignRe.MatchString(tok) {
@@ -2519,13 +2543,18 @@ func carrierPayloadAskEscalation(payload string, depth int) *GateDecision {
 				return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: carrierPayloadDepthReason}
 			}
 			for _, p := range payloads {
-				if d := carrierPayloadAskEscalation(p, depth+1); d != nil {
-					return d
+				// Run the interpreter/script-content leg at every nesting
+				// level, not only the outer payload: a hard-deny packed one
+				// carrier deeper ("sudo -s '... ; sudo -s \"bash evil.sh\"'")
+				// must still be authoritative. Ask is retained and returned
+				// only after every payload was scanned; Deny returns now.
+				if d, deny := deferAskNote(&payloadAsk, carrierInterpreterEscalationDepth(p, depth+1)); deny {
+					return &d
 				}
 			}
 		}
 	}
-	return nil
+	return payloadAsk
 }
 
 // carrierInterpreterEscalation runs the shared interpreter escalation
@@ -2544,6 +2573,15 @@ func carrierPayloadAskEscalation(payload string, depth int) *GateDecision {
 // and returned only after every segment and the Ask-only payload legs have
 // been scanned.
 func carrierInterpreterEscalation(payload string) *GateDecision {
+	return carrierInterpreterEscalationDepth(payload, 0)
+}
+
+// carrierInterpreterEscalationDepth is carrierInterpreterEscalation with the
+// shared carrier depth budget threaded through. The nested carrier payload
+// walk (carrierPayloadAskEscalation) re-enters here instead of only running
+// the Ask-only legs, so interpreter/script-content hard-deny is applied at
+// every carrier level, not just the outermost one.
+func carrierInterpreterEscalationDepth(payload string, depth int) *GateDecision {
 	segs := shellSegmentArgvs(payload)
 	if len(segs) == 0 {
 		return &GateDecision{Action: ActionAsk, Risk: RiskUnknown, Reason: "unparseable shell-carrier payload requires user approval"}
@@ -2564,7 +2602,7 @@ func carrierInterpreterEscalation(payload string) *GateDecision {
 	// them on the same re-lexed payload after the interpreter legs. Keep
 	// the interpreter verdict first: an opaque-code Ask stays the more
 	// specific reason.
-	if d, deny := deferAskNote(&payloadAsk, carrierPayloadAskEscalation(payload, 0)); deny {
+	if d, deny := deferAskNote(&payloadAsk, carrierPayloadAskEscalation(payload, depth)); deny {
 		return &d
 	}
 	return payloadAsk
@@ -5143,8 +5181,26 @@ func toolOptionEnvAskReason(seg []string) string {
 // chdirShortFlagCluster reports whether a dash-prefixed tar/make short token
 // carries the -C directory flag, including attached values and bundles
 // ("-Cdir", "-xCf"). A leading "--" long option is never a short cluster.
+// The cluster is walked left to right and stops at the first value-taking
+// letter (tarValueShortOptions), exactly like the utility's getopt: the rest
+// of the cluster is that option's attached value, so a C inside it
+// ("-tfArchiveC.tar" names the archive ArchiveC.tar) is data, not -C.
 func chdirShortFlagCluster(a string) bool {
-	return a == "-C" || (len(a) > 2 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'C'))
+	if a == "-C" {
+		return true
+	}
+	if len(a) <= 2 || a[0] != '-' || a[1] == '-' {
+		return false
+	}
+	for j := 1; j < len(a); j++ {
+		if a[j] == 'C' {
+			return true
+		}
+		if tarValueShortOptions[a[j]] {
+			return false
+		}
+	}
+	return false
 }
 
 // utilityChdirAskReason returns a non-empty Ask reason when a make/tar tail
@@ -5732,12 +5788,14 @@ const envSplitUnknown = "__env_split_unknown__"
 //
 // Cross-layer contract: the gate splice is an over-approximation kept
 // inline in the option stream (the env layers are preserved for the
-// per-position token scans). It splices -S at any position before "--",
-// while the sandbox spliceEnvLayer stops at the utility position and
-// unwraps+collects (utility plus chdir operands). The divergence after
-// the utility is fail-closed over-approximation, pinned by
-// TestExpandSpliceOverApprox; keep the option-position table in sync
-// with the sandbox mirror (TestSpliceEnvLayerTable) by construction.
+// per-position token scans). A raw -S is still spliced at any position
+// before "--" (pinned by TestExpandSpliceOverApprox); when a splice emits
+// the utility word itself, the remaining original tokens are that utility's
+// operands and are appended verbatim instead (a nested env utility is the
+// exception: its own -S stream must keep expanding). The sandbox
+// spliceEnvLayer stops at the utility position and unwraps+collects (utility
+// plus chdir operands); keep the option-position table in sync with the
+// sandbox mirror (TestSpliceEnvLayerTable) by construction.
 //
 // When the stream has no -S/--split-string in option position before "--",
 // expansion is the identity and the input slice is returned as-is (no
@@ -5745,7 +5803,9 @@ const envSplitUnknown = "__env_split_unknown__"
 // the operand of a preceding value-taking option is data, not a flag
 // (envShortTakesNext + envLongTakesNext, mirroring unwrapEnvTrampoline's
 // left-to-right getopt walk), so `env -u -S rm ls -rf target` expands to
-// itself and the utility stays rm.
+// itself and the utility stays rm. The same rule applies to a value-taking
+// option EMITTED by a splice: `env '-S-u' -S rm echo tmp` splices to "-u",
+// whose operand is the original "-S", so the utility stays rm (CRITICAL).
 func expandEnvSplitString(rest []string) ([]string, bool) {
 	if !containsEnvSplitString(rest) {
 		// No -S/--split-string before "--": expansion is the identity.
@@ -5755,17 +5815,23 @@ func expandEnvSplitString(rest []string) ([]string, bool) {
 		// read-only.
 		return rest, false
 	}
-	expanded, bad := expandEnvSplitOnce(rest)
+	expanded, bad, settled := expandEnvSplitOnce(rest)
 	if bad {
 		return expanded, true
+	}
+	if settled {
+		return expanded, false
 	}
 	for d := 0; d < 31; d++ {
 		if !containsEnvSplitString(expanded) {
 			break
 		}
-		next, bad := expandEnvSplitOnce(expanded)
+		next, bad, settled := expandEnvSplitOnce(expanded)
 		if bad {
 			return next, true
+		}
+		if settled {
+			return next, false
 		}
 		if tokensEqual(expanded, next) {
 			break
@@ -5779,10 +5845,11 @@ func expandEnvSplitString(rest []string) ([]string, bool) {
 }
 
 // containsEnvSplitString reports whether the stream still carries an
-// unexpanded -S/--split-string flag anywhere before a "--" stop.
-// The gate splice is deliberately any-position (fail-closed
-// over-approximation: a -S behind a nested env utility still re-enters),
-// unlike the sandbox splice which stops at the utility. See the
+// unexpanded -S/--split-string flag anywhere before a "--" stop. The scan
+// itself is deliberately any-position (fail-closed over-approximation: a -S
+// behind a nested env utility still re-enters), unlike the sandbox splice
+// which stops at the utility; the emitter stops verbatim at a non-env
+// utility it splices out, but raw streams keep the over-approx. See the
 // expandEnvSplitString contract and TestExpandSpliceOverApprox.
 //
 // Value positions are not option positions: a token consumed as the
@@ -5837,7 +5904,99 @@ func tokensEqual(a, b []string) bool {
 	return true
 }
 
-func expandEnvSplitOnce(rest []string) ([]string, bool) {
+// envSplitUtilityIndex returns the index within one -S/--split-string
+// splice's emitted tokens of the env utility word (the first non-option,
+// non-assignment word after the emitted options), or -1 when the splice
+// emitted only options and assignments. Operands of emitted value-taking
+// options are skipped so "-u FOO rm" reports rm. Once the utility is
+// emitted, every remaining ORIGINAL token is its operand and must be kept
+// verbatim, never rescanned as an env option (LOW: `env -S 'printf %s' -u`
+// runs `printf %s -u`, the "-u" is printf's operand).
+func envSplitUtilityIndex(toks []string) int {
+	skipNext := false
+	for j, t := range toks {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if t == "--" {
+			if j+1 < len(toks) {
+				return j + 1
+			}
+			return -1
+		}
+		if t == "-" {
+			return j
+		}
+		if envAssignRe.MatchString(t) {
+			continue
+		}
+		if strings.HasPrefix(t, "--") {
+			if envLongTakesNext(t) {
+				skipNext = true
+			}
+			continue
+		}
+		if len(t) > 1 && t[0] == '-' {
+			if envShortTakesNext(t) {
+				skipNext = true
+			}
+			continue
+		}
+		return j
+	}
+	return -1
+}
+
+// envSplitLastTakesNext reports whether the last token emitted by a splice is
+// itself an env value-taking option, so the next ORIGINAL token is its
+// operand and must be appended verbatim rather than rescanned. The emitted
+// -u in `env '-S-u' -S rm echo tmp` consumes the original -S; rescanning it
+// used to splice rm away and misidentify the utility as echo (CRITICAL).
+func envSplitLastTakesNext(emitted []string) bool {
+	if len(emitted) == 0 {
+		return false
+	}
+	last := emitted[len(emitted)-1]
+	switch {
+	case strings.HasPrefix(last, "--"):
+		return envLongTakesNext(last)
+	case len(last) > 1 && last[0] == '-':
+		return envShortTakesNext(last)
+	}
+	return false
+}
+
+// envSplitEmitted handles the post-emission bookkeeping shared by the short
+// and long -S/--split-string legs: when the splice emitted the utility, the
+// remaining original tokens are its operands (append verbatim and stop);
+// otherwise an emitted trailing value-taking option owns the next original
+// token, which is appended verbatim and skipped. It returns the expanded
+// stream, the advanced index, whether this pass is done, whether the stream
+// is unparseable, and whether the fixpoint may stop (the utility was reached;
+// a nested env utility is the exception because its own -S options still
+// belong to the next env layer).
+func envSplitEmitted(expanded, toks, rest []string, i int) (out []string, next int, done, bad, settled bool) {
+	if u := envSplitUtilityIndex(toks); u >= 0 {
+		return append(expanded, rest[i+1:]...), i, true, false, !envSplitUtilityIsEnv(toks[u])
+	}
+	if !envSplitLastTakesNext(expanded) {
+		return expanded, i, false, false, false
+	}
+	if i+1 >= len(rest) {
+		return []string{envSplitUnknown}, i, true, true, true
+	}
+	return append(expanded, rest[i+1]), i + 1, false, false, false
+}
+
+// envSplitUtilityIsEnv reports whether the emitted utility word is env(1)
+// itself, so its remaining tokens are a nested env option stream that the
+// fixpoint still has to splice.
+func envSplitUtilityIsEnv(tok string) bool {
+	return strings.ToLower(resolveBinaryBase(stripSubstPrefix(tok))) == "env"
+}
+
+func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 	expanded := make([]string, 0, len(rest))
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -5858,16 +6017,24 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 			if resolveEnvLong(name) == envLongSplitString {
 				if !hasVal {
 					if i+1 >= len(rest) {
-						return []string{envSplitUnknown}, true
+						return []string{envSplitUnknown}, true, true
 					}
 					val = rest[i+1]
 					i++
 				}
 				toks, ok := sandbox.SplitEnvSplitString(val)
 				if !ok {
-					return []string{envSplitUnknown}, true
+					return []string{envSplitUnknown}, true, true
 				}
 				expanded = append(expanded, toks...)
+				var done, bad, settled bool
+				expanded, i, done, bad, settled = envSplitEmitted(expanded, toks, rest, i)
+				if bad {
+					return expanded, true, true
+				}
+				if done {
+					return expanded, false, settled
+				}
 				continue
 			}
 			// A separate-value long option consumes its operand: the
@@ -5878,7 +6045,7 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 				if i+1 >= len(rest) {
 					// Trailing value-taker without its operand: fail
 					// closed like unwrapEnvTrampoline (never bare env).
-					return []string{envSplitUnknown}, true
+					return []string{envSplitUnknown}, true, true
 				}
 				expanded = append(expanded, a, rest[i+1])
 				i++
@@ -5898,19 +6065,27 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 					// Trailing S: the value is the next token
 					// ("-S VALUE", "-iS VALUE").
 					if i+1 >= len(rest) {
-						return []string{envSplitUnknown}, true
+						return []string{envSplitUnknown}, true, true
 					}
 					val = rest[i+1]
 					i++
 				}
 				toks, ok := sandbox.SplitEnvSplitString(val)
 				if !ok {
-					return []string{envSplitUnknown}, true
+					return []string{envSplitUnknown}, true, true
 				}
 				if prefix := a[1:k]; prefix != "" {
 					expanded = append(expanded, "-"+prefix)
 				}
 				expanded = append(expanded, toks...)
+				var done, bad, settled bool
+				expanded, i, done, bad, settled = envSplitEmitted(expanded, toks, rest, i)
+				if bad {
+					return expanded, true, true
+				}
+				if done {
+					return expanded, false, settled
+				}
 				continue
 			}
 			// A trailing value-taking cluster member (-u/-C/-a) consumes
@@ -5919,7 +6094,7 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 			// "-S" and runs rm). Keep both tokens verbatim.
 			if envShortTakesNext(a) {
 				if i+1 >= len(rest) {
-					return []string{envSplitUnknown}, true
+					return []string{envSplitUnknown}, true, true
 				}
 				expanded = append(expanded, a, rest[i+1])
 				i++
@@ -5930,7 +6105,7 @@ func expandEnvSplitOnce(rest []string) ([]string, bool) {
 		}
 		expanded = append(expanded, a)
 	}
-	return expanded, false
+	return expanded, false, false
 }
 
 // unwrapEnvTrampoline resolves one leading env(1) layer (F1):
@@ -6882,9 +7057,16 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// rule and re-prompted on every call ("policy shell * -> ask"
 		// on "git -C /x status" lost the rule behind the git-directory
 		// override Ask). Prefer the policy Ask when it has a rule;
-		// otherwise keep the more specific gate reason.
-		if policyAsk != nil && policyAsk.PolicyRule != nil {
-			return *policyAsk
+		// otherwise keep the more specific gate reason but merge the
+		// policy detail so a flow-caused ask keeps its "flow:" marker
+		// and therefore a non-empty flow binding (never auto-approved).
+		if policyAsk != nil {
+			if policyAsk.PolicyRule != nil {
+				return *policyAsk
+			}
+			merged := *interpAsk
+			merged.Reason = merged.Reason + "; " + policyAsk.Reason
+			return merged
 		}
 		return *interpAsk
 	}
@@ -6931,6 +7113,16 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 	// downgrade a deny, but still wins over a stored allow.
 	if len(args) == 0 {
 		if reason := shellTrickEscalation(command); reason != "" {
+			// A shell-trick Ask must not drop a matched policy rule (a nil
+			// rule with no policy marker is auto-satisfied by the S22
+			// carried-approval branch). Prefer the rule-bearing policy Ask;
+			// otherwise fold the policy detail into the trick reason.
+			if policyAsk != nil {
+				if policyAsk.PolicyRule != nil {
+					return *policyAsk
+				}
+				reason = reason + "; " + policyAsk.Reason
+			}
 			return GateDecision{Action: ActionAsk, Risk: risk, Reason: reason}
 		}
 	}

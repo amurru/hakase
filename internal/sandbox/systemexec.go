@@ -288,6 +288,18 @@ func ExecPreApproved(reason string) ExecOption {
 // appears twice (exec passes duplicates through and the child reads the
 // first or last depending on libc). ScrubEnv always runs after the merge
 // so secrets and PYTHONPATH-family keys never survive regardless of source.
+//
+// Map keys are appended in sorted order so the same input always renders
+// the same list. This function runs twice per build - once for cmd.Env and
+// once for the cd-expansion audit map (childEnvMap) - and os/exec dedups
+// its copy last-wins (case-insensitively on Windows). Go randomizes map
+// iteration order per call, so an unsorted build let the audit and the
+// child see different values for the same variable: with `HOME` and `Home`
+// in the overlay, `cd $VAR` could be audited in one repository while the
+// child ran in another. Sorting makes both builds identical, so last-wins
+// agrees on both sides. Rejecting case-variant duplicates outright would
+// be the stronger follow-up, but that is a contract change out of scope
+// here.
 func buildEnvList(env map[string]string, bo *execOptions) []string {
 	shadowed := make(map[string]struct{}, len(env))
 	for k := range env {
@@ -304,17 +316,28 @@ func buildEnvList(env map[string]string, bo *execOptions) []string {
 			out = append(out, kv)
 		}
 	} else {
-		for k, v := range bo.replaceEnv {
+		for _, k := range sortedEnvKeys(bo.replaceEnv) {
 			if _, dup := shadowed[k]; dup {
 				continue
 			}
-			out = append(out, k+"="+v)
+			out = append(out, k+"="+bo.replaceEnv[k])
 		}
 	}
-	for k, v := range env {
-		out = append(out, k+"="+v)
+	for _, k := range sortedEnvKeys(env) {
+		out = append(out, k+"="+env[k])
 	}
 	return ScrubEnv(out)
+}
+
+// sortedEnvKeys returns m's keys in ascending order so buildEnvList is
+// deterministic across calls (see the comment on buildEnvList).
+func sortedEnvKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // approvalExpiryOrDefault returns the configured approval expiry, or the
@@ -4340,6 +4363,23 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	if sb.deniedBasename(expanded) {
 		return fmt.Errorf("command references %q which is a denied sensitive file", tok)
 	}
+	// WIN-005: filepath.Glob opens every path it walks, so expanding a UNC
+	// pattern reaches the remote share (SMB/NTLM) BEFORE the read-root
+	// check below can reject it - audit-side access to an unapproved share.
+	// Refuse an unlisted share first; an allowed share keeps the per-match
+	// glob auditing. The share (VolumeName) is checked alongside the literal
+	// because the pattern's own bytes may carry metacharacters that stop
+	// within() from matching a listed ancestor, while a literal under a
+	// listed share still passes through pathInAny(expanded, ...). This only
+	// moves the rejection earlier: every token rejected here was already
+	// rejected by the read-root check below.
+	if uncToken && requireScope {
+		share := filepath.VolumeName(expanded)
+		if !pathInAny(expanded, sb.ReadRoots) && !pathInAny(expanded, trustedExecDirs) &&
+			(share == "" || (!pathInAny(share, sb.ReadRoots) && !pathInAny(share, trustedExecDirs))) {
+			return fmt.Errorf("command references path %q outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json, narrow the command, or drop it from the explicit argv/carrier payload", tok, sb.ReadRoots)
+		}
+	}
 	// Same expansion concern for absolute patterns: "/proj/*/key" passes the
 	// literal checks but may expand into a denied root.
 	if strings.ContainsAny(expanded, "*?[") {
@@ -4362,6 +4402,10 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 // single operand so pathological patterns cannot stall the guard.
 const maxGlobMatches = 1000
 
+// globPaths is filepath.Glob, indirected so a test can prove an unapproved
+// UNC pattern is rejected BEFORE the walk opens the remote share.
+var globPaths = filepath.Glob
+
 // auditGlobExpansions expands a shell-glob path pattern the way sh will
 // (bounded) and applies the deny-root and denied-basename checks to every
 // concrete match. requireScope keeps the read-root confinement for real
@@ -4369,7 +4413,7 @@ const maxGlobMatches = 1000
 // No-match patterns pass through: the spawned shell handles them exactly as
 // it would have without this audit.
 func auditGlobExpansions(sb *SandboxConfig, pattern, tok string, requireScope bool) error {
-	matches, err := filepath.Glob(pattern)
+	matches, err := globPaths(pattern)
 	if err != nil || len(matches) == 0 {
 		return nil
 	}

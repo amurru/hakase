@@ -5,6 +5,7 @@ import (
 	"amurru/hakase/internal/sandbox"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -2590,5 +2591,230 @@ func TestDeferAskNoteFailClosedContract(t *testing.T) {
 	denyDec := &GateDecision{Action: ActionDeny, Risk: RiskHigh, Reason: "deny"}
 	if d, deny := deferAskNote(&ask, denyDec); !deny || d.Action != ActionDeny {
 		t.Fatalf("Deny verdict = (%v, %v), want authoritative deny", d, deny)
+	}
+}
+
+// ---- Gate hardening review pins (fix/gate-hardening) ---- //
+
+func gateAskSB() *sandbox.SandboxConfig {
+	return &sandbox.SandboxConfig{
+		Mode:        sandbox.SandboxModePaths,
+		Permissions: map[string]string{"system_exec": "ask"},
+	}
+}
+
+// TestEnvSplitSpliceEmittedValueTakerKeepsOperand pins the CRITICAL:
+// `env '-S-u' -S rm echo tmp` splices to ["-u"], where the emitted -u takes
+// the ORIGINAL -S as its variable operand, so GNU env runs rm (not echo).
+// The splice used to rescan the original -S, swallow rm into the emitted
+// -u's operand, and resolve the utility to echo (Low, Allow).
+func TestEnvSplitSpliceEmittedValueTakerKeepsOperand(t *testing.T) {
+	rest := ss("-S-u", "-S", "rm", "echo", "tmp")
+	got, bad := expandEnvSplitString(rest)
+	if bad {
+		t.Fatalf("expandEnvSplitString(%q) = unknown, want expansion", rest)
+	}
+	// The -S-u token splices to "-u"; the ORIGINAL -S survives as that
+	// -u's operand and must never be spliced again.
+	want := ss("-u", "-S", "rm", "echo", "tmp")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(%q) = %q, want %q (the emitted -u owns the original -S)", rest, got, want)
+	}
+	eff, isEnv := unwrapEnvTrampoline(append(ss("env"), got...))
+	if !isEnv || len(eff) == 0 || eff[0] != "rm" {
+		t.Fatalf("unwrapEnvTrampoline(env %q) = %q, want rm as the utility", got, eff)
+	}
+
+	sb := gateAskSB()
+	d := EvaluateCommand(sb, `env '-S-u' -S rm echo tmp`, nil)
+	if d.Action != ActionAsk || d.Risk != RiskHigh {
+		t.Fatalf("EvaluateCommand(env -S-u -S rm echo tmp) = %s/%s, want ask/high (%s)", d.Action, d.Risk, d.Reason)
+	}
+
+	// Control: a boolean emitted flag (-i) takes no operand, so the real
+	// -S splices printf and the shape stays the benign allowance.
+	d = EvaluateCommand(sb, `env '-S-i' -S printf echo`, nil)
+	if d.Action != ActionAllow || d.Risk != RiskLow {
+		t.Errorf("EvaluateCommand(env -S-i -S printf echo) = %s/%s, want allow/low (%s)", d.Action, d.Risk, d.Reason)
+	}
+}
+
+// TestEnvSplitUtilityArgsNotEnvOptions pins the LOW: once a spliced
+// non-option, non-assignment word is the env utility, the remaining
+// ORIGINAL tokens are its operands, never env options. GNU env runs
+// `printf %s -u`; the gate used to rescan -u as an env flag and fail closed
+// with the split-string nesting Ask.
+func TestEnvSplitUtilityArgsNotEnvOptions(t *testing.T) {
+	got, bad := expandEnvSplitString(ss("-S", "printf %s", "-u"))
+	if bad {
+		t.Fatalf("expandEnvSplitString(-S 'printf %%s' -u) = unknown, want expansion")
+	}
+	if want := ss("printf", "%s", "-u"); !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(-S 'printf %%s' -u) = %q, want %q", got, want)
+	}
+
+	sb := gateAskSB()
+	d := EvaluateCommand(sb, `env -S 'printf %s' -u`, nil)
+	if d.Action != ActionAllow || d.Risk != RiskLow {
+		t.Errorf("EvaluateCommand(env -S 'printf %%s' -u) = %s/%s, want allow/low (%s)", d.Action, d.Risk, d.Reason)
+	}
+}
+
+// TestTarOldStyleListFlag pins the LOW: GNU tar's old option style accepts
+// a dashless first word, so `tar tf a.tar` lists exactly like `tar -tf`.
+// It used to classify Medium (Ask) while only the dashed form was Low.
+func TestTarOldStyleListFlag(t *testing.T) {
+	cases := []struct {
+		argv []string
+		want CommandRisk
+		list bool
+	}{
+		{argv: ss("tar", "tf", "a.tar"), want: RiskLow, list: true},
+		{argv: ss("tar", "tvf", "a.tar"), want: RiskLow, list: true},
+		{argv: ss("tar", "xf", "a.tar"), want: RiskMedium, list: false},
+	}
+	for _, tc := range cases {
+		if got := classifyRisk(tc.argv); got != tc.want {
+			t.Errorf("classifyRisk(%q) = %s, want %s", tc.argv, got, tc.want)
+		}
+		if got := hasTarListFlag(tc.argv); got != tc.list {
+			t.Errorf("hasTarListFlag(%q) = %v, want %v", tc.argv, got, tc.list)
+		}
+	}
+
+	sb := gateAskSB()
+	if d := EvaluateCommand(sb, "tar tf a.tar", nil); d.Action != ActionAllow || d.Risk != RiskLow {
+		t.Errorf("EvaluateCommand(tar tf a.tar) = %s/%s, want allow/low (%s)", d.Action, d.Risk, d.Reason)
+	}
+	if d := EvaluateCommand(sb, "tar xf a.tar", nil); d.Action != ActionAsk || d.Risk != RiskMedium {
+		t.Errorf("EvaluateCommand(tar xf a.tar) = %s/%s, want ask/medium (%s)", d.Action, d.Risk, d.Reason)
+	}
+}
+
+// TestChdirClusterStopsAtValueTaker pins the LOW: `tar -tfArchiveC.tar`
+// names the archive ArchiveC.tar; the C inside -f's attached operand is not
+// a -C directory override. The cluster walk must stop at the value-taking
+// letter, so neither the direct nor the env -S form asks.
+func TestChdirClusterStopsAtValueTaker(t *testing.T) {
+	if chdirShortFlagCluster("-tfArchiveC.tar") {
+		t.Error("chdirShortFlagCluster(-tfArchiveC.tar) = true, want false (C is inside -f's operand)")
+	}
+	if !chdirShortFlagCluster("-xCf") {
+		t.Error("chdirShortFlagCluster(-xCf) = false, want true")
+	}
+	if !chdirShortFlagCluster("-Cdir") {
+		t.Error("chdirShortFlagCluster(-Cdir) = false, want true")
+	}
+
+	sb := gateAskSB()
+	for _, cmd := range []string{
+		"tar -tfArchiveC.tar",
+		`env -S 'tar -tfArchiveC.tar'`,
+	} {
+		if d := EvaluateCommand(sb, cmd, nil); d.Action != ActionAllow || d.Risk != RiskLow {
+			t.Errorf("EvaluateCommand(%q) = %s/%s, want allow/low (%s)", cmd, d.Action, d.Risk, d.Reason)
+		}
+	}
+	// A real -C still asks.
+	if d := EvaluateCommand(sb, "tar -xCf a.tar", nil); d.Action != ActionAsk {
+		t.Errorf("EvaluateCommand(tar -xCf a.tar) = %s, want ask (%s)", d.Action, d.Reason)
+	}
+}
+
+// TestCarrierNestedInterpreterEscalationDenies pins the HIGH: the
+// shell-carrier payload walk must run the interpreter/script-content leg at
+// every nesting depth. The outer payload's first segment asks on opaque
+// code; a nested sudo carrier whose payload is `bash evil.sh` used to be
+// checked for Ask leaves only, so the rm -rf / script never denied.
+func TestCarrierNestedInterpreterEscalationDenies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX-only: bash script content scan")
+	}
+	dir := t.TempDir()
+	evil := filepath.Join(dir, "evil.sh")
+	if err := os.WriteFile(evil, []byte("#!/bin/bash\nrm -rf /\n"), 0o755); err != nil {
+		t.Fatalf("write evil.sh: %v", err)
+	}
+	sb := round2AllowSB()
+	cmd := `sudo -s 'python3 -c "print(1)" ; sudo -s "bash ` + evil + `"'`
+	d := EvaluateCommand(sb, cmd, nil)
+	if d.Action != ActionDeny {
+		t.Fatalf("EvaluateCommand(%q) = %s, want deny (%s)", cmd, d.Action, d.Reason)
+	}
+	if !strings.Contains(d.Reason, "script contains:") {
+		t.Errorf("EvaluateCommand(%q) reason = %q, want script-content deny", cmd, d.Reason)
+	}
+
+	// Control: the same nested shape with a benign script stays the
+	// retained opaque-code Ask (the fix must not widen Deny).
+	benign := filepath.Join(dir, "benign.sh")
+	if err := os.WriteFile(benign, []byte("#!/bin/bash\necho hello\n"), 0o755); err != nil {
+		t.Fatalf("write benign.sh: %v", err)
+	}
+	cmd = `sudo -s 'python3 -c "print(1)" ; sudo -s "bash ` + benign + `"'`
+	if d := EvaluateCommand(sb, cmd, nil); d.Action != ActionAsk {
+		t.Errorf("EvaluateCommand(%q) = %s, want retained ask (%s)", cmd, d.Action, d.Reason)
+	}
+}
+
+// TestInterpreterAskRetainsFlowPolicyReason pins the HIGH: a flow-caused
+// policy Ask (no matched rule: narrowed label, unmapped action) must keep
+// its "flow:" detail when an interpreter Ask is retained. flowShellAskBinding
+// keys the carried-approval binding on the reason marker, so dropping it let
+// approval.mode=allow auto-approve the interpreter ask.
+func TestInterpreterAskRetainsFlowPolicyReason(t *testing.T) {
+	installTestPolicyV2(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "read", Resource: "*", Effect: permissions.EffectAllow,
+			Delta: &permissions.FlowDelta{Trust: "suspicious"}},
+	}})
+	if !permissions.FlowEnabled() {
+		t.Fatal("FlowEnabled() = false, want the v2 test policy active")
+	}
+	for _, cmd := range []string{"python3 x.py", "bash script.sh"} {
+		d := EvaluateCommandWithLabel(gateAskSB(), cmd, nil, narrowedLabel())
+		if d.Action != ActionAsk {
+			t.Fatalf("EvaluateCommandWithLabel(%q) = %s, want ask (%s)", cmd, d.Action, d.Reason)
+		}
+		if !strings.Contains(d.Reason, "interpreter executing opaque") {
+			t.Errorf("%q reason = %q, want retained interpreter Ask", cmd, d.Reason)
+		}
+		// The S14 shell binding is non-empty exactly when the Ask reason
+		// carries the flow marker (flowShellAskBinding checks "flow:").
+		if !strings.Contains(d.Reason, "flow:") || !strings.Contains(d.Reason, "permissions policy") {
+			t.Errorf("%q reason = %q, want merged flow policy reason (non-nil binding)", cmd, d.Reason)
+		}
+	}
+}
+
+// TestShellTrickAskRetainsMatchedPolicyRule pins the MEDIUM: a shell-trick
+// Ask must not drop the matched policy rule (else the S22 carried-approval
+// branch auto-satisfies it). With no rule it must at least keep the policy
+// reason marker so the same branch stays suppressed.
+func TestShellTrickAskRetainsMatchedPolicyRule(t *testing.T) {
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectAsk},
+	}})
+	d := EvaluateCommand(gateAskSB(), `echo "$(printf hello)"`, nil)
+	if d.Action != ActionAsk {
+		t.Fatalf("EvaluateCommand(echo $(...)) = %s, want ask (%s)", d.Action, d.Reason)
+	}
+	if d.PolicyRule == nil {
+		t.Errorf("shell-trick Ask = %q with nil PolicyRule, want the matched policy rule", d.Reason)
+	}
+	if !strings.Contains(d.Reason, "permissions policy") {
+		t.Errorf("shell-trick Ask reason = %q, want the policy citation", d.Reason)
+	}
+
+	// No-rule flow ask: merge the policy detail into the retained trick Ask.
+	installTestPolicyV2(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "read", Resource: "*", Effect: permissions.EffectAllow,
+			Delta: &permissions.FlowDelta{Trust: "suspicious"}},
+	}})
+	d = EvaluateCommandWithLabel(gateAskSB(), `echo "$(printf hello)"`, nil, narrowedLabel())
+	if d.Action != ActionAsk {
+		t.Fatalf("flow shell-trick = %s, want ask (%s)", d.Action, d.Reason)
+	}
+	if !strings.Contains(d.Reason, "shell evasion technique") || !strings.Contains(d.Reason, "flow: unknown action") {
+		t.Errorf("flow shell-trick reason = %q, want trick reason merged with the flow policy reason", d.Reason)
 	}
 }

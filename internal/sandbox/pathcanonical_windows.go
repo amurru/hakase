@@ -98,6 +98,16 @@ func checkPathAliasGlobal(p string) error {
 	if strings.HasPrefix(lower, "//?/") || strings.HasPrefix(lower, "//./") {
 		return fmt.Errorf("device-namespace path (//?/ or //./ prefix) is not allowed")
 	}
+	// Mixed-separator spellings of the same namespaces (`\\?/C:`, `\/?/C:`,
+	// `//.\C:`). Win32 treats "/" and "\\" alike, so these open a device
+	// target exactly like the fixed prefixes above, but filepath.VolumeName
+	// reports them as UNC, which left the audit merely Cleaning the path and
+	// confining it by the read-root check instead of refusing it. A genuine
+	// UNC share (`\\server\share`) is not a device namespace and still
+	// passes.
+	if isDeviceNamespacePath(p) {
+		return fmt.Errorf("device-namespace path with mixed separators is not allowed")
+	}
 	// Drive-relative form: the OS resolves C:foo against the per-drive CWD,
 	// not the base the audit assumes.
 	if driveRelativeRe.MatchString(p) {

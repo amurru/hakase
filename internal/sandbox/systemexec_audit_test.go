@@ -402,8 +402,12 @@ func TestGitWorkdirConfigAskReasonLinkedWorktree(t *testing.T) {
 		t.Fatalf("linked worktree with evil main config should ask, got %q", reason)
 	}
 
-	// Clean shared config stays green through the same pointer.
-	mustWriteFile(t, filepath.Join(mainGit, "config"), "[core]\n\trepositoryformatversion = 0\n")
+	// Clean shared config stays green through the same pointer. The
+	// extensions.worktreeConfig flag is what makes git actually read a
+	// linked worktree's own config.worktree; without it git resolves the
+	// pager from the shared config and ignores the file, so the positive
+	// case below would pass for a file git never parses.
+	mustWriteFile(t, filepath.Join(mainGit, "config"), "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n")
 	if reason := gitWorkdirConfigAskReason(wt); reason != "" {
 		t.Fatalf("linked worktree with clean main config must stay silent, got %q", reason)
 	}
@@ -956,10 +960,11 @@ func TestGitPreGateCdPipelineSeparators(t *testing.T) {
 		// Nested braces with a balanced paren in the opening segment:
 		// both frames open at the outer depth, so both must close there.
 		{"nested brace group paren", "{ { ( true ); }; cd " + clean + "; } & git status"},
-		// The brace opener is only counted after the assignment skip,
-		// matching the cd classifier: the group is real, so its cd is
-		// contained by the following `&`.
-		{"assignment then brace group", "VAR=1 { cd " + clean + "; } & git status"},
+		// The brace opener is a real group operator, so its backgrounded
+		// cd is contained by the following `&`. The assignment lives
+		// INSIDE the group (`{ VAR=1; cd ...; }`): `VAR=1 { ... }` is a
+		// bash/zsh syntax error that no shell runs.
+		{"assignment then brace group", "{ VAR=1; cd " + clean + "; } & git status"},
 		// A cd guarded by a preceding && is conditional: the left
 		// operand may fail, so the cd may never run. The following `;`
 		// (or newline) alone would wrongly pass because the target
@@ -1852,5 +1857,144 @@ func TestAuditSubstGitLedAsk(t *testing.T) {
 	deny, ask = auditGitPreGate(`$(git status)`, nil, workspace, nil, &execOptions{}, sb)
 	if deny != "" || ask == "" {
 		t.Fatalf("$(git status) in hooked repo must ask, got deny=%q ask=%q", deny, ask)
+	}
+}
+
+// TestBuildEnvListDeterministicWindowsDedup pins HIGH 4754880655:
+// buildEnvList runs twice per build - once for cmd.Env and once for the
+// cd-expansion audit map (childEnvMap) - and os/exec dedups its copy
+// last-wins, case-insensitively on Windows. Go randomizes map iteration
+// order per call, so an unsorted build let the audit and the child see
+// different values for the same variable: `cd $VAR` could be audited in one
+// repository while the child ran in another. Sorting the map keys makes the
+// two builds identical, so last-wins selects the same value on both sides.
+func TestBuildEnvListDeterministicWindowsDedup(t *testing.T) {
+	bo := &execOptions{
+		replaceEnv:    map[string]string{"PATH": "/usr/bin:/bin"},
+		useReplaceEnv: true,
+	}
+	// A case-variant pair (Windows folds both to HOME) plus an ordinary key.
+	env := map[string]string{"HOME": "/benign", "Home": "/evil", "LANG": "C"}
+
+	// windowsEffective mirrors os/exec's dedupEnvCase(caseInsensitive=true):
+	// walk backwards so the LAST occurrence of each case-folded name wins.
+	windowsEffective := func(list []string) map[string]string {
+		m := make(map[string]string)
+		for i := len(list) - 1; i >= 0; i-- {
+			k, v, ok := strings.Cut(list[i], "=")
+			if !ok {
+				continue
+			}
+			folded := strings.ToUpper(k)
+			if _, dup := m[folded]; dup {
+				continue
+			}
+			m[folded] = v
+		}
+		return m
+	}
+
+	var first string
+	for i := 0; i < 40; i++ {
+		// The list the child receives and the separate list the audit
+		// builds must resolve the same value every single time.
+		childList := buildEnvList(env, bo)
+		audit := childEnvMap(env, bo, true)
+		effective := windowsEffective(childList)
+		if got, want := audit["HOME"], effective["HOME"]; got != want {
+			t.Fatalf("iteration %d: audit HOME=%q, os/exec would select %q (list %v)", i, got, want, childList)
+		}
+		joined := strings.Join(childList, "\x00")
+		if first == "" {
+			first = joined
+		} else if joined != first {
+			t.Fatalf("iteration %d: buildEnvList is not deterministic: %v vs %v", i, childList, strings.Split(first, "\x00"))
+		}
+	}
+
+	// Pin the winner: sort.Strings orders "HOME" before "Home", so the
+	// last entry in the deduped slice is Home=/evil on both sides.
+	final := windowsEffective(buildEnvList(env, bo))
+	if final["HOME"] != "/evil" {
+		t.Fatalf("os/exec effective HOME = %q, want /evil (last sorted case variant)", final["HOME"])
+	}
+	if got := childEnvMap(env, bo, true)["HOME"]; got != "/evil" {
+		t.Fatalf("childEnvMap HOME = %q, want /evil", got)
+	}
+}
+
+// TestAuditWindowsUNCShareRejectedBeforeGlob pins MEDIUM 4754880680: for an
+// absolute pattern the glob expansion ran before the read-root confinement
+// check, so filepath.Glob walked an unapproved UNC share (SMB/NTLM) before
+// the audit rejected it. The share must be confined first; an allowed share
+// keeps its per-match glob audit.
+func TestAuditWindowsUNCShareRejectedBeforeGlob(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC tokens are only classified on Windows")
+	}
+	ws := t.TempDir()
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{ws}),
+		ReadRoots:      normalizeRoots([]string{ws}),
+	}
+
+	orig := globPaths
+	t.Cleanup(func() { globPaths = orig })
+	called := false
+	globPaths = func(string) ([]string, error) { called = true; return nil, nil }
+
+	err := AuditSystemCommandPaths(sb, "type", []string{`\\server\unlisted\*`}, ws)
+	if err == nil || !strings.Contains(err.Error(), "outside the sandbox") {
+		t.Fatalf("unlisted UNC glob must be confined, got %v", err)
+	}
+	if called {
+		t.Fatal("glob ran on an unlisted UNC share before the confinement rejection")
+	}
+
+	// A listed share keeps the per-match glob audit.
+	sb.ReadRoots = append(normalizeRoots([]string{ws}), `\\server\listed`)
+	called = false
+	if err := AuditSystemCommandPaths(sb, "type", []string{`\\server\listed\*`}, ws); err != nil {
+		t.Fatalf("listed UNC share glob must be allowed, got %v", err)
+	}
+	if !called {
+		t.Fatal("listed UNC share must still be glob-audited per match")
+	}
+}
+
+// TestDeviceNamespaceMixedSeparators pins LOW 4754880666: Win32 accepts "/"
+// and "\\" interchangeably, so `\\?/C:`, `\/?/C:` and `//.\C:` open a device
+// target exactly like `\\?\C:`. checkPathAliasGlobal's fixed prefixes missed
+// those spellings, and filepath.VolumeName reports them UNC, so the audit
+// only Cleaned the path and left the read-root check as the sole guard. The
+// predicate is pure string matching (pinned on every platform); the alias
+// rejection runs on Windows, where the file compiles.
+func TestDeviceNamespaceMixedSeparators(t *testing.T) {
+	mixed := []string{`\\?/C:\ws\x`, `\/?/C:\ws\x`, `//.\C:\ws\x`, `/\.\C:\ws\x`}
+	for _, p := range mixed {
+		if !isDeviceNamespacePath(p) {
+			t.Errorf("isDeviceNamespacePath(%q) = false, want true", p)
+		}
+	}
+	// A genuine UNC share is not a device namespace and must keep working.
+	for _, p := range []string{`\\server\share\x`, `//server/share/x`} {
+		if isDeviceNamespacePath(p) {
+			t.Errorf("isDeviceNamespacePath(%q) = true, want false for a UNC share", p)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		return // checkPathAliasGlobal is a no-op on non-Windows platforms
+	}
+	for _, p := range mixed {
+		err := checkPathAliasGlobal(p)
+		if err == nil || !strings.Contains(err.Error(), "device-namespace") {
+			t.Errorf("checkPathAliasGlobal(%q) = %v, want mixed-separator device-namespace rejection", p, err)
+		}
+	}
+	for _, p := range []string{`\\server\share\notes.txt`, `//server/share/notes.txt`} {
+		if err := checkPathAliasGlobal(p); err != nil {
+			t.Errorf("genuine UNC share %q must pass the alias layer, got %v", p, err)
+		}
 	}
 }
