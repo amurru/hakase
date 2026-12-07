@@ -40,6 +40,21 @@ Single tests: `go test ./internal/agent/ -run TestName` and
   `chore: ...`, `style: ...`, `test: ...`.
 - **Reference issues** in the commit body: `Closes #N` when the change
   closes the issue, `Refs #N` for partial or follow-up work.
+- **Risk tiers.** Label every PR `risk:low`, `risk:med`, or `risk:high`.
+  `low` (docs, tests only, dependency patch/minor, isolated UI copy) may
+  auto-merge after green CI. `med` (ordinary single-package feature or fix)
+  needs human review before merge. `high` (`internal/auth`,
+  `internal/sandbox`, `internal/agent`, `internal/permissions`,
+  `.github/workflows/**`, `go.mod`, release or install paths) needs human
+  review, never auto-merges, and additionally requires a test that fails
+  before the change and passes after (or a written reason why that is
+  impractical), explicit review of test-file diffs, and a rollback or
+  mitigation note in the PR body.
+- **Task files.** New `docs/<feature>/tasks.md` files use these columns:
+  `id` (stable task identifier), `files` (paths the task may touch),
+  `depends_on` (task IDs that must land first), `acceptance` (one-sentence
+  done condition), `status` (`todo`/`doing`/`done`), `agent` (assignee).
+  Existing task files are not migrated.
 
 ## Code conventions
 
