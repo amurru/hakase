@@ -6981,6 +6981,12 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 // milliseconds; exceeding it asks, never allows.
 const maxGateCommandBytes = 1 << 20
 
+// maxOversizedCarrierTokens bounds the carrier walk on an oversized segment.
+// The walk joins the tail at every token position, so its cost is quadratic
+// in the segment length; a 256-token prefix is enough to see a carrier whose
+// payload starts the line while keeping the oversized path cheap.
+const maxOversizedCarrierTokens = 256
+
 // gateInputTooLarge reports whether the command plus explicit args exceed the
 // audit budget (see maxGateCommandBytes). Each argument is charged one extra
 // byte for the separator the argv form implies: without it, millions of empty
@@ -7199,14 +7205,14 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// command) are shared with the shell-carrier payload circuit so
 		// the two verdicts cannot drift. Hard-deny already ran above, so
 		// a known exec-capable form still Denies; these legs only Ask.
-		if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
-			return d
-		}
-		if oversized {
-			// The carrier walk is the exponential leg; every Deny-capable
-			// check above has already run, so skip only this and return the
-			// budget Ask after the loop.
-			continue
+		// For oversized input they are skipped: they are Ask-only, the
+		// budget Ask below supersedes their result, and some of them
+		// (utilityChdirAskReason scans every suffix per make token) are
+		// quadratic.
+		if !oversized {
+			if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
+				return d
+			}
 		}
 		// Shell-mode carriers hide interpreter invocations and
 		// unresolvable tails as data ("sudo -s 'python3 evil.py'",
@@ -7217,28 +7223,52 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// hard-deny) so allow-still-asks holds without widening
 		// deny. Only command-position carriers count, so echo
 		// green is preserved.
-		for i, tok := range seg {
+		//
+		// For oversized input the walk is limited to a bounded prefix
+		// of the segment: shellCarrierPayloadsAt joins the tail at
+		// every position, so even one level is quadratic on a huge
+		// segment. A Deny found inside the prefix is still
+		// authoritative (`sh -c 'bash evil.sh'` padded); anything
+		// beyond it falls to the budget Ask below.
+		walkSeg := seg
+		if oversized {
+			if len(walkSeg) > maxOversizedCarrierTokens {
+				walkSeg = walkSeg[:maxOversizedCarrierTokens]
+			}
+		}
+		for i, tok := range walkSeg {
 			if tok == "" || strings.HasPrefix(tok, "-") || envAssignRe.MatchString(tok) {
 				continue
 			}
-			if i > 0 && !interpreterTailReachable(seg, i) {
+			if i > 0 && !interpreterTailReachable(walkSeg, i) {
 				continue
 			}
-			for _, p := range shellCarrierPayloadsAt(seg, i) {
+			for _, p := range shellCarrierPayloadsAt(walkSeg, i) {
 				if d, deny := deferAskNote(&interpAsk, carrierInterpreterEscalation(p)); deny {
 					return d
 				}
 			}
 		}
 	}
-	// Every Deny-capable leg has had its chance; the carrier walk was the only
-	// skipped work, so this Ask can no longer hide a Deny.
+	// Every Deny-capable leg has had its chance (the carrier walk above is
+	// bounded, not skipped); this Ask can no longer hide a Deny in what was
+	// scanned.
 	if oversized {
-		return GateDecision{
+		budget := GateDecision{
 			Action: ActionAsk,
 			Risk:   RiskUnknown,
 			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
 		}
+		// A policy Ask matched on this line must keep its rule and flow
+		// reason: a bare Ask with neither is auto-approved under
+		// approval.mode=allow (same reasoning as the merge below).
+		if policyAsk != nil {
+			if policyAsk.PolicyRule != nil {
+				return *policyAsk
+			}
+			budget.Reason = budget.Reason + "; " + policyAsk.Reason
+		}
+		return budget
 	}
 	if interpAsk != nil {
 		// F2: a retained gate Ask must not discard a policy Ask that

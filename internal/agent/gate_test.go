@@ -3013,6 +3013,25 @@ func TestGateCommandSizeBudget(t *testing.T) {
 		t.Errorf("EvaluateCommand(oversize script-content) = %s (%s), want deny", d.Action, d.Reason)
 	}
 
+	// The Deny-capable carrier scan still runs on a bounded prefix: the
+	// script-content Deny for sh -c 'bash evil.sh' must survive the padding.
+	if d := EvaluateCommand(sb, "sh -c 'bash "+evil+"'"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize carrier script-content) = %s (%s), want deny", d.Action, d.Reason)
+	}
+
+	// Ask-only legs are skipped on oversized input: they are quadratic and
+	// their result is superseded by the budget Ask. A 220k-token make chain
+	// used to spend hours in utilityChdirAskReason before returning.
+	hugeMake := strings.Repeat("make ", 220000)
+	start = time.Now()
+	d = EvaluateCommand(sb, hugeMake, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(220k make tokens) took %v, want the budget to stop the quadratic scan", elapsed)
+	}
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(220k make tokens) = %s (%s), want the budget Ask", d.Action, d.Reason)
+	}
+
 	// And the permissions-policy Deny. Last, because the installed policy is
 	// process-wide until the test ends.
 	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
@@ -3020,5 +3039,14 @@ func TestGateCommandSizeBudget(t *testing.T) {
 	}})
 	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionDeny {
 		t.Errorf("EvaluateCommand(oversize policy-deny) = %s (%s), want deny", d.Action, d.Reason)
+	}
+	// A rule-bearing policy Ask is not dropped by the budget return: a bare
+	// Ask with no rule and no flow reason is auto-approved under
+	// approval.mode=allow.
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectAsk},
+	}})
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionAsk || d.PolicyRule == nil {
+		t.Errorf("EvaluateCommand(oversize policy-ask) = %s rule=%v (%s), want Ask with the matched rule", d.Action, d.PolicyRule, d.Reason)
 	}
 }
