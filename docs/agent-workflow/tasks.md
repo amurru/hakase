@@ -23,9 +23,9 @@ Legend: `[DOCS]` docs/guidance, `[CI]` workflows, `[OPS]` repository settings an
 
 ## Phase 2 — Agent contract
 
-- [ ] **T2.1 [DOCS]** add the agent issue form and labels. files: `.github/ISSUE_TEMPLATE/agent_task.yml` (create). depends_on: T1.6. acceptance: new agent issues carry context, acceptance, target files, test plan, risk, dependencies, out-of-scope; labels exist.
-- [ ] **T2.2 [DOCS]** add nested `AGENTS.md` files plus risk policy and tasks schema in `CONTRIBUTING.md`. files: `webui/AGENTS.md`, `internal/agent/AGENTS.md`, `cmd/hakase/AGENTS.md`, `.github/AGENTS.md` (all create), `CONTRIBUTING.md` (append risk tiers + task columns). depends_on: T1.6. acceptance: each file under 60 lines with subtree commands, invariants, and human-review paths; root file links the workflow spec.
-- [ ] **T2.3 [TOOL]** add `make wt`. files: `Makefile`. depends_on: none. acceptance: `make wt ISSUE=0 TOOL=test SLUG=dry` fails safe without touching a real branch (run with `git worktree list` check, then remove); missing args print usage.
+- [x] **T2.1 [DOCS]** add the agent issue form and labels. files: `.github/ISSUE_TEMPLATE/agent_task.yml` (create). depends_on: T1.6. acceptance: new agent issues carry context, acceptance, target files, test plan, risk, dependencies, out-of-scope; labels exist.
+- [x] **T2.2 [DOCS]** add nested `AGENTS.md` files plus risk policy and tasks schema in `CONTRIBUTING.md`. files: `webui/AGENTS.md`, `internal/agent/AGENTS.md`, `cmd/hakase/AGENTS.md`, `.github/AGENTS.md` (all create), `CONTRIBUTING.md` (append risk tiers + task columns). depends_on: T1.6. acceptance: each file under 60 lines with subtree commands, invariants, and human-review paths; root file links the workflow spec.
+- [x] **T2.3 [TOOL]** add `make wt`. files: `Makefile`. depends_on: none. acceptance: `make wt ISSUE=0 TOOL=test SLUG=dry` fails safe without touching a real branch (run with `git worktree list` check, then remove); missing args print usage.
 - [ ] **T2.4 [QA]** two-agent pilot on non-overlapping issues. files: per-issue targets. depends_on: T2.1, T2.2, T2.3. acceptance: both PRs land without manual rebase or shared-file edits; worktrees removed; pilot agents ran under the scoped push credential; friction recorded in the Phase 2 issue.
 
 ## Phase 3 — Measure and tune
