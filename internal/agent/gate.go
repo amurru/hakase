@@ -3741,6 +3741,20 @@ func checkExecFlagInString(s string) string {
 			if bin == "make" && makeWindowHasExecFlag(window) {
 				return "make -f/--file/--eval runs uninspected makefiles (hard deny)"
 			}
+			if bin == "make" {
+				// makeWindowHasExecFlag is existential over the tail and
+				// the tail scan stops at "--": any later make before that
+				// point has a contained tail and cannot deny if this one
+				// did not. Skipping them keeps a flat `make make make ...`
+				// chain linear instead of quadratic. A make after "--" is
+				// still reached, because the cover stops there.
+				next := end
+				if k := strings.Index(window, "--"); k >= 0 {
+					next = start + k
+				}
+				pos = next
+				continue
+			}
 			pos = start + len(bin)
 		}
 	}
@@ -5077,7 +5091,19 @@ func checkMakeTokenScan(argv []string) string {
 // checkMakeTokenScanView is checkMakeTokenScan for one already-joined token
 // view.
 func checkMakeTokenScanView(argv []string) string {
+	// covered is the index of the "--" that ended the last scanned make tail.
+	// Every make token before it has a tail contained in the scanned one, and
+	// makeTokenTailDeny is existential over that range (it returns on the
+	// first exec-capable form), so a later tail can only deny if the earlier
+	// one already did. Without this, `make make make ...` rescans the suffix
+	// per make token, which is quadratic - and the size budget does not bound
+	// it because a chain under 1 MiB is already astronomically many
+	// iterations.
+	covered := 0
 	for i, tok := range argv {
+		if i < covered {
+			continue
+		}
 		if tok == "" || strings.HasPrefix(tok, "-") || envAssignRe.MatchString(tok) {
 			continue
 		}
@@ -5086,6 +5112,15 @@ func checkMakeTokenScanView(argv []string) string {
 		}
 		if reason := makeTokenTailDeny(argv[i+1:]); reason != "" {
 			return reason
+		}
+		// A make token after "--" scans past it (the separator is no longer
+		// in its tail), so never cover beyond the first "--".
+		covered = len(argv)
+		for k := i + 1; k < len(argv); k++ {
+			if argv[k] == "--" {
+				covered = k
+				break
+			}
 		}
 	}
 	return ""
@@ -6971,12 +7006,13 @@ func gateInputTooLarge(command string, args []string) bool {
 // is inert there. Flow can only escalate, never widen: base deny-class
 // verdicts stand, RiskUnknown still always asks.
 func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []string, label *permissions.SessionLabel) GateDecision {
-	// The size budget is enforced only after the cheap, unconditional deny
-	// checks below (permission deny, hard-deny, deny patterns, allowlist):
-	// returning Ask first would let an oversized line downgrade a Deny to an
-	// approvable Ask. Those checks are linear passes, so running them on an
-	// oversized line keeps the cost bounded without restoring the
-	// exponential carrier walk this budget exists to stop.
+	// The size budget is enforced only after every Deny-capable check has
+	// run: permission deny, hard-deny, deny patterns, allowlist, the
+	// permissions-policy and @-file Deny, and the interpreter script-content
+	// Deny (the carrier walk below is skipped for oversized input and the
+	// budget Ask is returned after the loop). Returning Ask earlier would
+	// turn an unapprovable Deny into an approvable Ask - and under
+	// approval.mode=allow an Ask is auto-approved.
 	oversized := gateInputTooLarge(command, args)
 	var argv []string
 	if len(args) == 0 {
@@ -7045,16 +7081,6 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 			if !allowed {
 				return GateDecision{Action: ActionDeny, Risk: classifyRisk(argv), Reason: fmt.Sprintf("command %q is not in the allowlist", bin)}
 			}
-		}
-	}
-
-	// Every unconditional deny above has had its chance; now cap the work an
-	// oversized line can cost the exponential carrier walk.
-	if oversized {
-		return GateDecision{
-			Action: ActionAsk,
-			Risk:   RiskUnknown,
-			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
 		}
 	}
 
@@ -7176,6 +7202,12 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
 			return d
 		}
+		if oversized {
+			// The carrier walk is the exponential leg; every Deny-capable
+			// check above has already run, so skip only this and return the
+			// budget Ask after the loop.
+			continue
+		}
 		// Shell-mode carriers hide interpreter invocations and
 		// unresolvable tails as data ("sudo -s 'python3 evil.py'",
 		// "sudo -i python3 evil.py", "su -c 'python3 evil.py'",
@@ -7197,6 +7229,15 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 					return d
 				}
 			}
+		}
+	}
+	// Every Deny-capable leg has had its chance; the carrier walk was the only
+	// skipped work, so this Ask can no longer hide a Deny.
+	if oversized {
+		return GateDecision{
+			Action: ActionAsk,
+			Risk:   RiskUnknown,
+			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
 		}
 	}
 	if interpAsk != nil {

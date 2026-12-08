@@ -2974,7 +2974,7 @@ func TestGateCommandSizeBudget(t *testing.T) {
 	// The rm scan stays linear: one suffix scan per command, not one per rm
 	// token (which made `rm rm rm ...` quadratic). Before that fix this line
 	// took hours; the bound is deliberately generous so it is not flaky.
-	manyRm := strings.Repeat("rm ", 20000)
+	manyRm := strings.Repeat("rm ", 100000)
 	start := time.Now()
 	longVerdict := EvaluateCommand(sb, manyRm, nil)
 	if elapsed := time.Since(start); elapsed > 30*time.Second {
@@ -2985,5 +2985,40 @@ func TestGateCommandSizeBudget(t *testing.T) {
 	if short := EvaluateCommand(sb, "rm rm", nil); longVerdict.Action != short.Action || longVerdict.Risk != short.Risk {
 		t.Errorf("EvaluateCommand(50k rm tokens) = %s/%s, want the short form's %s/%s",
 			longVerdict.Action, longVerdict.Risk, short.Action, short.Risk)
+	}
+	// checkMakeTokenScanView has the same suffix-scan shape: a flat make chain
+	// must stay linear, and a make token after "--" is still scanned (it is
+	// never covered, because its tail no longer contains the separator).
+	manyMake := strings.Repeat("make ", 20000)
+	start = time.Now()
+	makeVerdict := EvaluateCommand(sb, manyMake, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(20k make tokens) took %v, want linear time", elapsed)
+	}
+	if short := EvaluateCommand(sb, "make", nil); makeVerdict.Action != short.Action || makeVerdict.Risk != short.Risk {
+		t.Errorf("EvaluateCommand(20k make tokens) = %s/%s, want the short form's %s/%s",
+			makeVerdict.Action, makeVerdict.Risk, short.Action, short.Risk)
+	}
+	if d := EvaluateCommand(sb, "make -- make -f evil.mk", nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(make -- make -f evil.mk) = %s (%s), want deny (a make after -- is still scanned)", d.Action, d.Reason)
+	}
+
+	// The budget never masks the interpreter script-content Deny: evil.sh says
+	// rm -rf /, and it must stay a Deny even when the line is oversized.
+	evil := filepath.Join(t.TempDir(), "evil.sh")
+	if err := os.WriteFile(evil, []byte("#!/bin/bash\nrm -rf /\n"), 0o755); err != nil {
+		t.Fatalf("write evil.sh: %v", err)
+	}
+	if d := EvaluateCommand(sb, "bash '"+evil+"'"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize script-content) = %s (%s), want deny", d.Action, d.Reason)
+	}
+
+	// And the permissions-policy Deny. Last, because the installed policy is
+	// process-wide until the test ends.
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectDeny},
+	}})
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize policy-deny) = %s (%s), want deny", d.Action, d.Reason)
 	}
 }
