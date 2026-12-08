@@ -25,7 +25,7 @@ Spec: [spec.md](spec.md). Inspiration only, own Go code, no sidecar. Fixtures fi
 
 8. Denial text format + `ask-human` via existing `ApproveExec` patched at `internal/agent/approval.go:50-86` to bypass `mode==allow` shortcut on flow Ask, honoring `disable_bypass` (H5 senior site); single-use `(tool, argsHash, labelVersion)`, no label reset. `sanitize` via `util.RedactSecrets` + re-check, auto-proceed only with `sanitizable:true` on narrow resources, never on `send_message *` (H1).
 9. Audit `flow_blocked`/`flow_sanitized`/`flow_error_redacted`/`flow_recomputed` (`audit.go`, `audit_chain.go` CSV appended columns with version header) + actor attribution reuse (`AuditApprovalAnswer` sites). Redact reasons, hash args (M2). `HAKASE_FLOW_DEBUG=1` logs `argsHash` (never full args) to stderr only. CSV parser tests: old strict parser on old-format rows + version-aware parser on both (CodeRabbit).
-10. Replay fixtures + Go test driver including e2e read-then-send; compaction inherits label + redacts summary, resume keeps `Version` (H3 test: fold, compact, resume, assert unchanged); `tasks.md` ticked; CHANGELOG; `docs/permissions/guide.md` v2 experimental section; `docs/flow-guard/permissions.example.jsonc` starter rules. House: open governing issue with file:col evidence, branch off `develop`, one PR per phase.
+10. Replay fixtures + Go test driver including e2e read-then-send; compaction inherits label + redacts summary, resume keeps `Version` (H3 test: fold, compact, resume, assert unchanged); `tasks.md` ticked; CHANGELOG; `docs/permissions/guide.md` v2 experimental section; `docs/flow-guard/permissions.example.jsonc` starter rules. House: open governing issue with file:col evidence, branch off `main`, one PR per phase.
 
 ## Critical path
 
