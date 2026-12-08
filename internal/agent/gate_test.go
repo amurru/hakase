@@ -3015,7 +3015,10 @@ func TestGateCommandSizeBudget(t *testing.T) {
 
 	// The Deny-capable carrier scan still runs on a bounded prefix: the
 	// script-content Deny for sh -c 'bash evil.sh' must survive the padding.
-	if d := EvaluateCommand(sb, "sh -c 'bash "+evil+"'"+pad, nil); d.Action != ActionDeny {
+	// The payload is re-lexed after the outer quotes are stripped, so a
+	// Windows backslash path would lose its separators there - use the
+	// slash form the inner shell actually resolves (Win32 accepts it too).
+	if d := EvaluateCommand(sb, "sh -c 'bash "+filepath.ToSlash(evil)+"'"+pad, nil); d.Action != ActionDeny {
 		t.Errorf("EvaluateCommand(oversize carrier script-content) = %s (%s), want deny", d.Action, d.Reason)
 	}
 
