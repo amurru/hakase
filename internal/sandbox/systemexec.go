@@ -2071,6 +2071,21 @@ func splitShellSegmentsLite(command string) []string {
 	return out
 }
 
+// shellFormCarrierIsPOSIX reports whether the shell-form carrier for goos
+// interprets the constructs the cd replay models: `&` backgrounds the whole
+// AND-OR list, `;` separates AND-OR lists, and `{}`/`$()` group and
+// substitute. Unix carriers a line through "sh -c", so all of that holds.
+// Windows carries it through "cmd /D /C" (exec_windows.go), where `&` is a
+// plain sequential separator that keeps the current directory, `;` is
+// literal text, and `{}`/`$()` are not operators. Applying the POSIX
+// containment model there would restore a list-start directory while
+// cmd.exe runs the following segment in a directory an earlier cd selected,
+// so auditGitPreGate gates that model on this answer instead. Pure so a
+// Linux unit test can pin both carriers.
+func shellFormCarrierIsPOSIX(goos string) bool {
+	return goos != "windows"
+}
+
 // stripCdGroupOpeners removes subshell/group openers from the front of a
 // shell segment's tokens before cd/pushd/popd classification: "(cd /hook
 // && ...)" tokenizes with an attached opener ("(cd") and "{ cd /hook"
@@ -2787,6 +2802,16 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 		// keep the current one.
 		listDir := []string{cur}
 		listCdSeen := []bool{false}
+		// Carrier gate (issue #182): the POSIX `&`/brace containment model
+		// below is only valid for a sh carrier. Windows carries a
+		// shell-form line through cmd /D /C, where `&` is a sequential
+		// separator that keeps the current directory and `;`/`{}`/`$()`
+		// are not operators, so a line that combines a tracked cd with
+		// `&` or `|` fails closed below instead of replaying a POSIX
+		// directory the child never uses.
+		posixCarrier := shellFormCarrierIsPOSIX(runtime.GOOS)
+		cdTrackedAny := false
+		nonPOSIXBoundary := false
 		// Brace groups execute in the same shell, so a cd inside one
 		// persists through `;`/`&&` but is contained by a following `&`
 		// or `|` (the whole group then runs in a subshell). Each frame
@@ -2815,6 +2840,17 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 				listCdSeen[sepTop] = false
 				groupClosed = false
 			case "&":
+				if !posixCarrier {
+					// cmd.exe: `&` is a plain sequential separator
+					// (like `;`), not a subshell boundary. Do not
+					// restore listDir the POSIX way; the line fails
+					// closed after the walk when it also tracked a cd.
+					nonPOSIXBoundary = true
+					listDir[sepTop] = depthStack[sepTop]
+					listCdSeen[sepTop] = false
+					groupClosed = false
+					break
+				}
 				// POSIX backgrounds the whole AND-OR list ending at
 				// this `&`: a cd anywhere in it (including inside a
 				// brace group) ran in a subshell. Restore the
@@ -2830,6 +2866,9 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 				listCdSeen[sepTop] = false
 				groupClosed = false
 			case "|", "|&":
+				if !posixCarrier {
+					nonPOSIXBoundary = true
+				}
 				// A just-closed brace group that changed directory was
 				// a pipeline element, so its change never reaches the
 				// parent. Fail closed rather than replaying a guessed
@@ -2966,6 +3005,7 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 			stripped, _ := stripCdGroupOpeners(eff)
 			stripped = skipCdPrefixes(stripped)
 			if len(stripped) > 0 && isCdCommand(stripped[0]) {
+				cdTrackedAny = true
 				// A substitution in the cd segment itself (`cd $(...)`,
 				// `cd `...``) means the target cannot be modeled: the
 				// shell evaluates it in a subshell and may change the
@@ -3078,6 +3118,15 @@ func auditGitPreGate(command string, args []string, workingDir string, env map[s
 			}
 			closeBraces()
 			pop()
+		}
+		// A shell-form line that combines a tracked cd with `&` or `|`
+		// cannot be replayed under cmd.exe: `&` is sequential (an earlier
+		// cd persists into the next segment) and `|` pipelines inherit the
+		// line's directory, so the POSIX containment above may audit a
+		// directory git never runs in. Fail closed to approval rather than
+		// guessing. POSIX carriers keep the exact model above.
+		if !posixCarrier && cdTrackedAny && nonPOSIXBoundary {
+			cdUnknown = true
 		}
 		// An unclosed subshell depth cannot be replayed: the shell
 		// itself would reject the line, so fail closed rather than

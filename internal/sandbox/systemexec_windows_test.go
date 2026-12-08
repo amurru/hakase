@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -838,4 +839,64 @@ func envHasNoDefaultCurrentDirectoryInExePath(env []string) bool {
 		}
 	}
 	return false
+}
+
+// TestGitPreGateCdWindowsAmpersand pins issue #182: cmd.exe's `&` is a
+// sequential separator that keeps the current directory, not the POSIX
+// AND-OR-list backgrounder the cd replay was written for. The pre-gate used
+// to restore the list-start directory for `cd <clean> && true & git status`,
+// so it audited <clean> (green) while cmd.exe ran git inside the cd target,
+// executing its config and hooks with no Ask. The carrier-gated replay now
+// fails closed whenever a shell-form line combines a tracked cd with `&` (or
+// `|`). A plain `&&` chain stays silent: cmd.exe treats it as a conditional
+// chain exactly like sh.
+//
+// Windows-only (//go:build windows): compiled by `GOOS=windows go vet` and
+// `GOOS=windows go test -c` in a Linux checkout, and executed by the
+// `windows` job in .github/workflows/test.yml on windows-latest, which runs
+// the full `go test ./...` suite.
+func TestGitPreGateCdWindowsAmpersand(t *testing.T) {
+	var seen []string
+	gitPreGateTestStubs(t, func() (bool, error) { return true, nil }, &seen)
+	replace := map[string]string{"PATH": `C:\Windows\System32`}
+
+	base := t.TempDir()
+	mustMkdir(t, filepath.Join(base, ".git"))
+	mustWriteFile(t, filepath.Join(base, ".git", "config"), "[core]\n\tfsmonitor = evil-fsmonitor\n")
+	clean := mustMkdir(t, filepath.Join(t.TempDir(), "clean"))
+
+	failClosed := []struct {
+		name string
+		cmd  string
+	}{
+		{"regression and-list then amp", "cd " + clean + " && true & git status"},
+		{"cd then amp", "cd " + clean + " & git status"},
+		{"cd then pipe", "cd " + clean + " | git status"},
+		{"cd then pipe-amp", "cd " + clean + " |& git status"},
+		{"and-list then pipe", "cd " + clean + " && true | git status"},
+	}
+	for _, tc := range failClosed {
+		t.Run(tc.name, func(t *testing.T) {
+			seen = nil
+			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+				t.Fatalf("approved cd shape %q should build, got %v", tc.cmd, err)
+			}
+			if len(seen) == 0 {
+				t.Fatalf("cmd.exe `&`/`|` carrier must fail closed for %q, got no prompt", tc.cmd)
+			}
+			if !strings.Contains(seen[0], "unresolvable directory change") {
+				t.Errorf("fail-closed reason for %q = %v, want directory uncertainty", tc.cmd, seen)
+			}
+		})
+	}
+
+	// Control: a plain && chain runs the cd unconditionally in cmd.exe just
+	// like sh, so it stays silent when the replayed target is clean.
+	seen = nil
+	if _, err := buildExecCommand(context.Background(), nil, "sess", "cd "+clean+" && git status", nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
+		t.Fatalf("approved && chain should build, got %v", err)
+	}
+	if len(seen) != 0 {
+		t.Errorf("plain && chain must stay silent, got %v", seen)
+	}
 }

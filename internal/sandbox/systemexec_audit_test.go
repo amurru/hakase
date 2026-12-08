@@ -992,24 +992,35 @@ func TestGitPreGateCdPipelineSeparators(t *testing.T) {
 	silent := []struct {
 		name string
 		cmd  string
+		// windowsAsks marks a POSIX-shaped silence that cannot hold under
+		// the cmd.exe carrier: its `&` is a sequential separator, so the
+		// carrier-gated pre-gate fails closed whenever a tracked cd meets
+		// `&` or `|` (issue #182). On Windows the assertion flips to Ask.
+		windowsAsks bool
 	}{
-		{"cd semicolon", "cd " + clean + "; git status"},
-		{"cd and-chain", "cd " + clean + " && git status"},
-		{"cd and-chain then semicolon", "cd " + clean + " && true; git status"},
-		{"background then cd", "true & cd " + clean + "; git status"},
-		{"cd then background", "cd " + clean + "; true & git status"},
-		{"brace group semicolon", "{ cd " + clean + "; }; git status"},
-		{"brace group and-chain", "{ cd " + clean + "; } && git status"},
+		{"cd semicolon", "cd " + clean + "; git status", false},
+		{"cd and-chain", "cd " + clean + " && git status", false},
+		{"cd and-chain then semicolon", "cd " + clean + " && true; git status", false},
+		{"background then cd", "true & cd " + clean + "; git status", true},
+		{"cd then background", "cd " + clean + "; true & git status", true},
+		{"brace group semicolon", "{ cd " + clean + "; }; git status", false},
+		{"brace group and-chain", "{ cd " + clean + "; } && git status", false},
 		// Brace-shaped arguments are not group delimiters: a parameter
 		// expansion and an awk program argument keep their own bytes.
-		{"parameter expansion argument", "cd " + clean + " && echo ${x:-}; git status"},
-		{"awk brace program argument", "cd " + clean + " && awk '{print}' /dev/null; git status"},
+		{"parameter expansion argument", "cd " + clean + " && echo ${x:-}; git status", false},
+		{"awk brace program argument", "cd " + clean + " && awk '{print}' /dev/null; git status", false},
 	}
 	for _, tc := range silent {
 		t.Run(tc.name, func(t *testing.T) {
 			seen = nil
 			if _, err := buildExecCommand(context.Background(), nil, "sess", tc.cmd, nil, base, map[string]string{}, ExecReplaceEnv(replace)); err != nil {
 				t.Errorf("clean cd shape %q should build silently, got %v", tc.cmd, err)
+			}
+			if tc.windowsAsks && runtime.GOOS == "windows" {
+				if len(seen) == 0 {
+					t.Fatalf("cmd.exe carrier must fail closed on cd + `&` for %q, got no prompt", tc.cmd)
+				}
+				return
 			}
 			if len(seen) != 0 {
 				t.Errorf("clean cd shape %q must not prompt, got %v", tc.cmd, seen)
