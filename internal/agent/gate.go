@@ -6923,6 +6923,30 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 	return EvaluateCommandWithLabel(sb, command, args, &l)
 }
 
+// maxGateCommandBytes bounds the command line the gate will audit, counting
+// the command text plus every explicit argv element. The carrier walk
+// re-lexes nested shell payloads and each nesting level escapes the payload,
+// so its length grows roughly 3x per level: measured cost is linear in the
+// input (~5 MB/s), which makes a depth-16 carrier a 64 MB line and ~13 s, and
+// depth 20 minutes. An attacker-supplied line is therefore a CPU DoS even
+// though every verdict stays fail-closed (maxCarrierPayloadDepth bounds
+// correctness, not cost). 1 MiB keeps the worst case at a few hundred
+// milliseconds; exceeding it asks, never allows.
+const maxGateCommandBytes = 1 << 20
+
+// gateInputTooLarge reports whether the command plus explicit args exceed the
+// audit budget (see maxGateCommandBytes).
+func gateInputTooLarge(command string, args []string) bool {
+	total := len(command)
+	for _, a := range args {
+		total += len(a)
+		if total > maxGateCommandBytes {
+			return true
+		}
+	}
+	return total > maxGateCommandBytes
+}
+
 // EvaluateCommandWithLabel applies the full policy plus the Flow Guard
 // pre-dispatch check (FG-003) under label. A nil label is fail-closed when a
 // v2 policy is installed (evaluated as narrowest); with no installed policy
@@ -6930,6 +6954,13 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 // is inert there. Flow can only escalate, never widen: base deny-class
 // verdicts stand, RiskUnknown still always asks.
 func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []string, label *permissions.SessionLabel) GateDecision {
+	if gateInputTooLarge(command, args) {
+		return GateDecision{
+			Action: ActionAsk,
+			Risk:   RiskUnknown,
+			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
+		}
+	}
 	var argv []string
 	if len(args) == 0 {
 		argv = parseCommandArgv(command)

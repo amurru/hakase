@@ -2910,3 +2910,45 @@ func TestShellTrickAskRetainsMatchedPolicyRule(t *testing.T) {
 		t.Errorf("flow shell-trick reason = %q, want trick reason merged with the flow policy reason", d.Reason)
 	}
 }
+
+// TestGateCommandSizeBudget pins the carrier CPU bound (#185): the carrier
+// walk's cost is linear in the input, and each nesting level escapes the
+// payload so its length grows ~3x per level (depth 12 is already 0.8 MB,
+// depth 16 64 MB and ~13 s, depth 20 minutes). maxCarrierPayloadDepth bounds
+// correctness, not cost, so an unbounded attacker-supplied line is a CPU DoS
+// even though every verdict is fail-closed. Over the budget the gate asks
+// before doing any lexing.
+func TestGateCommandSizeBudget(t *testing.T) {
+	sb := round2AllowSB()
+	if d := EvaluateCommand(sb, "git status", nil); d.Action != ActionAllow {
+		t.Fatalf("EvaluateCommand(git status) = %s, want allow", d.Action)
+	}
+
+	big := strings.Repeat("x", maxGateCommandBytes+1)
+	d := EvaluateCommand(sb, big, nil)
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(oversize command) = %s/%s (%s), want ask/unknown with the budget reason", d.Action, d.Risk, d.Reason)
+	}
+
+	d = EvaluateCommand(sb, "echo", []string{big})
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(echo, oversize argv) = %s/%s (%s), want ask/unknown with the budget reason", d.Action, d.Risk, d.Reason)
+	}
+
+	// The boundary is exact: the limit itself is still audited, one byte
+	// more is not. Asserted on the pure helper so the test stays fast
+	// (lexing a near-limit line costs seconds).
+	near := strings.Repeat("x", maxGateCommandBytes-1)
+	if gateInputTooLarge(near, nil) {
+		t.Errorf("gateInputTooLarge(%d bytes) = true, want false (at the limit)", maxGateCommandBytes-1)
+	}
+	if gateInputTooLarge(near+"x", nil) {
+		t.Errorf("gateInputTooLarge(exactly %d bytes) = true, want false (the limit itself is allowed)", maxGateCommandBytes)
+	}
+	if !gateInputTooLarge(near+"xx", nil) {
+		t.Errorf("gateInputTooLarge(%d bytes) = false, want true (over the limit)", maxGateCommandBytes+1)
+	}
+	if !gateInputTooLarge("", []string{near, "xx"}) {
+		t.Error("gateInputTooLarge sums argv elements; the combined length is over the limit")
+	}
+}
