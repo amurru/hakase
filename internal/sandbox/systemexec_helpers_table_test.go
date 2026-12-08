@@ -52,6 +52,31 @@ func TestSplitShellSegmentsLiteOps(t *testing.T) {
 	}
 }
 
+// TestShellFormCarrierIsPOSIX pins the carrier gate: only a sh carrier
+// applies the POSIX cd-containment model. Windows carries shell-form lines
+// through cmd /D /C, where `&` is sequential and `;`/`{}`/`$()` are not
+// operators, so the pre-gate must fail closed there instead (issue #182).
+// The helper is pure, so this runs on every platform.
+func TestShellFormCarrierIsPOSIX(t *testing.T) {
+	cases := []struct {
+		goos string
+		want bool
+	}{
+		{"linux", true},
+		{"darwin", true},
+		{"freebsd", true},
+		{"", true},
+		{"windows", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.goos, func(t *testing.T) {
+			if got := shellFormCarrierIsPOSIX(tc.goos); got != tc.want {
+				t.Errorf("shellFormCarrierIsPOSIX(%q) = %v, want %v", tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestSpliceEnvLayerTable pins one env option layer: assignments pass
 // through, -S splices inline, -C/--chdir operands are collected (never
 // silently consumed), value-takers consume their operand, and missing
