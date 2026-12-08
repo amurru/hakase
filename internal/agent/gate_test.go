@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---- Risk Classification Tests ---- //
@@ -2950,5 +2951,39 @@ func TestGateCommandSizeBudget(t *testing.T) {
 	}
 	if !gateInputTooLarge("", []string{near, "xx"}) {
 		t.Error("gateInputTooLarge sums argv elements; the combined length is over the limit")
+	}
+	// Every argument is charged its separator byte: empty arguments cost
+	// nothing on their own, but their joined payload is one byte each.
+	if gateInputTooLarge("", make([]string, 10)) {
+		t.Error("gateInputTooLarge(10 empty args) = true, want false")
+	}
+	if !gateInputTooLarge("", make([]string, maxGateCommandBytes+1)) {
+		t.Error("gateInputTooLarge(1 MiB+1 empty args) = false, want true (separators are charged)")
+	}
+
+	// The budget never downgrades a hard-deny to an approvable Ask: the
+	// unconditional deny checks run before it.
+	pad := strings.Repeat(" x", maxGateCommandBytes/2)
+	if d := EvaluateCommand(sb, "rm -rf /"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize hard-deny) = %s (%s), want deny", d.Action, d.Reason)
+	}
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(oversize benign) = %s (%s), want the budget Ask", d.Action, d.Reason)
+	}
+
+	// The rm scan stays linear: one suffix scan per command, not one per rm
+	// token (which made `rm rm rm ...` quadratic). Before that fix this line
+	// took hours; the bound is deliberately generous so it is not flaky.
+	manyRm := strings.Repeat("rm ", 20000)
+	start := time.Now()
+	longVerdict := EvaluateCommand(sb, manyRm, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(50k rm tokens) took %v, want linear time", elapsed)
+	}
+	// The scan is bounded, not the classification: the long line must reach
+	// the same verdict as its short equivalent (plain rm is allow/high).
+	if short := EvaluateCommand(sb, "rm rm", nil); longVerdict.Action != short.Action || longVerdict.Risk != short.Risk {
+		t.Errorf("EvaluateCommand(50k rm tokens) = %s/%s, want the short form's %s/%s",
+			longVerdict.Action, longVerdict.Risk, short.Action, short.Risk)
 	}
 }

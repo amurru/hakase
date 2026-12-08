@@ -1577,6 +1577,14 @@ func gitScanBase(tok string) string {
 // checkRmHardDeny on its tail. Quoted payloads stay single tokens
 // ("rm -rf /" != rm) so echo "rm -rf /" stays green.
 func checkRmTokenScan(argv []string) string {
+	// Only the first rm-resolving token needs the suffix scan. For a later rm
+	// at index j, argv[j:] is a strict subset of the earlier argv[i:], and
+	// every deny condition in checkRmHardDeny is existential over that
+	// suffix (a recursive flag, a force flag, a forbidden target), so a
+	// suffix can only deny if the earlier, larger one already did. Scanning
+	// each rm token instead made `rm rm rm ...` quadratic - a 1 MB line of
+	// rm words is ~250k full suffix scans.
+	scanned := false
 	for i, tok := range argv {
 		if tok == "" {
 			continue
@@ -1590,6 +1598,10 @@ func checkRmTokenScan(argv []string) string {
 		if strings.ToLower(resolveBinaryBase(stripSubstPrefix(tok))) != "rm" {
 			continue
 		}
+		if scanned {
+			continue
+		}
+		scanned = true
 		if reason := checkRmHardDeny(argv[i:]); reason != "" {
 			return reason
 		}
@@ -6935,16 +6947,21 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 const maxGateCommandBytes = 1 << 20
 
 // gateInputTooLarge reports whether the command plus explicit args exceed the
-// audit budget (see maxGateCommandBytes).
+// audit budget (see maxGateCommandBytes). Each argument is charged one extra
+// byte for the separator the argv form implies: without it, millions of empty
+// arguments cost nothing here while their joined payload is megabytes.
 func gateInputTooLarge(command string, args []string) bool {
 	total := len(command)
+	if total > maxGateCommandBytes {
+		return true
+	}
 	for _, a := range args {
-		total += len(a)
+		total += 1 + len(a)
 		if total > maxGateCommandBytes {
 			return true
 		}
 	}
-	return total > maxGateCommandBytes
+	return false
 }
 
 // EvaluateCommandWithLabel applies the full policy plus the Flow Guard
@@ -6954,13 +6971,13 @@ func gateInputTooLarge(command string, args []string) bool {
 // is inert there. Flow can only escalate, never widen: base deny-class
 // verdicts stand, RiskUnknown still always asks.
 func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []string, label *permissions.SessionLabel) GateDecision {
-	if gateInputTooLarge(command, args) {
-		return GateDecision{
-			Action: ActionAsk,
-			Risk:   RiskUnknown,
-			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
-		}
-	}
+	// The size budget is enforced only after the cheap, unconditional deny
+	// checks below (permission deny, hard-deny, deny patterns, allowlist):
+	// returning Ask first would let an oversized line downgrade a Deny to an
+	// approvable Ask. Those checks are linear passes, so running them on an
+	// oversized line keeps the cost bounded without restoring the
+	// exponential carrier walk this budget exists to stop.
+	oversized := gateInputTooLarge(command, args)
 	var argv []string
 	if len(args) == 0 {
 		argv = parseCommandArgv(command)
@@ -7028,6 +7045,16 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 			if !allowed {
 				return GateDecision{Action: ActionDeny, Risk: classifyRisk(argv), Reason: fmt.Sprintf("command %q is not in the allowlist", bin)}
 			}
+		}
+	}
+
+	// Every unconditional deny above has had its chance; now cap the work an
+	// oversized line can cost the exponential carrier walk.
+	if oversized {
+		return GateDecision{
+			Action: ActionAsk,
+			Risk:   RiskUnknown,
+			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
 		}
 	}
 
