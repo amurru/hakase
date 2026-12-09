@@ -1,6 +1,7 @@
 <!--
-Reference the issue this PR closes (`Closes #N`). If there is no issue yet,
-open one first so the work is tracked.
+Reference the governing issue in the PR body: `Closes #N` when this PR
+closes it, `Refs #N` for partial or follow-up work. If there is no issue
+yet, open one first so the work is tracked.
 -->
 
 ## What & why
