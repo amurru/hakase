@@ -3,7 +3,7 @@
 Scope: S16 through S23 only. S01-S15 are done / specified elsewhere
 (`docs/flow-guard/spec.md`, `plan.md`, `tasks.md`). This document is
 self-contained: each slice states objective, grounded file:line anchors
-(branch `develop` at time of writing), contracts, Allowed/Forbidden,
+(branch `main`; anchors taken on `develop`), contracts, Allowed/Forbidden,
 acceptance tests (exact `go test` names), and guardrails.
 
 Grounded anchors (verify with `grep -n` before implementing; lines drift):

@@ -1,0 +1,65 @@
+name: Agent task
+description: A scoped task for an agent. One issue maps to one agent, one branch and one PR.
+labels: [agent:ready]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Fill every field. An agent reads this issue in isolation, so context
+        that only lives in a chat thread is lost. Keep target files explicit:
+        two open issues with overlapping targets must not run concurrently.
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Why this work exists, what you already know, and the current behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: What must be true when this is done. Checkable statements, not goals.
+    validations:
+      required: true
+  - type: textarea
+    id: target-files
+    attributes:
+      label: Target files
+      description: Files this issue will touch, one per line. Overlap with another open issue blocks parallel dispatch.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: test-plan
+    attributes:
+      label: Test plan
+      description: Commands to run, or the checks that prove the acceptance criteria.
+    validations:
+      required: true
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Risk
+      description: low (docs/tests/deps), med (single-package feature or fix), high (auth, sandbox, gate, data loss).
+      options:
+        - low
+        - med
+        - high
+    validations:
+      required: true
+  - type: input
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Issue numbers that must land first, or "none".
+      placeholder: none
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What deliberately does NOT belong in this issue, so the agent does not expand it.
+    validations:
+      required: true
