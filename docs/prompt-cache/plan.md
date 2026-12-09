@@ -110,7 +110,7 @@ Phase 1 -> 2 -> 3. Phase 4 is independent and opt-in.
 
 ## Rollout
 
-- Branch off `develop`; one logical change per PR (Phases 1-3 = PRs A-C;
+- Branch off `main`; one logical change per PR (Phases 1-3 = PRs A-C;
   Phase 4 separate and optional).
 - Tick `tasks.md` boxes in the same PR that lands each item (house rule).
 - Update the `docs/prompt-cache/` docs, the three cross-referenced docs, and

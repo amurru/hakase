@@ -2,7 +2,7 @@
 
 Scope: S24 through S29 only. S01-S23 are done (`docs/flow-guard/spec.md`,
 `plan.md`, `tasks.md`, `s16-s23-blueprint.md`). Human gate: APPROVED.
-Branch: `develop`. Do NOT close #124.
+Branch: `main` (anchors taken on `develop`). Do NOT close #124.
 
 Lane guardrails (apply to every slice):
 

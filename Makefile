@@ -50,7 +50,7 @@ LDFLAGS := -s -w \
 	-X amurru/hakase/internal/cli.Commit=$(COMMIT) \
 	-X amurru/hakase/internal/cli.Date=$(DATE)
 
-.PHONY: build-frontend build build-arm64 release package-deb package-rpm package-linux build-windows dev dev-frontend dev-backend test clean
+.PHONY: build-frontend build build-arm64 release package-deb package-rpm package-linux build-windows dev dev-frontend dev-backend test clean wt
 
 # ---------------------------------------------------------------------------
 # Frontend
@@ -147,6 +147,28 @@ dev-backend:
 
 test:
 	go test ./...
+
+# ---------------------------------------------------------------------------
+# Agent worktrees
+# ---------------------------------------------------------------------------
+
+# One isolated worktree per agent issue, on the ai/<tool>/<issue>-<slug>
+# branch from origin/main (see AGENTS.md for the branch and overlap rules).
+#   make wt ISSUE=198 TOOL=subq SLUG=make-wt
+# Refuses an existing path or branch rather than forcing over it; clean up
+# after merge with `git worktree remove ../hakase-wt/<issue>`.
+wt:
+ifndef ISSUE
+	$(error Usage: make wt ISSUE=<issue> TOOL=<tool> [SLUG=<slug>])
+endif
+ifndef TOOL
+	$(error Usage: make wt ISSUE=<issue> TOOL=<tool> [SLUG=<slug>])
+endif
+	@test ! -e ../hakase-wt/$(ISSUE) || { echo "worktree path already exists: ../hakase-wt/$(ISSUE)"; exit 1; }
+	git fetch origin
+	git worktree add ../hakase-wt/$(ISSUE) -b ai/$(TOOL)/$(ISSUE)-$(if $(SLUG),$(SLUG),work) origin/main
+	@echo "worktree ready: ../hakase-wt/$(ISSUE)"
+	@echo "cleanup after merge: git worktree remove ../hakase-wt/$(ISSUE)"
 
 # ---------------------------------------------------------------------------
 # Cleanup

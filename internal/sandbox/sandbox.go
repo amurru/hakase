@@ -391,6 +391,18 @@ func canonicalRoot(root string) string {
 	if runtime.GOOS != "windows" || root == "" {
 		return root
 	}
+	// A genuine UNC read root keeps its network authority: canonicalizePath
+	// would degrade `\\server\share` onto the current drive root (`C:\share`), so
+	// the root would never contain its own share candidates. Compare it as
+	// written (fail-closed when the share is not listed). Device namespaces
+	// (`\\?\C:`, `\\.\C:`) are not shares even though filepath.VolumeName
+	// reports a `\\`-shaped volume for them, so a root written in device
+	// spelling is canonicalized below and then compares equal to its plain
+	// candidates; passing it through would let a token match the raw device
+	// root while canonicalized deny-root comparisons miss it.
+	if isUNCVolume(root) && !isDeviceNamespacePath(root) {
+		return root
+	}
 	if v, ok := canonicalRootCache.Load(root); ok {
 		if s, ok := v.(string); ok {
 			return s
@@ -402,6 +414,20 @@ func canonicalRoot(root string) string {
 	}
 	canonicalRootCache.Store(root, c)
 	return c
+}
+
+// isDeviceNamespacePath reports whether p starts with a Win32 device namespace
+// prefix (`\\?\` or `\\.\`), accepting "/" as a separator the way Win32 does.
+// filepath.VolumeName reports such a prefix as a `\\`-shaped volume, so
+// isUNCVolume alone cannot tell a device path from a network share. The check
+// is pure string matching and safe on every platform; canonicalRoot guards the
+// call behind its GOOS check.
+func isDeviceNamespacePath(p string) bool {
+	if len(p) < 4 {
+		return false
+	}
+	sep := func(b byte) bool { return b == '\\' || b == '/' }
+	return sep(p[0]) && sep(p[1]) && (p[2] == '?' || p[2] == '.') && sep(p[3])
 }
 
 // within reports whether target is contained under root. On Windows the

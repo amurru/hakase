@@ -70,6 +70,24 @@ func TestGatePermissionsNeverWidensHardDeny(t *testing.T) {
 	if d.Action != ActionDeny {
 		t.Errorf("Action = %q, want deny (hard-deny beats policy allow)", d.Action)
 	}
+	// Wrapper/cluster/env bypass forms must deny too, never widen to
+	// allow under the blanket allow.
+	for _, cmd := range []string{
+		`bash -ce 'rm -rf /'`,
+		`bash -cx 'rm -rf /'`,
+		`sh -ce 'rm -rf /'`,
+		`sudo bash -ce 'rm -rf /'`,
+		`sudo env -S "rm -rf /"`,
+		`sudo env -S "bash -c 'rm -rf /'"`,
+		`echo ok; env --split-string="bash -c 'rm -rf /'"`,
+	} {
+		t.Run("deny "+cmd, func(t *testing.T) {
+			d := EvaluateCommand(nil, cmd, nil)
+			if d.Action != ActionDeny {
+				t.Errorf("Action = %q, want deny (hard-deny beats policy allow, cmd=%q reason=%q)", d.Action, cmd, d.Reason)
+			}
+		})
+	}
 }
 
 // TestGatePermissionsAllowFailsClosedOnUnknown pins RiskUnknown staying
@@ -84,6 +102,27 @@ func TestGatePermissionsAllowFailsClosedOnUnknown(t *testing.T) {
 	}
 	if d.Risk != RiskUnknown {
 		t.Errorf("Risk = %v, want unknown", d.Risk)
+	}
+}
+
+// TestGatePolicyRuleRetainedOnGateAsk pins F2: a gate Ask (the retained
+// interpreter/shell Ask) must not discard a policy Ask that carries the
+// matched rule. Carried approvals key on PolicyRule, so losing it re-prompts
+// on every call. `git -C /x status` raises the git-directory override Ask;
+// under a "shell * -> ask" policy the returned decision must cite the rule.
+func TestGatePolicyRuleRetainedOnGateAsk(t *testing.T) {
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectAsk},
+	}})
+	d := EvaluateCommand(nil, "git -C /x status", nil)
+	if d.Action != ActionAsk {
+		t.Fatalf("Action = %q, want ask (%s)", d.Action, d.Reason)
+	}
+	if d.PolicyRule == nil {
+		t.Fatalf("PolicyRule = nil, want the matched rule retained through the gate Ask (reason=%q)", d.Reason)
+	}
+	if d.PolicyRule.Resource != "*" {
+		t.Errorf("PolicyRule.Resource = %q, want *", d.PolicyRule.Resource)
 	}
 }
 
