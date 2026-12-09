@@ -284,36 +284,50 @@ func TestAuditSystemCommandPaths(t *testing.T) {
 	dir := t.TempDir()
 	withPathsSandbox(t, dir, nil)
 
-	// On Windows a leading "/" is relative (no drive letter) and would
-	// resolve inside the workspace; the whole-filesystem scan, the
-	// filesystem-root operand, and the redirect idiom map to their Windows
-	// equivalents there.
-	wholeFSScan := "find / -type d -name skills"
-	fsRootArg := "/"
-	devNullRedirect := "sh -c 'echo hi > /dev/null'"
-	if runtime.GOOS == "windows" {
-		wholeFSScan = `find C:\ -type d -name skills`
-		fsRootArg = `C:\`
-		devNullRedirect = `cmd /D /C "echo hi > NUL"`
-	}
-
-	cases := []struct {
+	// Windows has no POSIX trusted directories: a POSIX-rooted spelling
+	// ("/usr/bin") resolves to the current drive root ("C:\usr\bin"),
+	// which ordinary users can create, so it must NOT inherit the Unix
+	// trustedExecDirs allowlist (that was a Medium CWE-22 allow-bypass).
+	// The POSIX system-dir cases run only where the allowlist is real;
+	// Windows instead pins the drive-rooted denial and the genuine
+	// trusted dirs, and uses an explicit read root for the allow case.
+	type auditCase struct {
 		name    string
 		cmd     string
 		args    []string
 		wantErr bool
-	}{
-		// The exact failure that hung a live session: a whole-filesystem scan.
-		{"whole-fs find", wholeFSScan, nil, true},
+	}
+	cases := []auditCase{
 		{"relative find is fine", "find . -name '*.go'", nil, false},
-		{"system dir operand", "ls /usr/bin", nil, false},
-		{"system file operand", "cat /etc/os-release", nil, false},
-		{"absolute command binary", "/bin/true", nil, false},
-		{"tmp scratch", "cd /tmp && make", nil, false},
-		{"dev/null redirect operand", devNullRedirect, nil, false},
 		{"home path outside roots", "cat ~/.config/app/config.toml", nil, true},
-		{"explicit args form allowed", "cat", []string{"/etc/passwd"}, false},
-		{"explicit args form rejected", "cat", []string{fsRootArg}, true},
+	}
+	if runtime.GOOS == "windows" {
+		cases = append(cases,
+			auditCase{"whole-fs find", `find C:\ -type d -name skills`, nil, true},
+			auditCase{"windows trusted system dir", `ls C:\Windows\System32`, nil, false},
+			auditCase{"windows system file operand", `cat C:\Windows\win.ini`, nil, false},
+			auditCase{"windows user-creatable tmp rejected", `cat C:\tmp\x`, nil, true},
+			auditCase{"posix-rooted tmp not trusted", "cat /tmp/x", nil, true},
+			auditCase{"posix-rooted usr not trusted", "ls /usr/bin", nil, true},
+			auditCase{"posix-rooted etc not trusted", "cat /etc/passwd", nil, true},
+			// Native-separator cd into a workspace subdirectory is an
+			// ordinary scratch command, not an unresolvable escape.
+			auditCase{"windows cd into workspace subdir", "cd " + filepath.Join(dir, "sub") + " && make", nil, false},
+			auditCase{"explicit args form allowed", "cat", []string{filepath.Join(dir, "notes.txt")}, false},
+			auditCase{"explicit args form rejected", "cat", []string{`C:\`}, true},
+		)
+	} else {
+		cases = append(cases,
+			// The exact failure that hung a live session: a whole-filesystem scan.
+			auditCase{"whole-fs find", "find / -type d -name skills", nil, true},
+			auditCase{"system dir operand", "ls /usr/bin", nil, false},
+			auditCase{"system file operand", "cat /etc/os-release", nil, false},
+			auditCase{"absolute command binary", "/bin/true", nil, false},
+			auditCase{"tmp scratch", "cd /tmp && make", nil, false},
+			auditCase{"dev/null redirect operand", "sh -c 'echo hi > /dev/null'", nil, false},
+			auditCase{"explicit args form allowed", "cat", []string{"/etc/passwd"}, false},
+			auditCase{"explicit args form rejected", "cat", []string{"/"}, true},
+		)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

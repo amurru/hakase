@@ -1,6 +1,6 @@
 # Tasks: Flow Guard
 
-Spec: [spec.md](spec.md) — plan: [plan.md](plan.md). House rule: tick boxes in the same PR that lands the work. Audit fixes C1-C2/H1-H5/M1-M5 + senior review included. Branch off `develop`; open governing issue with file:col evidence first.
+Spec: [spec.md](spec.md) — plan: [plan.md](plan.md). House rule: tick boxes in the same PR that lands the work. Audit fixes C1-C2/H1-H5/M1-M5 + senior review included. Branch off `main`; open governing issue with file:col evidence first.
 
 Legend: `[BE]` backend/Go, `[QA]` tests, `[DOCS]` docs.
 
