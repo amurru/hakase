@@ -71,7 +71,7 @@ func waitGone(t *testing.T, pid int, budget time.Duration) {
 		case errors.Is(err, syscall.ESRCH):
 			return // reaped: fully gone
 		case err == nil || errors.Is(err, syscall.EPERM):
-			if !alive(pid) {
+			if !alive(t, pid) {
 				return
 			}
 		}
@@ -84,10 +84,17 @@ func waitGone(t *testing.T, pid int, budget time.Duration) {
 
 // alive reports whether pid is more than a zombie: a zombie has already
 // exited and only awaits its parent's reap, so it counts as dead.
-func alive(pid int) bool {
+func alive(t *testing.T, pid int) bool {
+	t.Helper()
 	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
-		return false // ps cannot find it
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return false // ps ran and found no such process
+		}
+		// ps itself could not run: never report that as "dead", or a
+		// process-group-kill regression would pass silently.
+		t.Fatalf("cannot verify grandchild %d is gone: %v", pid, err)
 	}
 	stat := strings.TrimSpace(string(out))
 	return stat != "" && !strings.HasPrefix(stat, "Z")
