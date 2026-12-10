@@ -43,6 +43,8 @@ type scriptedModel struct {
 
 func (m *scriptedModel) Name() string { return "scripted" }
 
+func (m *scriptedModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *scriptedModel) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
 	m.calls++

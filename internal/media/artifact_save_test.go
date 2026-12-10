@@ -35,7 +35,7 @@ func (r *recordingArtifacts) Load(context.Context, string) (*artifact.LoadRespon
 	return &artifact.LoadResponse{}, nil
 }
 
-func (r *recordingArtifacts) LoadVersion(context.Context, string, int) (*artifact.LoadResponse, error) {
+func (r *recordingArtifacts) LoadVersion(context.Context, string, *int64) (*artifact.LoadResponse, error) {
 	return &artifact.LoadResponse{}, nil
 }
 

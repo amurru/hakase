@@ -295,7 +295,8 @@ func (s *DurableADKService) Create(_ context.Context, req *adksession.CreateRequ
 	}, nil
 }
 
-// Get implements adksession.Service, honoring NumRecentEvents and After.
+// Get implements adksession.Service, honoring ExcludeEvents, NumRecentEvents
+// and After.
 func (s *DurableADKService) Get(_ context.Context, req *adksession.GetRequest) (*adksession.GetResponse, error) {
 	if req.AppName == "" || req.UserID == "" || req.SessionID == "" {
 		return nil, fmt.Errorf("app_name, user_id, session_id are required, got app_name: %q, user_id: %q, session_id: %q", req.AppName, req.UserID, req.SessionID)
@@ -331,6 +332,11 @@ func (s *DurableADKService) Get(_ context.Context, req *adksession.GetRequest) (
 			return !events[i].Timestamp.Before(req.After)
 		})
 		events = events[idx:]
+	}
+	// ExcludeEvents wins over the other filters (ADK's in-memory service
+	// returns state but no events).
+	if req.ExcludeEvents {
+		events = nil
 	}
 	return &adksession.GetResponse{
 		Session: newDurableADKSession(req.AppName, req.UserID, req.SessionID, merged, events, rec.UpdatedAt),

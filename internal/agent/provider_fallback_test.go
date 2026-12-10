@@ -39,6 +39,8 @@ func (s *stubProvider) GetModelInfo(ctx context.Context, cfg *config.Config, mod
 
 func (s *stubProvider) Name() string { return s.name }
 
+func (s *stubProvider) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (s *stubProvider) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	s.callCount++
 	if s.genErr != nil {

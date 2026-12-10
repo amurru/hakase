@@ -314,3 +314,5 @@ func (c *delegRunStateCtx) SessionID() string          { return c.taskID }
 func (c *delegRunStateCtx) UserID() string             { return "user-wf-test" }
 func (c *delegRunStateCtx) State() session.State       { return c.state }
 func (c *delegRunStateCtx) Artifacts() agent.Artifacts { return nil }
+func (c *delegRunStateCtx) Memory() agent.Memory       { return nil }
+func (c *delegRunStateCtx) AppName() string            { return "deleg-test" }
