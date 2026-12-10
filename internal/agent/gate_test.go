@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---- Risk Classification Tests ---- //
@@ -2908,5 +2909,147 @@ func TestShellTrickAskRetainsMatchedPolicyRule(t *testing.T) {
 	}
 	if !strings.Contains(d.Reason, "shell evasion technique") || !strings.Contains(d.Reason, "flow: unknown action") {
 		t.Errorf("flow shell-trick reason = %q, want trick reason merged with the flow policy reason", d.Reason)
+	}
+}
+
+// TestGateCommandSizeBudget pins the carrier CPU bound (#185): the carrier
+// walk's cost is linear in the input, and each nesting level escapes the
+// payload so its length grows ~3x per level (depth 12 is already 0.8 MB,
+// depth 16 64 MB and ~13 s, depth 20 minutes). maxCarrierPayloadDepth bounds
+// correctness, not cost, so an unbounded attacker-supplied line is a CPU DoS
+// even though every verdict is fail-closed. Over the budget the gate asks
+// before doing any lexing.
+func TestGateCommandSizeBudget(t *testing.T) {
+	sb := round2AllowSB()
+	if d := EvaluateCommand(sb, "git status", nil); d.Action != ActionAllow {
+		t.Fatalf("EvaluateCommand(git status) = %s, want allow", d.Action)
+	}
+
+	big := strings.Repeat("x", maxGateCommandBytes+1)
+	d := EvaluateCommand(sb, big, nil)
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(oversize command) = %s/%s (%s), want ask/unknown with the budget reason", d.Action, d.Risk, d.Reason)
+	}
+
+	d = EvaluateCommand(sb, "echo", []string{big})
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(echo, oversize argv) = %s/%s (%s), want ask/unknown with the budget reason", d.Action, d.Risk, d.Reason)
+	}
+
+	// The boundary is exact: the limit itself is still audited, one byte
+	// more is not. Asserted on the pure helper so the test stays fast
+	// (lexing a near-limit line costs seconds).
+	near := strings.Repeat("x", maxGateCommandBytes-1)
+	if gateInputTooLarge(near, nil) {
+		t.Errorf("gateInputTooLarge(%d bytes) = true, want false (at the limit)", maxGateCommandBytes-1)
+	}
+	if gateInputTooLarge(near+"x", nil) {
+		t.Errorf("gateInputTooLarge(exactly %d bytes) = true, want false (the limit itself is allowed)", maxGateCommandBytes)
+	}
+	if !gateInputTooLarge(near+"xx", nil) {
+		t.Errorf("gateInputTooLarge(%d bytes) = false, want true (over the limit)", maxGateCommandBytes+1)
+	}
+	if !gateInputTooLarge("", []string{near, "xx"}) {
+		t.Error("gateInputTooLarge sums argv elements; the combined length is over the limit")
+	}
+	// Every argument is charged its separator byte: empty arguments cost
+	// nothing on their own, but their joined payload is one byte each.
+	if gateInputTooLarge("", make([]string, 10)) {
+		t.Error("gateInputTooLarge(10 empty args) = true, want false")
+	}
+	if !gateInputTooLarge("", make([]string, maxGateCommandBytes+1)) {
+		t.Error("gateInputTooLarge(1 MiB+1 empty args) = false, want true (separators are charged)")
+	}
+
+	// The budget never downgrades a hard-deny to an approvable Ask: the
+	// unconditional deny checks run before it.
+	pad := strings.Repeat(" x", maxGateCommandBytes/2)
+	if d := EvaluateCommand(sb, "rm -rf /"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize hard-deny) = %s (%s), want deny", d.Action, d.Reason)
+	}
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(oversize benign) = %s (%s), want the budget Ask", d.Action, d.Reason)
+	}
+
+	// The rm scan stays linear: one suffix scan per command, not one per rm
+	// token (which made `rm rm rm ...` quadratic). Before that fix this line
+	// took hours; the bound is deliberately generous so it is not flaky.
+	manyRm := strings.Repeat("rm ", 100000)
+	start := time.Now()
+	longVerdict := EvaluateCommand(sb, manyRm, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(50k rm tokens) took %v, want linear time", elapsed)
+	}
+	// The scan is bounded, not the classification: the long line must reach
+	// the same verdict as its short equivalent (plain rm is allow/high).
+	if short := EvaluateCommand(sb, "rm rm", nil); longVerdict.Action != short.Action || longVerdict.Risk != short.Risk {
+		t.Errorf("EvaluateCommand(50k rm tokens) = %s/%s, want the short form's %s/%s",
+			longVerdict.Action, longVerdict.Risk, short.Action, short.Risk)
+	}
+	// checkMakeTokenScanView has the same suffix-scan shape: a flat make chain
+	// must stay linear, and a make token after "--" is still scanned (it is
+	// never covered, because its tail no longer contains the separator).
+	manyMake := strings.Repeat("make ", 20000)
+	start = time.Now()
+	makeVerdict := EvaluateCommand(sb, manyMake, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(20k make tokens) took %v, want linear time", elapsed)
+	}
+	if short := EvaluateCommand(sb, "make", nil); makeVerdict.Action != short.Action || makeVerdict.Risk != short.Risk {
+		t.Errorf("EvaluateCommand(20k make tokens) = %s/%s, want the short form's %s/%s",
+			makeVerdict.Action, makeVerdict.Risk, short.Action, short.Risk)
+	}
+	if d := EvaluateCommand(sb, "make -- make -f evil.mk", nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(make -- make -f evil.mk) = %s (%s), want deny (a make after -- is still scanned)", d.Action, d.Reason)
+	}
+
+	// The budget never masks the interpreter script-content Deny: evil.sh says
+	// rm -rf /, and it must stay a Deny even when the line is oversized.
+	evil := filepath.Join(t.TempDir(), "evil.sh")
+	if err := os.WriteFile(evil, []byte("#!/bin/bash\nrm -rf /\n"), 0o755); err != nil {
+		t.Fatalf("write evil.sh: %v", err)
+	}
+	if d := EvaluateCommand(sb, "bash '"+evil+"'"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize script-content) = %s (%s), want deny", d.Action, d.Reason)
+	}
+
+	// The Deny-capable carrier scan still runs on a bounded prefix: the
+	// script-content Deny for sh -c 'bash evil.sh' must survive the padding.
+	// The payload is re-lexed after the outer quotes are stripped, so a
+	// Windows backslash path would lose its separators there - use the
+	// slash form the inner shell actually resolves (Win32 accepts it too).
+	if d := EvaluateCommand(sb, "sh -c 'bash "+filepath.ToSlash(evil)+"'"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize carrier script-content) = %s (%s), want deny", d.Action, d.Reason)
+	}
+
+	// Ask-only legs are skipped on oversized input: they are quadratic and
+	// their result is superseded by the budget Ask. A 220k-token make chain
+	// used to spend hours in utilityChdirAskReason before returning.
+	hugeMake := strings.Repeat("make ", 220000)
+	start = time.Now()
+	d = EvaluateCommand(sb, hugeMake, nil)
+	if elapsed := time.Since(start); elapsed > 30*time.Second {
+		t.Errorf("EvaluateCommand(220k make tokens) took %v, want the budget to stop the quadratic scan", elapsed)
+	}
+	if d.Action != ActionAsk || !strings.Contains(d.Reason, "audit budget") {
+		t.Errorf("EvaluateCommand(220k make tokens) = %s (%s), want the budget Ask", d.Action, d.Reason)
+	}
+
+	// And the permissions-policy Deny. Last, because the installed policy is
+	// process-wide until the test ends.
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectDeny},
+	}})
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionDeny {
+		t.Errorf("EvaluateCommand(oversize policy-deny) = %s (%s), want deny", d.Action, d.Reason)
+	}
+	// A rule-bearing policy Ask is not dropped by the budget return: a bare
+	// Ask with no rule and no flow reason is auto-approved under
+	// approval.mode=allow.
+	installTestPolicy(t, permissions.Policy{Rules: []permissions.Rule{
+		{Action: "shell", Resource: "*", Effect: permissions.EffectAsk},
+	}})
+	if d := EvaluateCommand(sb, "echo"+pad, nil); d.Action != ActionAsk || d.PolicyRule == nil {
+		t.Errorf("EvaluateCommand(oversize policy-ask) = %s rule=%v (%s), want Ask with the matched rule", d.Action, d.PolicyRule, d.Reason)
 	}
 }

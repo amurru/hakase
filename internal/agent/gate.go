@@ -1577,6 +1577,14 @@ func gitScanBase(tok string) string {
 // checkRmHardDeny on its tail. Quoted payloads stay single tokens
 // ("rm -rf /" != rm) so echo "rm -rf /" stays green.
 func checkRmTokenScan(argv []string) string {
+	// Only the first rm-resolving token needs the suffix scan. For a later rm
+	// at index j, argv[j:] is a strict subset of the earlier argv[i:], and
+	// every deny condition in checkRmHardDeny is existential over that
+	// suffix (a recursive flag, a force flag, a forbidden target), so a
+	// suffix can only deny if the earlier, larger one already did. Scanning
+	// each rm token instead made `rm rm rm ...` quadratic - a 1 MB line of
+	// rm words is ~250k full suffix scans.
+	scanned := false
 	for i, tok := range argv {
 		if tok == "" {
 			continue
@@ -1590,6 +1598,10 @@ func checkRmTokenScan(argv []string) string {
 		if strings.ToLower(resolveBinaryBase(stripSubstPrefix(tok))) != "rm" {
 			continue
 		}
+		if scanned {
+			continue
+		}
+		scanned = true
 		if reason := checkRmHardDeny(argv[i:]); reason != "" {
 			return reason
 		}
@@ -3729,6 +3741,20 @@ func checkExecFlagInString(s string) string {
 			if bin == "make" && makeWindowHasExecFlag(window) {
 				return "make -f/--file/--eval runs uninspected makefiles (hard deny)"
 			}
+			if bin == "make" {
+				// makeWindowHasExecFlag is existential over the tail and
+				// the tail scan stops at "--": any later make before that
+				// point has a contained tail and cannot deny if this one
+				// did not. Skipping them keeps a flat `make make make ...`
+				// chain linear instead of quadratic. A make after "--" is
+				// still reached, because the cover stops there.
+				next := end
+				if k := strings.Index(window, "--"); k >= 0 {
+					next = start + k
+				}
+				pos = next
+				continue
+			}
 			pos = start + len(bin)
 		}
 	}
@@ -5065,7 +5091,19 @@ func checkMakeTokenScan(argv []string) string {
 // checkMakeTokenScanView is checkMakeTokenScan for one already-joined token
 // view.
 func checkMakeTokenScanView(argv []string) string {
+	// covered is the index of the "--" that ended the last scanned make tail.
+	// Every make token before it has a tail contained in the scanned one, and
+	// makeTokenTailDeny is existential over that range (it returns on the
+	// first exec-capable form), so a later tail can only deny if the earlier
+	// one already did. Without this, `make make make ...` rescans the suffix
+	// per make token, which is quadratic - and the size budget does not bound
+	// it because a chain under 1 MiB is already astronomically many
+	// iterations.
+	covered := 0
 	for i, tok := range argv {
+		if i < covered {
+			continue
+		}
 		if tok == "" || strings.HasPrefix(tok, "-") || envAssignRe.MatchString(tok) {
 			continue
 		}
@@ -5074,6 +5112,15 @@ func checkMakeTokenScanView(argv []string) string {
 		}
 		if reason := makeTokenTailDeny(argv[i+1:]); reason != "" {
 			return reason
+		}
+		// A make token after "--" scans past it (the separator is no longer
+		// in its tail), so never cover beyond the first "--".
+		covered = len(argv)
+		for k := i + 1; k < len(argv); k++ {
+			if argv[k] == "--" {
+				covered = k
+				break
+			}
 		}
 	}
 	return ""
@@ -6923,6 +6970,41 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 	return EvaluateCommandWithLabel(sb, command, args, &l)
 }
 
+// maxGateCommandBytes bounds the command line the gate will audit, counting
+// the command text plus every explicit argv element. The carrier walk
+// re-lexes nested shell payloads and each nesting level escapes the payload,
+// so its length grows roughly 3x per level: measured cost is linear in the
+// input (~5 MB/s), which makes a depth-16 carrier a 64 MB line and ~13 s, and
+// depth 20 minutes. An attacker-supplied line is therefore a CPU DoS even
+// though every verdict stays fail-closed (maxCarrierPayloadDepth bounds
+// correctness, not cost). 1 MiB keeps the worst case at a few hundred
+// milliseconds; exceeding it asks, never allows.
+const maxGateCommandBytes = 1 << 20
+
+// maxOversizedCarrierTokens bounds the carrier walk on an oversized segment.
+// The walk joins the tail at every token position, so its cost is quadratic
+// in the segment length; a 256-token prefix is enough to see a carrier whose
+// payload starts the line while keeping the oversized path cheap.
+const maxOversizedCarrierTokens = 256
+
+// gateInputTooLarge reports whether the command plus explicit args exceed the
+// audit budget (see maxGateCommandBytes). Each argument is charged one extra
+// byte for the separator the argv form implies: without it, millions of empty
+// arguments cost nothing here while their joined payload is megabytes.
+func gateInputTooLarge(command string, args []string) bool {
+	total := len(command)
+	if total > maxGateCommandBytes {
+		return true
+	}
+	for _, a := range args {
+		total += 1 + len(a)
+		if total > maxGateCommandBytes {
+			return true
+		}
+	}
+	return false
+}
+
 // EvaluateCommandWithLabel applies the full policy plus the Flow Guard
 // pre-dispatch check (FG-003) under label. A nil label is fail-closed when a
 // v2 policy is installed (evaluated as narrowest); with no installed policy
@@ -6930,6 +7012,14 @@ func EvaluateCommand(sb *sandbox.SandboxConfig, command string, args []string) G
 // is inert there. Flow can only escalate, never widen: base deny-class
 // verdicts stand, RiskUnknown still always asks.
 func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []string, label *permissions.SessionLabel) GateDecision {
+	// The size budget is enforced only after every Deny-capable check has
+	// run: permission deny, hard-deny, deny patterns, allowlist, the
+	// permissions-policy and @-file Deny, and the interpreter script-content
+	// Deny (the carrier walk below is skipped for oversized input and the
+	// budget Ask is returned after the loop). Returning Ask earlier would
+	// turn an unapprovable Deny into an approvable Ask - and under
+	// approval.mode=allow an Ask is auto-approved.
+	oversized := gateInputTooLarge(command, args)
 	var argv []string
 	if len(args) == 0 {
 		argv = parseCommandArgv(command)
@@ -7115,8 +7205,14 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// command) are shared with the shell-carrier payload circuit so
 		// the two verdicts cannot drift. Hard-deny already ran above, so
 		// a known exec-capable form still Denies; these legs only Ask.
-		if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
-			return d
+		// For oversized input they are skipped: they are Ask-only, the
+		// budget Ask below supersedes their result, and some of them
+		// (utilityChdirAskReason scans every suffix per make token) are
+		// quadratic.
+		if !oversized {
+			if d, deny := deferAskNote(&interpAsk, shellAskLegs(seg, risk)); deny {
+				return d
+			}
 		}
 		// Shell-mode carriers hide interpreter invocations and
 		// unresolvable tails as data ("sudo -s 'python3 evil.py'",
@@ -7127,19 +7223,52 @@ func EvaluateCommandWithLabel(sb *sandbox.SandboxConfig, command string, args []
 		// hard-deny) so allow-still-asks holds without widening
 		// deny. Only command-position carriers count, so echo
 		// green is preserved.
-		for i, tok := range seg {
+		//
+		// For oversized input the walk is limited to a bounded prefix
+		// of the segment: shellCarrierPayloadsAt joins the tail at
+		// every position, so even one level is quadratic on a huge
+		// segment. A Deny found inside the prefix is still
+		// authoritative (`sh -c 'bash evil.sh'` padded); anything
+		// beyond it falls to the budget Ask below.
+		walkSeg := seg
+		if oversized {
+			if len(walkSeg) > maxOversizedCarrierTokens {
+				walkSeg = walkSeg[:maxOversizedCarrierTokens]
+			}
+		}
+		for i, tok := range walkSeg {
 			if tok == "" || strings.HasPrefix(tok, "-") || envAssignRe.MatchString(tok) {
 				continue
 			}
-			if i > 0 && !interpreterTailReachable(seg, i) {
+			if i > 0 && !interpreterTailReachable(walkSeg, i) {
 				continue
 			}
-			for _, p := range shellCarrierPayloadsAt(seg, i) {
+			for _, p := range shellCarrierPayloadsAt(walkSeg, i) {
 				if d, deny := deferAskNote(&interpAsk, carrierInterpreterEscalation(p)); deny {
 					return d
 				}
 			}
 		}
+	}
+	// Every Deny-capable leg has had its chance (the carrier walk above is
+	// bounded, not skipped); this Ask can no longer hide a Deny in what was
+	// scanned.
+	if oversized {
+		budget := GateDecision{
+			Action: ActionAsk,
+			Risk:   RiskUnknown,
+			Reason: fmt.Sprintf("command line exceeds the %d-byte audit budget and requires user approval", maxGateCommandBytes),
+		}
+		// A policy Ask matched on this line must keep its rule and flow
+		// reason: a bare Ask with neither is auto-approved under
+		// approval.mode=allow (same reasoning as the merge below).
+		if policyAsk != nil {
+			if policyAsk.PolicyRule != nil {
+				return *policyAsk
+			}
+			budget.Reason = budget.Reason + "; " + policyAsk.Reason
+		}
+		return budget
 	}
 	if interpAsk != nil {
 		// F2: a retained gate Ask must not discard a policy Ask that
