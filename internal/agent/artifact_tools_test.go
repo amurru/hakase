@@ -48,7 +48,7 @@ func (f *fakeArtifacts) Load(ctx context.Context, name string) (*artifact.LoadRe
 	return &artifact.LoadResponse{Part: p}, nil
 }
 
-func (f *fakeArtifacts) LoadVersion(ctx context.Context, name string, version int) (*artifact.LoadResponse, error) {
+func (f *fakeArtifacts) LoadVersion(ctx context.Context, name string, version *int64) (*artifact.LoadResponse, error) {
 	return f.Load(ctx, name)
 }
 

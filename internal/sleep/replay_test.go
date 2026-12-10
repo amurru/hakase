@@ -227,6 +227,8 @@ type stubLLM struct{ text string }
 
 func (s stubLLM) Name() string { return "stub" }
 
+func (s stubLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (s stubLLM) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		yield(&model.LLMResponse{

@@ -119,6 +119,18 @@ func (fm *FallbackModel) Name() string {
 	return fmt.Sprintf("fallback(%s)", fm.cfg.Provider)
 }
 
+// Capabilities reports no optional capabilities. A request may be served by
+// any provider in the chain, and a capability may only be claimed if every
+// one of them supports it - but a provider's capabilities are only known
+// from a created model, and Capabilities must be side-effect free. Claiming
+// nothing is the fail-closed answer: ADK then uses its portable path
+// (instructing the model to answer through a synthetic function tool)
+// instead of sending a native output schema plus tools to a fallback that
+// might reject them.
+func (fm *FallbackModel) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 // GenerateContent yields from the primary provider and falls back on the first
 // yielded error (or an empty stream). Errors after the first successful
 // response are passed through - mid-stream failures cannot be retried.

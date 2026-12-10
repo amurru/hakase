@@ -49,6 +49,8 @@ type delegMockModel struct {
 
 func (m *delegMockModel) Name() string { return "deleg_mock" }
 
+func (m *delegMockModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *delegMockModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
 	m.requests = append(m.requests, req)
@@ -126,6 +128,11 @@ func (c *delegRunCtx) SessionID() string          { return c.taskID }
 func (c *delegRunCtx) UserID() string             { return "user-deleg-test" }
 func (c *delegRunCtx) State() session.State       { return mapState{} }
 func (c *delegRunCtx) Artifacts() agent.Artifacts { return nil }
+
+// Memory returns nil: ADK then gives the sub-agent a scratch memory service
+// instead of forwarding to the caller's (agenttool.Run reads it).
+func (c *delegRunCtx) Memory() agent.Memory { return nil }
+func (c *delegRunCtx) AppName() string      { return "deleg-test" }
 
 // mapState is a minimal session.State over a plain map.
 type mapState map[string]any

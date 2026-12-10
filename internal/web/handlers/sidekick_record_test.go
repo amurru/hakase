@@ -101,6 +101,8 @@ type stubSidekickLLM struct {
 
 func (f *stubSidekickLLM) Name() string { return "stub-sidekick" }
 
+func (f *stubSidekickLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (f *stubSidekickLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	f.lastReq = req
 	return func(yield func(*model.LLMResponse, error) bool) {
