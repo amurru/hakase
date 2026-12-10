@@ -63,7 +63,7 @@ jobs:
           python3 - <<'EOF'
           import re, sys, os
           text = open("CHANGELOG.md").read()
-          unreleased = re.search(r"## \[Unreleased\]\n(.*?)(?=\n## \[)", text, re.S)
+          unreleased = re.search(r"## \[Unreleased\]\n(.*?)(?=\n## \[|\Z)", text, re.S)
           tag = os.environ.get("TAG", "").lstrip("v")
           tagged = re.search(r"## \[" + re.escape(os.environ.get("TAG", "")) + r"\]|## \[" + re.escape(tag) + r"\]", text)
           body = (unreleased.group(1).strip() if unreleased else "")
