@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"amurru/hakase/internal/config"
+	"amurru/hakase/internal/hooks"
 	"amurru/hakase/internal/interfaces"
 	"amurru/hakase/internal/permissions"
 )
@@ -27,6 +28,22 @@ func initPermissions(cfg *config.Config, root string, trust permissions.TrustChe
 	}
 	installLayered(lp, log)
 	return nil
+}
+
+// InitHeadlessPermissions installs the same layered permissions policy
+// SetupRunner uses, for headless entry points (CLI cron, sleep, skill
+// evolve) that bypass SetupRunner. Without it the gate cannot see enterprise
+// restrictions such as disable_bypass, so approval.mode=allow would bypass
+// them. Loader errors are returned (loud), matching SetupRunner.
+//
+// No-op once a runner is initialized: SetupRunner already installed the live
+// policy and owns it, so a headless bootstrap inside a TUI/web process must
+// not reinstall from disk.
+func InitHeadlessPermissions(cfg *config.Config, root string) error {
+	if deps != nil {
+		return nil
+	}
+	return initPermissions(cfg, root, hooks.OpenDefaultTrustStore(), nil)
 }
 
 // newLoader builds the layer loader from config.

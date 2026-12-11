@@ -429,8 +429,6 @@ var (
 	currentModelName string
 	currentConfig    *config.Config
 	delegateTimeout  = 300 * time.Second
-	currentApproval  config.ApprovalConfig
-	currentClarify   config.ClarifyConfig
 	currentGuard     config.LoopGuardConfig
 )
 
@@ -1297,8 +1295,16 @@ func cronModelBootstrap() error {
 		return fmt.Errorf("load config: %w", err)
 	}
 	sandbox.CurrentSandbox = sandbox.LoadSandboxConfig(cfg.Sandbox)
-	currentApproval = cfg.Approval
-	currentClarify = cfg.Clarify
+	// Headless runs bypass SetupRunner, so the permissions policy and the
+	// approval/clarify config have to be applied directly. Without the
+	// policy, enterprise restrictions (disable_bypass) are invisible and
+	// approval.mode=allow would bypass them; without the gate config, the
+	// configured mode is silently ignored.
+	cwd, _ := os.Getwd()
+	if err := hakaseagent.InitHeadlessPermissions(cfg, cwd); err != nil {
+		return fmt.Errorf("permissions: %w", err)
+	}
+	hakaseagent.SetHeadlessGateConfig(cfg.Approval, cfg.Clarify)
 	currentGuard = hakaseagent.LoopGuardConfig(cfg.LoopGuard)
 	currentConfig = cfg
 	// Headless runs register VisionInjectionCallback too; without the config

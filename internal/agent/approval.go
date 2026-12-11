@@ -15,6 +15,11 @@ import (
 // It is a type alias for the shared interface contract.
 type ApprovalRequest = interfaces.ApprovalRequest
 
+// approvalRiskUnknown is the ApprovalRequest.Risk string for a call the gate
+// could not classify (mirrors sandbox.CommandRisk(RiskUnknown).String()).
+// Such a request may only reach a human, never an automatic approval.
+const approvalRiskUnknown = "unknown"
+
 // approvalMode returns the configured approval mode ("interactive"
 // default, "deny", "allow"), lowercased. Unknown values fall back to
 // interactive at runtime; LoadConfig rejects them at startup.
@@ -74,7 +79,9 @@ func ApproveExec(ctx context.Context, req ApprovalRequest) (bool, error) {
 	case "deny":
 		return false, fmt.Errorf("approval denied by approval.mode=deny")
 	case "allow":
-		if req.FlowReason == "" && !permissions.BypassDisabled() {
+		// RiskUnknown always Asks: the gate could not classify the call, so
+		// no automatic path may approve it (invariant in internal/agent).
+		if req.Risk != approvalRiskUnknown && req.FlowReason == "" && !permissions.BypassDisabled() {
 			return true, nil
 		}
 	}
