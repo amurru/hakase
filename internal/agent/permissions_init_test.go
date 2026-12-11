@@ -115,6 +115,55 @@ func TestInitPermissionsCorruptUserFailsLoud(t *testing.T) {
 	}
 }
 
+// TestInitHeadlessPermissionsInstallsEnterprisePolicy pins the headless
+// bootstrap path: an enterprise disable_bypass must be visible before
+// approval.mode=allow can take effect.
+func TestInitHeadlessPermissionsInstallsEnterprisePolicy(t *testing.T) {
+	savedDeps := deps
+	deps = nil
+	t.Cleanup(func() { deps = savedDeps })
+	permissions.InstallLayered(nil)
+	t.Cleanup(func() { permissions.InstallLayered(nil) })
+
+	home := t.TempDir()
+	t.Setenv("HAKASE_HOME", home)
+	ent := filepath.Join(t.TempDir(), "enterprise.json")
+	writePermFile(t, ent, `{"version":1,"enterprise":{"disable_bypass":true}}`)
+
+	cfg := &config.Config{}
+	cfg.Permissions.EnterprisePath = ent
+	if err := InitHeadlessPermissions(cfg, t.TempDir()); err != nil {
+		t.Fatalf("InitHeadlessPermissions: %v", err)
+	}
+	if !permissions.BypassDisabled() {
+		t.Error("BypassDisabled() = false after headless init, want true")
+	}
+}
+
+// TestInitHeadlessPermissionsNoOpWithRunner pins that the headless bootstrap
+// never reinstalls a policy over an initialized runner's live one.
+func TestInitHeadlessPermissionsNoOpWithRunner(t *testing.T) {
+	savedDeps := deps
+	deps = &Deps{}
+	t.Cleanup(func() { deps = savedDeps })
+	permissions.InstallLayered(nil)
+	t.Cleanup(func() { permissions.InstallLayered(nil) })
+
+	home := t.TempDir()
+	t.Setenv("HAKASE_HOME", home)
+	ent := filepath.Join(t.TempDir(), "enterprise.json")
+	writePermFile(t, ent, `{"version":1,"enterprise":{"disable_bypass":true}}`)
+
+	cfg := &config.Config{}
+	cfg.Permissions.EnterprisePath = ent
+	if err := InitHeadlessPermissions(cfg, t.TempDir()); err != nil {
+		t.Fatalf("InitHeadlessPermissions: %v", err)
+	}
+	if permissions.BypassDisabled() {
+		t.Error("headless init overwrote the runner's policy")
+	}
+}
+
 func writePermFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

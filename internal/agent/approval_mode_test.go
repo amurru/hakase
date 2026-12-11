@@ -114,6 +114,58 @@ func TestSetHeadlessGateConfigWiresModes(t *testing.T) {
 	}
 }
 
+// TestApproveExecModeAllowNeverApprovesUnknownRisk pins the RiskUnknown
+// invariant: mode=allow may skip the prompt for a classified call, but an
+// unclassifiable one still Asks (fail-closed headless here: no gate).
+func TestApproveExecModeAllowNeverApprovesUnknownRisk(t *testing.T) {
+	savedDeps, savedRt := deps, rt
+	deps = &Deps{ApprovalCfg: config.ApprovalConfig{Mode: "allow"}}
+	rt = nil
+	t.Cleanup(func() { deps, rt = savedDeps, savedRt })
+
+	approved, err := ApproveExec(context.Background(), ApprovalRequest{
+		Tool: "system_exec", Command: "custom_backup", Risk: approvalRiskUnknown,
+	})
+	if approved || err == nil {
+		t.Errorf("ApproveExec = %v/%v for RiskUnknown under mode=allow, want false/error", approved, err)
+	}
+
+	// A classified risk still auto-approves under allow.
+	approved, err = ApproveExec(context.Background(), ApprovalRequest{
+		Tool: "system_exec", Command: "ls", Risk: "high",
+	})
+	if !approved || err != nil {
+		t.Errorf("ApproveExec = %v/%v for known risk under mode=allow, want true/nil", approved, err)
+	}
+}
+
+// TestSetHeadlessGateConfigDoesNotOverwriteRunner pins that a headless
+// bootstrap running inside an initialized process (native sleep in the TUI)
+// leaves the live runner gate config untouched.
+func TestSetHeadlessGateConfigDoesNotOverwriteRunner(t *testing.T) {
+	savedDeps := deps
+	deps = &Deps{
+		ApprovalCfg: config.ApprovalConfig{Mode: "deny", ExpirySeconds: 60},
+		ClarifyCfg:  config.ClarifyConfig{ExpirySeconds: 90},
+	}
+	t.Cleanup(func() { deps = savedDeps })
+
+	SetHeadlessGateConfig(
+		config.ApprovalConfig{Mode: "allow", ExpirySeconds: 5},
+		config.ClarifyConfig{ExpirySeconds: 5},
+	)
+
+	if got := approvalMode(); got != "deny" {
+		t.Errorf("approvalMode() = %q, want deny (runner config preserved)", got)
+	}
+	if got := ApprovalExpiry(); got != 60*time.Second {
+		t.Errorf("ApprovalExpiry() = %v, want 60s", got)
+	}
+	if got := clarifyTimeout(); got != 90*time.Second {
+		t.Errorf("clarifyTimeout() = %v, want 90s", got)
+	}
+}
+
 // TestApprovalModeAllowKeepsReplayNever pins the ReplayNever interaction:
 // auto-approve only skips the prompt for a turn that already decided to
 // execute - resume must still never replay side effects.
