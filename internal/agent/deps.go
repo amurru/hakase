@@ -113,6 +113,20 @@ type Deps struct {
 	CreateMediaToolsFn func(log interfaces.LogFunc) ([]tool.Tool, error)
 }
 
+// SetHeadlessGateConfig applies approval/clarify configuration to a headless
+// run that never calls SetupRunner (CLI cron, sleep, skill evolve). It
+// installs no interactive gate: approval.mode=allow/deny still takes effect
+// through ApproveExec, while an interactive ask keeps failing closed with
+// "no approval mechanism available (headless mode)". Without this, the
+// configured mode is silently ignored and every ask denies.
+func SetHeadlessGateConfig(approval config.ApprovalConfig, clarify config.ClarifyConfig) {
+	if deps == nil {
+		deps = &Deps{}
+	}
+	deps.ApprovalCfg = approval
+	deps.ClarifyCfg = clarify
+}
+
 // Runtime holds interactive gate implementations that are wired AFTER
 // SetupRunner returns (they depend on the tea.Program pointer which does not
 // exist at setup time). All tools close over a *Runtime so nil gates degrade
