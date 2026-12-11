@@ -19,7 +19,7 @@ Legend: `[DOCS]` docs/guidance, `[CI]` workflows, `[OPS]` repository settings an
 - [ ] **T1.3 [CI]** rewrite `test.yml` triggers, concurrency, timeouts, `ci-required`, PR-title check, SHA pins. files: `.github/workflows/test.yml`. depends_on: T1.2. acceptance: `linux`, `windows`, `ci-required` run on PR, `push: main`, and `merge_group`; a green PR reports `ci-required` success.
 - [x] **T1.4 [CI]** add the release guard job. files: `.github/workflows/release.yml`. depends_on: T1.3. acceptance: tag-off-`main` and empty-CHANGELOG tags fail the guard before building.
 - [x] **T1.5 [OPS]** add the `v*` tag ruleset. files: none (web UI). depends_on: T1.2. acceptance: tag update/delete blocked.
-- [ ] **T1.6 [QA]** throwaway-PR proof of the whole gate. files: none (one-line docs change). depends_on: T1.3, T1.4, T1.5. acceptance: direct push rejected, `ci-required` required, queue or fallback merges the PR, Phase 1 issue closed.
+- [x] **T1.6 [QA]** throwaway-PR proof of the whole gate. files: none (one-line docs change). depends_on: T1.3, T1.4, T1.5. acceptance: direct push rejected, `ci-required` required, queue or fallback merges the PR, Phase 1 issue closed.
 
 ## Phase 2 — Agent contract
 
