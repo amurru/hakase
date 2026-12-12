@@ -339,6 +339,12 @@ func (s *SessionService) ListArchivedSessions() ([]SessionSummary, error) {
 	return s.store.ListArchived()
 }
 
+// SearchSessions returns non-archived sessions matching query in title,
+// description or message content; an empty query lists everything.
+func (s *SessionService) SearchSessions(query string) ([]SessionSummary, error) {
+	return s.store.Search(query)
+}
+
 // CleanupStale removes sessions that have had no activity for longer
 // than maxAge. Returns the number of sessions removed.
 func (s *SessionService) CleanupStale(maxAge time.Duration) (int, error) {

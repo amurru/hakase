@@ -6,6 +6,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -49,11 +51,69 @@ func main() {
 	os.Exit(cli.Dispatch(os.Args[1:]))
 }
 
+// tuiLaunch is the launch intent parsed from `hakase [tui]` flags. A bare
+// launch starts a fresh session; --continue resumes the most recent session
+// in the current directory; --resume <id> opens a named one.
+type tuiLaunch struct {
+	continueLast bool
+	resumeID     string
+}
+
+// parseTUILaunchFlags parses the flags accepted by both `hakase` (bare)
+// and `hakase tui ...`. The returned code is -1 when the caller should
+// launch the TUI, or the exit code for help/usage errors.
+func parseTUILaunchFlags(args []string) (tuiLaunch, int) {
+	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var launch tuiLaunch
+	fs.BoolVar(&launch.continueLast, "continue", false, "continue the most recent session in this directory")
+	fs.BoolVar(&launch.continueLast, "c", false, "continue the most recent session (short)")
+	fs.StringVar(&launch.resumeID, "resume", "", "resume the session with the given ID")
+	fs.StringVar(&launch.resumeID, "r", "", "resume the session with the given ID (short)")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: hakase [tui] [--continue | --resume <session-id>]")
+		fmt.Fprintln(os.Stderr, "A bare launch starts a new session.")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return launch, 0
+		}
+		return launch, 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q\n\n", fs.Arg(0))
+		fs.Usage()
+		return launch, 2
+	}
+	return launch, -1
+}
+
+// applyTUILaunch sets the active session according to the launch intent.
+// A bare launch clears it, so the first message creates a fresh session
+// instead of silently appending to an old conversation; --continue keeps
+// the most recent session NewSessionService restored; --resume opens a
+// named one (a bad ID is an error, not a silent fallback).
+func applyTUILaunch(svc *hakasesession.SessionService, launch tuiLaunch) error {
+	switch {
+	case launch.resumeID != "":
+		return svc.SetActiveSession(launch.resumeID)
+	case launch.continueLast:
+		return nil
+	default:
+		svc.ClearActiveSession()
+		return nil
+	}
+}
+
 // runTUICommand adapts runTUI to the dispatcher handler shape: launching the
 // interactive terminal UI, for both bare `hakase` and `hakase tui`.
 func runTUICommand(args []string) int {
-	runTUI()
-	return 0
+	launch, code := parseTUILaunchFlags(args)
+	if code >= 0 {
+		return code
+	}
+	return runTUI(launch)
 }
 
 // fatalConfigError reports a config-load failure and exits. A missing
@@ -68,7 +128,7 @@ func fatalConfigError(err error) {
 	log.Fatalf("Failed to load config: %v", err)
 }
 
-func runTUI() {
+func runTUI(launch tuiLaunch) int {
 	ctx := context.Background()
 
 	cfg, err := config.LoadConfig(config.ResolveConfigPath("config.json"))
@@ -144,6 +204,16 @@ func runTUI() {
 		if svc, err := hakasesession.NewSessionService(store); err == nil {
 			svc.SetSnapshotsEnabled(config.SessionSnapshotsEnabled(cfg))
 			sessionSvc = svc
+		}
+	}
+
+	// Launch intent: a bare launch starts a fresh session, --continue keeps
+	// the most recent session restored by NewSessionService, and --resume
+	// opens a named session.
+	if sessionSvc != nil {
+		if err := applyTUILaunch(sessionSvc, launch); err != nil {
+			fmt.Fprintf(os.Stderr, "hakase: %v\n", err)
+			return 1
 		}
 	}
 
@@ -228,6 +298,16 @@ func runTUI() {
 	m := tui.NewModel(ctx, r, sessionSvc, cfg.ChatBufferSize, cfg.ShowThinking, cfg.ModelName, cfg.ThinkingLevel)
 	program = tea.NewProgram(&m)
 	m.SetProgram(program)
+
+	// Announce the resumed conversation (resume paths only): the title is the
+	// only handle on a session, so it must be visible at boot.
+	if sessionSvc != nil && sessionSvc.HasActiveSession() {
+		if sess, err := sessionSvc.Store().Load(sessionSvc.ActiveSessionID()); err == nil {
+			m.AppendLog(fmt.Sprintf("Continuing session %q - /new starts a fresh one", sess.Title))
+		}
+	} else if launch.continueLast {
+		m.AppendLog("No previous session in this directory - starting a new one")
+	}
 
 	// Install the Herdr lifecycle reporter when hakase runs inside a Herdr
 	// pane. Releases authority on exit so Herdr stops tracking this agent.
@@ -374,6 +454,7 @@ func runTUI() {
 		log.Fatalf("Error running program: %v", err)
 	}
 	util.DebugEvent("shutdown")
+	return 0
 }
 
 // resolveVisionProvider selects the provider used to create the vision model.

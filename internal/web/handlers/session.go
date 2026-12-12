@@ -18,6 +18,7 @@ import (
 type SessionSummaryDTO struct {
 	ID           string    `json:"id"`
 	Title        string    `json:"title"`
+	Description  string    `json:"description,omitempty"`
 	ProjectID    string    `json:"project_id,omitempty"`
 	ProjectName  string    `json:"project_name,omitempty"`
 	UpdatedAt    time.Time `json:"updated_at"`
@@ -34,6 +35,10 @@ type SessionDetailDTO struct {
 	UpdatedAt   time.Time    `json:"updated_at"`
 	Archived    bool         `json:"archived"`
 	Messages    []MessageDTO `json:"messages"`
+	// ContextWindow is the active model's context window in tokens (0 when
+	// unknown). The SPA seeds its context-fill chip from it on chat load so
+	// an existing conversation does not read 0% until the next live run.
+	ContextWindow int64 `json:"context_window,omitempty"`
 }
 
 // MessageDTO is the API response for a single chat message.
@@ -45,6 +50,9 @@ type MessageDTO struct {
 	Tokens    int       `json:"tokens,omitempty"`
 	Sequence  int64     `json:"sequence,omitempty"`
 	Kind      string    `json:"kind,omitempty"`
+	// InContext reports whether the message still counts against the model
+	// window; the SPA uses it to seed context fill from the last live turn.
+	InContext bool `json:"in_context"`
 }
 
 // SessionAPI wraps the SessionService with concurrency-safe access
@@ -89,11 +97,14 @@ func sessionID(r *http.Request) string {
 }
 
 // ListSessions handles GET /sessions - returns all non-archived sessions.
+// The optional q query parameter filters by title, description or message
+// content (case-insensitive), so the sessions page search can find a session
+// by something that was said in it, not just by its first-message title.
 func (api *SessionAPI) ListSessions(w http.ResponseWriter, r *http.Request) {
 	api.mu.RLock()
 	defer api.mu.RUnlock()
 
-	summaries, err := api.svc.ListSessions()
+	summaries, err := api.svc.SearchSessions(r.URL.Query().Get("q"))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -104,6 +115,7 @@ func (api *SessionAPI) ListSessions(w http.ResponseWriter, r *http.Request) {
 		dtos = append(dtos, SessionSummaryDTO{
 			ID:           s.ID,
 			Title:        s.Title,
+			Description:  s.Description,
 			ProjectID:    s.ProjectID,
 			ProjectName:  s.ProjectName,
 			UpdatedAt:    s.UpdatedAt,
@@ -171,7 +183,7 @@ func (api *SessionAPI) CreateSession(w http.ResponseWriter, r *http.Request) {
 		sess.ProjectName = bind.Name
 	}
 
-	writeJSON(w, http.StatusCreated, sessionDetailDTO(sess))
+	writeJSON(w, http.StatusCreated, api.sessionDetailDTO(sess))
 }
 
 // GetSession handles GET /sessions/{id} - returns session detail with messages.
@@ -205,7 +217,7 @@ func (api *SessionAPI) GetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, sessionDetailDTO(sess))
+	writeJSON(w, http.StatusOK, api.sessionDetailDTO(sess))
 }
 
 // DeleteSession handles DELETE /sessions/{id} - removes a session.
@@ -335,7 +347,7 @@ func (api *SessionAPI) RenameSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, sessionDetailDTO(sess))
+	writeJSON(w, http.StatusOK, api.sessionDetailDTO(sess))
 }
 
 // ActivateSession handles POST /sessions/{id}/activate - sets a session as active.
@@ -372,7 +384,7 @@ func (api *SessionAPI) GetActiveSession(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	writeJSON(w, http.StatusOK, sessionDetailDTO(sess))
+	writeJSON(w, http.StatusOK, api.sessionDetailDTO(sess))
 }
 
 // messagesToDTO converts internal Message slice to DTO slice.
@@ -387,14 +399,17 @@ func messagesToDTO(msgs []session.Message) []MessageDTO {
 			Tokens:    m.Tokens,
 			Sequence:  m.Sequence,
 			Kind:      m.Kind,
+			InContext: m.InContext,
 		})
 	}
 	return dtos
 }
 
-// sessionDetailDTO maps a session to its API response shape.
-func sessionDetailDTO(s *session.Session) SessionDetailDTO {
-	return SessionDetailDTO{
+// sessionDetailDTO maps a session to its API response shape, attaching the
+// active model's context window when the SSE bridge knows it (the SPA seeds
+// its context-fill chip from this on chat load).
+func (api *SessionAPI) sessionDetailDTO(s *session.Session) SessionDetailDTO {
+	dto := SessionDetailDTO{
 		ID:          s.ID,
 		Title:       s.Title,
 		ProjectID:   s.ProjectID,
@@ -404,4 +419,8 @@ func sessionDetailDTO(s *session.Session) SessionDetailDTO {
 		Archived:    s.Archived,
 		Messages:    messagesToDTO(s.Messages),
 	}
+	if api.bridge != nil {
+		dto.ContextWindow = api.bridge.ContextWindow()
+	}
+	return dto
 }

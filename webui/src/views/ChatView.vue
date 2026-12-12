@@ -159,18 +159,6 @@ async function refreshProjectState(id: string | null | undefined) {
   }
 }
 
-// Context usage warning (>= 80%)
-const contextWarning = computed(() => {
-  if (appStore.contextMax === 0) return false
-  const pct = (appStore.contextUsage / appStore.contextMax) * 100
-  return pct >= 80
-})
-
-const contextPct = computed(() => {
-  if (appStore.contextMax === 0) return 0
-  return Math.round((appStore.contextUsage / appStore.contextMax) * 100)
-})
-
 // --- Inline session-title rename (double-click the header title) ---
 const isRenamingTitle = ref(false)
 const renameTitleValue = ref('')
@@ -435,6 +423,7 @@ async function loadSessionHistory(sid: string) {
       title?: string
       project_id?: string
       project_name?: string
+      context_window?: number
       messages?: Array<{
         role: string
         content: string
@@ -442,6 +431,8 @@ async function loadSessionHistory(sid: string) {
         kind?: string
         timestamp?: string
         sequence?: number
+        tokens?: number
+        in_context?: boolean
       }>
     }>(
       `/sessions/${sid}`,
@@ -483,6 +474,20 @@ async function loadSessionHistory(sid: string) {
       }
       scrollToBottom()
     }
+    // Seed context fill from the last live turn: the newest in-context
+    // message carrying a provider token count approximates the window in
+    // use, so opening an existing chat does not read 0% until the next run
+    // (a live usage event then overwrites it with exact numbers).
+    const history = data.messages ?? []
+    let used = 0
+    for (let i = history.length - 1; i >= 0; i--) {
+      const msg = history[i]
+      if (msg.in_context && (msg.tokens ?? 0) > 0) {
+        used = msg.tokens ?? 0
+        break
+      }
+    }
+    appStore.setContextUsage(used, data.context_window)
   } catch {
     // Session might not exist yet - that's fine
   } finally {
@@ -616,6 +621,9 @@ async function startNewSession() {
     return
   }
   clearMessages()
+  // A fresh session has no usage yet; without this the header chip keeps
+  // the previous conversation's percentage.
+  appStore.resetContextUsage()
   sessionId.value = created.id
   appStore.setActiveSessionTitle(created.title || 'New Session')
   appStore.setActiveProjectName(created.project_name ?? '')
@@ -725,8 +733,11 @@ onMounted(() => {
     loadSessionHistory(sid)
     connect(sid)
   } else {
-    // Create a new session on first message (lazy - no session ID yet)
+    // Create a new session on first message (lazy - no session ID yet).
+    // The header chip must start clean instead of showing the previous
+    // conversation's context fill.
     appStore.setActiveSessionTitle('New Session')
+    appStore.resetContextUsage()
     refreshProjectState(null)
   }
 })
@@ -803,14 +814,14 @@ onMounted(() => {
       </div>
 
       <div class="flex shrink-0 items-center gap-2">
-        <!-- Context warning badge -->
+        <!-- Context warning badge (>= 80% of the model's context window) -->
         <Badge
-          v-if="contextWarning"
+          v-if="appStore.contextPercent >= 80"
           variant="destructive"
           class="gap-1 text-xs"
         >
           <AlertTriangle class="h-3 w-3" />
-          Context {{ contextPct }}%
+          Context {{ appStore.contextPercent }}%
         </Badge>
         <Button
           variant="ghost"

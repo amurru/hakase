@@ -69,12 +69,11 @@ export function useNotifications() {
   }
 
   // --- Context usage watcher ---
-  // Throttled: only warn on upward threshold crossings (80%, 90%, 100%).
+  // Throttled: only warn on upward threshold crossings (80%, 90%, 100%) of
+  // the model's context window (contextPercent from the SSE usage event).
   watch(
-    () => appStore.contextUsage,
-    (used) => {
-      if (appStore.contextMax === 0) return
-      const pct = Math.round((used / appStore.contextMax) * 100)
+    () => appStore.contextPercent,
+    (pct) => {
       const threshold = pct >= 100 ? 100 : pct >= 90 ? 90 : pct >= 80 ? 80 : 0
 
       if (threshold > lastWarnedThreshold) {

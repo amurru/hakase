@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { apiGet } from '@/lib/api'
 
 // Minimal slice of the /api/config response we need for the model label.
@@ -55,7 +55,12 @@ function loadStoredThinkingLevel(): string {
 export const useAppStore = defineStore('app', () => {
   const modelName = ref('gemini-2.5-flash')
   const connectionStatus = ref<'connected' | 'disconnected' | 'connecting'>('disconnected')
+  // contextUsage is the latest model call's token total and contextMax the
+  // model's context window, both fed by the SSE usage event (context_window).
+  // Their ratio is the header "Context N%" chip and the >=80% warning.
   const contextUsage = ref(0)
+  // Fallback window until the server reports the real one (older servers omit
+  // context_window); never treated as authoritative when an event carries it.
   const contextMax = ref(128000)
   const activeSessionTitle = ref('')
   // activeProjectName is the registered-project binding of the active session
@@ -95,10 +100,28 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function setContextUsage(used: number, max?: number) {
-    contextUsage.value = used
-    if (max !== undefined) {
+    contextUsage.value = Math.max(0, used)
+    // max comes from the server's context_window; 0/absent keeps the last
+    // known window (the default fallback on a cold start).
+    if (max !== undefined && max > 0) {
       contextMax.value = max
     }
+  }
+
+  // contextPercent is the context-window fill (0-100), clamped: the one
+  // definition shared by the header chip, the chat warning badge and the
+  // notification toast.
+  const contextPercent = computed(() => {
+    if (contextMax.value <= 0) return 0
+    return Math.min(100, Math.round((contextUsage.value / contextMax.value) * 100))
+  })
+
+  // resetContextUsage clears the used-token count when a fresh chat starts.
+  // The window (contextMax) is a model capability, not session state, so it
+  // stays; without this the chip keeps the previous conversation's value
+  // until a page reload.
+  function resetContextUsage() {
+    contextUsage.value = 0
   }
 
   function setActiveSessionTitle(title: string) {
@@ -149,6 +172,7 @@ export const useAppStore = defineStore('app', () => {
     connectionStatus,
     contextUsage,
     contextMax,
+    contextPercent,
     activeSessionTitle,
     activeProjectName,
     totalTokens,
@@ -163,6 +187,7 @@ export const useAppStore = defineStore('app', () => {
     loadModelName,
     setConnectionStatus,
     setContextUsage,
+    resetContextUsage,
     setActiveSessionTitle,
     setActiveProjectName,
     setTotalTokens,

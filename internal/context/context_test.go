@@ -100,6 +100,20 @@ func newTestBuilder(t *testing.T) (*HistoryBuilder, *sesspkg.SessionService) {
 	return b, svc
 }
 
+// TestModelInfoGetter pins the read side of SetModelInfo: web usage events
+// read the context window from the shared builder, so it must round-trip and
+// stay nil-safe before the async fetch lands.
+func TestModelInfoGetter(t *testing.T) {
+	b := NewHistoryBuilder(nil)
+	if got := b.ModelInfo(); got != nil {
+		t.Fatalf("ModelInfo before SetModelInfo = %+v, want nil", got)
+	}
+	b.SetModelInfo(&interfaces.ModelInfo{ContextWindow: 200_000})
+	if got := b.ModelInfo(); got == nil || got.ContextWindow != 200_000 {
+		t.Fatalf("ModelInfo after SetModelInfo = %+v, want ContextWindow 200000", got)
+	}
+}
+
 func TestBuildHistoryRolesAndDedup(t *testing.T) {
 	b, svc := newTestBuilder(t)
 	if err := svc.RecordUsage("user", "q1", "", 5); err != nil {

@@ -40,9 +40,13 @@ type EventSink interface {
 	OnStream(sessionID, content, thinking string)
 	// OnLog reports one activity line (tool call/response, errors).
 	OnLog(sessionID, line string)
-	// OnUsage reports a token usage update with the turn cost so far and
-	// the budget fill percent (SSE v2 fields; transports may ignore them).
-	// cached carries the prompt-cache read for the turn (PC-007).
+	// OnUsage reports a token usage update: tokens is the latest model call's
+	// total, cached the prompt-cache read for the turn (PC-007), costUSD the
+	// turn cost so far and budgetPct the FinOps budget fill percent.
+	// percent is a legacy slot kept for wire compatibility (always 0): it
+	// never carried context-window fill. Context fill is derived downstream
+	// from tokens and the model's context window, which the web SSE usage
+	// event carries as context_window.
 	OnUsage(sessionID string, tokens, cached, percent int, costUSD float64, budgetPct int)
 	// OnDone signals the turn has completed (success, error, or panic).
 	OnDone(sessionID string)
@@ -424,7 +428,10 @@ func cacheWarnRatio() float64 {
 }
 
 // emitUsage forwards one usage record to the transport sink: tokens and the
-// prompt-cache read (PC-007) alongside cost and budget fill.
+// prompt-cache read (PC-007) alongside cost and budget fill. percent stays 0
+// by contract - budget fill rides budgetPct and context fill is computed by
+// consumers from tokens and the model's context window (the web SSE usage
+// event adds context_window from the HistoryBuilder's model info).
 func emitUsage(sink EventSink, sessionID string, rec finops.UsageRecord) {
 	cost, _ := finops.CostOf(rec)
 	sink.OnUsage(sessionID, int(rec.TotalTokens()), int(rec.Cached), 0, cost, finops.BudgetPct())

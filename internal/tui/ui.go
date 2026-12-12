@@ -427,6 +427,10 @@ type AppModel struct {
 	sessionListFilter   string
 	sessionListSessions []session.SessionSummary
 	sessionListFiltered []session.SessionSummary
+	// sessionSearchText caches lowercased message text per session id so the
+	// chooser filter can match content without re-reading files on every
+	// keystroke. Reset each time the chooser opens.
+	sessionSearchText map[string]string
 
 	// MCP server list modal state (/mcp).
 	showMCPList     bool
@@ -2853,6 +2857,7 @@ func (m *AppModel) toggleSessionList() tea.Cmd {
 	m.showMCPList = false // modals are mutually exclusive
 	m.sessionListIndex = 0
 	m.sessionListFilter = ""
+	m.sessionSearchText = make(map[string]string)
 	if m.sessionService != nil {
 		summaries, err := m.sessionService.ListSessions()
 		if err == nil {
@@ -2868,7 +2873,7 @@ func (m *AppModel) filterSessionList() {
 	filter := strings.ToLower(m.sessionListFilter)
 	var filtered []session.SessionSummary
 	for _, s := range m.sessionListSessions {
-		if filter == "" || strings.Contains(strings.ToLower(s.Title), filter) {
+		if filter == "" || m.sessionMatchesFilter(s, filter) {
 			filtered = append(filtered, s)
 		}
 	}
@@ -2879,6 +2884,47 @@ func (m *AppModel) filterSessionList() {
 			m.sessionListIndex = 0
 		}
 	}
+}
+
+// sessionMatchesFilter reports whether the chooser filter matches the
+// session's title, rolling description, or message content. Message text is
+// loaded lazily and cached for the lifetime of one chooser opening, so a
+// conversation can be found by something said in it, not just its title.
+func (m *AppModel) sessionMatchesFilter(s session.SessionSummary, filter string) bool {
+	if strings.Contains(strings.ToLower(s.Title), filter) ||
+		strings.Contains(strings.ToLower(s.Description), filter) {
+		return true
+	}
+	text, ok := m.sessionSearchText[s.ID]
+	if !ok {
+		text = m.loadSessionSearchText(s.ID)
+		if m.sessionSearchText == nil {
+			m.sessionSearchText = make(map[string]string)
+		}
+		m.sessionSearchText[s.ID] = text
+	}
+	return strings.Contains(text, filter)
+}
+
+// loadSessionSearchText returns the lowercased content+thinking of every
+// message in the session, or "" when the session cannot be read. The store is
+// local files, so this is a one-time read per session per chooser opening.
+func (m *AppModel) loadSessionSearchText(id string) string {
+	if m.sessionService == nil {
+		return ""
+	}
+	sess, err := m.sessionService.Store().Load(id)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for i := range sess.Messages {
+		b.WriteString(strings.ToLower(sess.Messages[i].Content))
+		b.WriteByte('\n')
+		b.WriteString(strings.ToLower(sess.Messages[i].Thinking))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // handleSessionListKey handles key presses within the session list modal.

@@ -76,3 +76,20 @@ func TestDispatchUnknownCommand(t *testing.T) {
 		t.Errorf("Dispatch(unknown): expected exit 2, got %d", code)
 	}
 }
+
+// Leading flags belong to the interactive TUI: `hakase --continue` must
+// reach the tui handler with its args instead of being rejected as an
+// unknown command.
+func TestDispatchLeadingFlagsRouteToTUI(t *testing.T) {
+	RegisterCommand("tui", "launch the interactive terminal UI", func(args []string) int {
+		if len(args) != 1 || args[0] != "--continue" {
+			t.Errorf("handler args: expected [--continue], got %v", args)
+		}
+		return 7
+	})
+	defer RegisterCommand("tui", "launch the interactive terminal UI", runTUIPlaceholder)
+
+	if code := Dispatch([]string{"--continue"}); code != 7 {
+		t.Errorf("Dispatch(--continue): expected tui handler exit 7, got %d", code)
+	}
+}

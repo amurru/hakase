@@ -34,9 +34,16 @@ export interface SSEClarify {
 }
 
 export interface SSEUsage {
+  // tokens is the latest model call's total: the best available measure of
+  // context in use.
   tokens: number
   cached?: number
+  // percent is a legacy wire slot (always 0 from the driver); never context
+  // fill. Kept in the type so old payloads parse; do not read it.
   percent: number
+  // context_window is the active model's context window in tokens (additive
+  // field; absent on older servers). Context fill = tokens / context_window.
+  context_window?: number
   cost_usd?: number
   budget_pct?: number
 }
@@ -167,14 +174,13 @@ export function useSSE(sessionId: () => string | null) {
     eventSource.addEventListener('usage', (e) => {
       try {
         const data: SSEUsage = JSON.parse(e.data)
-        appStore.setContextUsage(data.tokens, undefined)
+        // tokens is the latest call's total and context_window the model's
+        // window (when the server knows it) - the store derives the chip
+        // percent from the two. The legacy percent field is ignored.
+        appStore.setContextUsage(data.tokens, data.context_window)
         appStore.setTotalTokens(data.tokens)
         appStore.setCachedTokens(typeof data.cached === 'number' ? data.cached : 0)
         appStore.setCostMeter(data.cost_usd ?? -1, data.budget_pct ?? -1)
-        // percent from the server overrides our calculation
-        if (data.percent > 0) {
-          appStore.setContextUsage(Math.round((data.percent / 100) * appStore.contextMax))
-        }
       } catch {
         // ignore
       }

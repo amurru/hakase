@@ -268,6 +268,18 @@ func RegisterChatRoutes(r ChatRouter, bridge *sse.EventBridge, sessionSvc *hakas
 		runSemaphores: make(map[string]*sessionSem),
 		activeRuns:    make(map[string]map[*runHandle]struct{}),
 	}
+	// Usage events carry the model's context window so the SPA can compute
+	// context-window fill (header chip and >=80% warning) instead of dividing
+	// by a hardcoded guess. The window arrives asynchronously from the
+	// provider fetch on the shared HistoryBuilder, so read it per event.
+	if bridge != nil && history != nil {
+		bridge.SetContextWindow(func() int64 {
+			if info := history.ModelInfo(); info != nil {
+				return info.ContextWindow
+			}
+			return 0
+		})
+	}
 
 	r.Post("/sessions/{id}/messages", api.PostMessage)
 	r.Post("/sessions/{id}/stop", api.PostStop)

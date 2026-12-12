@@ -39,6 +39,11 @@ type EventBridge struct {
 	// REST backfill endpoint (see graph.go). Guarded by mu.
 	graphLogs     map[string]*graphLog
 	graphLogOrder []string // FIFO of session ids for capacity eviction
+
+	// contextWindow reports the active model's context window in tokens for
+	// the usage event's context-fill math (see SendUsage). Optional: nil
+	// omits the field. Guarded by mu.
+	contextWindow func() int64
 }
 
 // NewEventBridge creates a new EventBridge.
@@ -274,18 +279,59 @@ func (b *EventBridge) SendTask(sessionID string, task map[string]any, action str
 	}
 }
 
-// SendUsage sends a token usage update (SSE v2: cost_usd and budget_pct
-// are additive; older clients ignore unknown fields). cached carries the
-// prompt-cache read for the turn (PC-007).
+// SetContextWindow installs the source of the active model's context window
+// (tokens) for usage events. SendUsage carries it as the additive
+// context_window field so clients can compute context-window fill; nil (or a
+// non-positive value) omits the field and older clients keep their fallback.
+// Call before serving traffic; the source itself may update at runtime (the
+// model info fetch is asynchronous).
+func (b *EventBridge) SetContextWindow(fn func() int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.contextWindow = fn
+}
+
+// ContextWindow returns the active model's context window in tokens, or 0
+// when unknown. Exposed for the session detail API, which lets the SPA seed
+// context fill on chat load instead of waiting for the next live run.
+func (b *EventBridge) ContextWindow() int64 { return b.contextWindowTokens() }
+
+// contextWindowTokens resolves the installed context-window source, 0 when
+// unset. The source runs outside the bridge lock (it may lock its own).
+func (b *EventBridge) contextWindowTokens() int64 {
+	b.mu.RLock()
+	fn := b.contextWindow
+	b.mu.RUnlock()
+	if fn == nil {
+		return 0
+	}
+	if w := fn(); w > 0 {
+		return w
+	}
+	return 0
+}
+
+// SendUsage sends a token usage update. tokens is the latest model call's
+// total (the best available measure of context in use), cached the
+// prompt-cache read for the turn (PC-007), and budget_pct the FinOps budget
+// fill. percent is a legacy slot kept for wire compatibility (the driver
+// always sends 0): it never carried context fill. Additive fields: cost_usd
+// and budget_pct (SSE v2), cached, and context_window (the model's context
+// window in tokens, present when the server knows it). Older clients ignore
+// unknown fields; context fill is tokens/context_window.
 func (b *EventBridge) SendUsage(sessionID string, tokens, cached int, percent int, costUSD float64, budgetPct int) {
-	payload, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"tokens":     tokens,
 		"cached":     cached,
 		"percent":    percent,
 		"cost_usd":   costUSD,
 		"budget_pct": budgetPct,
-	})
-	b.publish(sessionID, "usage", payload)
+	}
+	if w := b.contextWindowTokens(); w > 0 {
+		payload["context_window"] = w
+	}
+	data, _ := json.Marshal(payload)
+	b.publish(sessionID, "usage", data)
 }
 
 // ---------------------------------------------------------------------------

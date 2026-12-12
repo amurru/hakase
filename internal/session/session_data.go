@@ -255,7 +255,24 @@ func (s *Session) AddMessageWithMetaAndAttachments(role, content, thinking strin
 		Kind:        kind,
 		Attachments: atts,
 	})
+	// Rolling description: the title is fixed at the session's first
+	// message, so keep a one-line preview of the latest user turn next to it.
+	// The sessions page shows it and search matches it.
+	if role == "user" && content != "" {
+		s.Description = previewText(content, 120)
+	}
 	s.UpdatedAt = time.Now().UTC()
+}
+
+// previewText collapses whitespace and truncates s to limit runes for a
+// one-line session preview.
+func previewText(s string, limit int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > limit {
+		return string(r[:limit]) + "..."
+	}
+	return s
 }
 
 // AddTaskRef associates a task with the session. If a ref with the same

@@ -219,6 +219,50 @@ func TestEventBridgeUsage(t *testing.T) {
 			if int(payload["budget_pct"].(float64)) != 60 {
 				t.Errorf("expected budget_pct=60, got %v", payload["budget_pct"])
 			}
+			// No context-window source installed: the additive field is
+			// omitted so older servers and clients stay compatible.
+			if _, ok := payload["context_window"]; ok {
+				t.Errorf("expected no context_window without a source, got %v", payload["context_window"])
+			}
+		})
+	default:
+		t.Fatal("expected event on channel")
+	}
+}
+
+// TestEventBridgeUsageContextWindow pins the context-fill contract: when a
+// context-window source is installed, the usage payload carries it as
+// context_window so clients can compute tokens/window without guessing.
+func TestEventBridgeUsageContextWindow(t *testing.T) {
+	b := NewEventBridge()
+	window := int64(200_000)
+	b.SetContextWindow(func() int64 { return window })
+	_, ch := b.Subscribe("sess-1")
+	defer b.Unsubscribe("sess-1", 1)
+
+	b.SendUsage("sess-1", 50_000, 0, 0, 0, 0)
+
+	select {
+	case data := <-ch:
+		validateSSE(t, data, "usage", func(payload map[string]any) {
+			if int(payload["context_window"].(float64)) != 200_000 {
+				t.Errorf("expected context_window=200000, got %v", payload["context_window"])
+			}
+		})
+	default:
+		t.Fatal("expected event on channel")
+	}
+
+	// A source that has not resolved yet (0) omits the field rather than
+	// sending a zero denominator.
+	window = 0
+	b.SendUsage("sess-1", 50_000, 0, 0, 0, 0)
+	select {
+	case data := <-ch:
+		validateSSE(t, data, "usage", func(payload map[string]any) {
+			if _, ok := payload["context_window"]; ok {
+				t.Errorf("expected context_window omitted for unknown window, got %v", payload["context_window"])
+			}
 		})
 	default:
 		t.Fatal("expected event on channel")

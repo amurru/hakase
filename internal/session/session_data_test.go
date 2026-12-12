@@ -9,6 +9,36 @@ import (
 	"unicode/utf8"
 )
 
+// TestDescriptionTracksLatestUserMessage verifies the rolling description:
+// it follows user turns only, collapses whitespace, and truncates.
+func TestDescriptionTracksLatestUserMessage(t *testing.T) {
+	s := NewSession("first")
+	s.AddMessage("user", "how fast is the Syrian Hamster?", "")
+	if s.Description != "how fast is the Syrian Hamster?" {
+		t.Fatalf("description = %q, want the first user message", s.Description)
+	}
+
+	s.AddMessage("agent", "quite fast", "")
+	if s.Description != "how fast is the Syrian Hamster?" {
+		t.Fatalf("agent turn must not move the description, got %q", s.Description)
+	}
+
+	s.AddMessage("user", "and TOEFL in Latakia?\nsecond line", "")
+	if s.Description != "and TOEFL in Latakia? second line" {
+		t.Fatalf("description = %q, want whitespace collapsed", s.Description)
+	}
+
+	s.AddMessage("user", strings.Repeat("x", 200), "")
+	if got := utf8.RuneCountInString(s.Description); got != 123 {
+		t.Fatalf("long description runes = %d, want 120 + ellipsis", got)
+	}
+
+	s.AddMessage("user", "", "")
+	if !strings.HasPrefix(s.Description, strings.Repeat("x", 120)) {
+		t.Fatalf("empty user turn must keep the previous description, got %q", s.Description)
+	}
+}
+
 func TestToolResultTruncationCountsRunes(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

@@ -145,6 +145,15 @@ func (h *HistoryBuilder) SetModelInfo(info *interfaces.ModelInfo) {
 	h.modelInfo = info
 }
 
+// ModelInfo returns the current model capabilities, or nil before the async
+// provider fetch lands. Safe for concurrent use; the returned pointer is
+// read-only by convention.
+func (h *HistoryBuilder) ModelInfo() *interfaces.ModelInfo {
+	h.modelInfoMu.RLock()
+	defer h.modelInfoMu.RUnlock()
+	return h.modelInfo
+}
+
 // SetMemoryProvider attaches the auto-memory block renderer (SetupRunner).
 // The provider is evaluated on the first model call of every turn; a nil
 // provider (memory disabled) disables injection entirely.
