@@ -33,9 +33,11 @@ func TestDescriptionTracksLatestUserMessage(t *testing.T) {
 		t.Fatalf("long description runes = %d, want 120 + ellipsis", got)
 	}
 
-	s.AddMessage("user", "", "")
-	if !strings.HasPrefix(s.Description, strings.Repeat("x", 120)) {
-		t.Fatalf("empty user turn must keep the previous description, got %q", s.Description)
+	for _, empty := range []string{"", "   \n\t "} {
+		s.AddMessage("user", empty, "")
+		if !strings.HasPrefix(s.Description, strings.Repeat("x", 120)) {
+			t.Fatalf("empty user turn %q must keep the previous description, got %q", empty, s.Description)
+		}
 	}
 }
 

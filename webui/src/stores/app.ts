@@ -124,6 +124,14 @@ export const useAppStore = defineStore('app', () => {
     contextUsage.value = 0
   }
 
+  // liveUsageSeq increments on every live SSE usage event. Async history
+  // loads capture it before fetching and skip their seed when a fresher live
+  // value arrived meanwhile.
+  const liveUsageSeq = ref(0)
+  function noteLiveUsage() {
+    liveUsageSeq.value++
+  }
+
   function setActiveSessionTitle(title: string) {
     activeSessionTitle.value = title
   }
@@ -173,6 +181,7 @@ export const useAppStore = defineStore('app', () => {
     contextUsage,
     contextMax,
     contextPercent,
+    liveUsageSeq,
     activeSessionTitle,
     activeProjectName,
     totalTokens,
@@ -188,6 +197,7 @@ export const useAppStore = defineStore('app', () => {
     setConnectionStatus,
     setContextUsage,
     resetContextUsage,
+    noteLiveUsage,
     setActiveSessionTitle,
     setActiveProjectName,
     setTotalTokens,

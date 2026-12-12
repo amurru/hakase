@@ -68,6 +68,8 @@ describe('usage event context fill', () => {
     expect(store.contextUsage).toBe(50_000)
     expect(store.contextMax).toBe(200_000)
     expect(store.contextPercent).toBe(25)
+    // Live events bump the revision history seeds use to detect staleness.
+    expect(store.liveUsageSeq).toBe(1)
   })
 
   it('ignores the legacy percent field', () => {

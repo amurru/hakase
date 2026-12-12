@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"amurru/hakase/internal/finops"
 )
@@ -21,6 +22,51 @@ func newTestSessionService(t *testing.T) *SessionService {
 		t.Fatalf("NewSessionService: %v", err)
 	}
 	return svc
+}
+
+// TestCleanupStaleKeepsActiveSession pins that the session the user is in is
+// never reaped, even when it is older than maxAge: a resumed conversation
+// would otherwise vanish before the first input and the next message would
+// silently start a new session.
+func TestCleanupStaleKeepsActiveSession(t *testing.T) {
+	svc := newTestSessionService(t)
+	active, err := svc.CreateSession("active but old")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	stale, err := svc.CreateSession("stale other")
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Backdate both sessions beyond the cutoff on disk.
+	for _, id := range []string{active.ID, stale.ID} {
+		sess, err := svc.Store().Load(id)
+		if err != nil {
+			t.Fatalf("Load(%s): %v", id, err)
+		}
+		sess.UpdatedAt = time.Now().Add(-48 * time.Hour)
+		if err := svc.Store().Save(sess); err != nil {
+			t.Fatalf("Save(%s): %v", id, err)
+		}
+	}
+	if err := svc.SetActiveSession(active.ID); err != nil {
+		t.Fatalf("SetActiveSession: %v", err)
+	}
+
+	removed, err := svc.CleanupStale(24 * time.Hour)
+	if err != nil {
+		t.Fatalf("CleanupStale: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed = %d, want 1 (the inactive stale session)", removed)
+	}
+	if _, err := svc.Store().Load(active.ID); err != nil {
+		t.Fatalf("active session was reaped: %v", err)
+	}
+	if _, err := svc.Store().Load(stale.ID); err == nil {
+		t.Fatal("inactive stale session should be removed")
+	}
 }
 
 func TestGetMessagesReturnsPersistedInOrder(t *testing.T) {

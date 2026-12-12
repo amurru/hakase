@@ -3,6 +3,7 @@ package handlers
 import (
 	"amurru/hakase/internal/registry"
 	"amurru/hakase/internal/session"
+	"amurru/hakase/internal/util"
 	"amurru/hakase/internal/web/sse"
 	"encoding/json"
 	"fmt"
@@ -39,6 +40,11 @@ type SessionDetailDTO struct {
 	// unknown). The SPA seeds its context-fill chip from it on chat load so
 	// an existing conversation does not read 0% until the next live run.
 	ContextWindow int64 `json:"context_window,omitempty"`
+	// ContextTokens estimates the in-context history size (sum of content
+	// estimates over messages still in the window). It is deliberately not
+	// the sum of per-message Tokens: those are whole-turn totals from past
+	// calls and double count evicted history after a compaction.
+	ContextTokens int `json:"context_tokens,omitempty"`
 }
 
 // MessageDTO is the API response for a single chat message.
@@ -421,6 +427,15 @@ func (api *SessionAPI) sessionDetailDTO(s *session.Session) SessionDetailDTO {
 	}
 	if api.bridge != nil {
 		dto.ContextWindow = api.bridge.ContextWindow()
+	}
+	// Estimate the surviving context, not past call totals: message Tokens
+	// are whole-turn totals that include prompt tokens of messages a
+	// compaction may have evicted since.
+	for i := range s.Messages {
+		if s.Messages[i].InContext {
+			dto.ContextTokens += util.EstimateTokens(s.Messages[i].Content) +
+				util.EstimateTokens(s.Messages[i].Thinking)
+		}
 	}
 	return dto
 }

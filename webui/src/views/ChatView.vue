@@ -67,6 +67,7 @@ const {
   sendMessage,
   stopRun,
   connect,
+  disconnect,
   onApprovalEvent,
   onApprovalTimeoutEvent,
   onClarifyEvent,
@@ -418,12 +419,17 @@ function isCompact(index: number): boolean {
 // Load session history
 async function loadSessionHistory(sid: string) {
   isLoadingHistory.value = true
+  // A live usage event that lands while the history request is in flight is
+  // fresher than any seed we could compute - capture the revision and skip
+  // the seed if it moved (or if the user already switched sessions).
+  const usageSeqBefore = appStore.liveUsageSeq
   try {
     const data = await apiFetch<{
       title?: string
       project_id?: string
       project_name?: string
       context_window?: number
+      context_tokens?: number
       messages?: Array<{
         role: string
         content: string
@@ -431,8 +437,6 @@ async function loadSessionHistory(sid: string) {
         kind?: string
         timestamp?: string
         sequence?: number
-        tokens?: number
-        in_context?: boolean
       }>
     }>(
       `/sessions/${sid}`,
@@ -474,20 +478,13 @@ async function loadSessionHistory(sid: string) {
       }
       scrollToBottom()
     }
-    // Seed context fill from the last live turn: the newest in-context
-    // message carrying a provider token count approximates the window in
-    // use, so opening an existing chat does not read 0% until the next run
-    // (a live usage event then overwrites it with exact numbers).
-    const history = data.messages ?? []
-    let used = 0
-    for (let i = history.length - 1; i >= 0; i--) {
-      const msg = history[i]
-      if (msg.in_context && (msg.tokens ?? 0) > 0) {
-        used = msg.tokens ?? 0
-        break
-      }
+    // Seed context fill from the surviving in-context history (the server
+    // estimates it; past call totals would double count evicted messages),
+    // so opening an existing chat does not read 0% until the next run. A
+    // live usage event overwrites it with exact numbers.
+    if (sessionId.value === sid && appStore.liveUsageSeq === usageSeqBefore) {
+      appStore.setContextUsage(data.context_tokens ?? 0, data.context_window)
     }
-    appStore.setContextUsage(used, data.context_window)
   } catch {
     // Session might not exist yet - that's fine
   } finally {
@@ -621,8 +618,10 @@ async function startNewSession() {
     return
   }
   clearMessages()
-  // A fresh session has no usage yet; without this the header chip keeps
-  // the previous conversation's percentage.
+  // Drop the old stream first: its late events must not land in the new
+  // chat, and a fresh session has no usage yet (without the reset the
+  // header chip keeps the previous conversation's percentage).
+  disconnect()
   appStore.resetContextUsage()
   sessionId.value = created.id
   appStore.setActiveSessionTitle(created.title || 'New Session')

@@ -111,7 +111,9 @@ func TestSessionModalFilterMatchesContent(t *testing.T) {
 	if _, err := m.sessionService.CreateSession("first question"); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if err := m.sessionService.RecordUsage("user", "tell me about TOEFL in Latakia", "", 5); err != nil {
+	// An agent message: only message content carries the term, so the match
+	// must come from the transcript scan (user turns also feed Description).
+	if err := m.sessionService.RecordUsage("agent", "tell me about TOEFL in Latakia", "", 5); err != nil {
 		t.Fatalf("RecordUsage: %v", err)
 	}
 	m.toggleSessionList()

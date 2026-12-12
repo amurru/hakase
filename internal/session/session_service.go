@@ -363,6 +363,12 @@ func (s *SessionService) CleanupStale(maxAge time.Duration) (int, error) {
 	cutoff := time.Now().Add(-maxAge)
 	removed := 0
 	for _, summary := range all {
+		// Never reap the session the user is in: a resumed conversation may
+		// be older than maxAge but is actively in use, and deleting it would
+		// silently start a fresh session on the next message.
+		if summary.ID == s.activeSessionID {
+			continue
+		}
 		if summary.UpdatedAt.Before(cutoff) {
 			// DeleteSession (not store.Delete) so the session's snapshot
 			// directory dies with it — stale snapshots must not accumulate.

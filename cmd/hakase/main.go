@@ -209,12 +209,16 @@ func runTUI(launch tuiLaunch) int {
 
 	// Launch intent: a bare launch starts a fresh session, --continue keeps
 	// the most recent session restored by NewSessionService, and --resume
-	// opens a named session.
+	// opens a named session. An explicit --resume must fail loudly when the
+	// session store could not be opened instead of starting a fresh TUI.
 	if sessionSvc != nil {
 		if err := applyTUILaunch(sessionSvc, launch); err != nil {
 			fmt.Fprintf(os.Stderr, "hakase: %v\n", err)
 			return 1
 		}
+	} else if launch.resumeID != "" {
+		fmt.Fprintln(os.Stderr, "hakase: cannot resume: the session store is unavailable")
+		return 1
 	}
 
 	// Build Deps with all bridge factories that the agent package needs

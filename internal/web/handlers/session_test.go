@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"amurru/hakase/internal/session"
+	"amurru/hakase/internal/util"
 	"amurru/hakase/internal/web/sse"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
@@ -698,6 +699,11 @@ func TestGetSessionSeedsContextFillFields(t *testing.T) {
 	if !dto.Messages[0].InContext || dto.Messages[0].Tokens != 1234 {
 		t.Fatalf("message seed fields = in_context:%v tokens:%d, want true/1234",
 			dto.Messages[0].InContext, dto.Messages[0].Tokens)
+	}
+	// The seed is an estimate of the surviving context, not the stored
+	// whole-turn total (1234), which would double count after compaction.
+	if want := util.EstimateTokens("answer"); dto.ContextTokens != want {
+		t.Fatalf("context_tokens = %d, want %d", dto.ContextTokens, want)
 	}
 }
 

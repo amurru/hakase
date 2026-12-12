@@ -257,9 +257,12 @@ func (s *Session) AddMessageWithMetaAndAttachments(role, content, thinking strin
 	})
 	// Rolling description: the title is fixed at the session's first
 	// message, so keep a one-line preview of the latest user turn next to it.
-	// The sessions page shows it and search matches it.
-	if role == "user" && content != "" {
-		s.Description = previewText(content, 120)
+	// The sessions page shows it and search matches it. A whitespace-only
+	// turn normalizes to an empty preview and must not erase the last one.
+	if role == "user" {
+		if preview := previewText(content, 120); preview != "" {
+			s.Description = preview
+		}
 	}
 	s.UpdatedAt = time.Now().UTC()
 }

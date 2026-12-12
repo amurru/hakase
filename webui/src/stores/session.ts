@@ -60,18 +60,25 @@ export const useSessionStore = defineStore('session', () => {
   // Last search query so refreshes after create/rename/archive keep the
   // active search instead of silently resetting the list.
   const lastQuery = ref('')
+  // Monotonic request id: a slower older search must never overwrite the
+  // results (or error/loading state) of a newer one.
+  let requestSeq = 0
 
   async function fetchSessions(query = lastQuery.value) {
+    const seq = ++requestSeq
     loading.value = true
     loadError.value = null
     lastQuery.value = query
     try {
       const qs = query ? `?q=${encodeURIComponent(query)}` : ''
-      sessions.value = await apiFetch<SessionSummary[]>(`/sessions${qs}`)
+      const result = await apiFetch<SessionSummary[]>(`/sessions${qs}`)
+      if (seq !== requestSeq) return
+      sessions.value = result
     } catch (e) {
+      if (seq !== requestSeq) return
       loadError.value = e instanceof Error ? e.message : 'Failed to load sessions'
     } finally {
-      loading.value = false
+      if (seq === requestSeq) loading.value = false
     }
   }
 
