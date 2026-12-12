@@ -482,8 +482,15 @@ async function loadSessionHistory(sid: string) {
     // estimates it; past call totals would double count evicted messages),
     // so opening an existing chat does not read 0% until the next run. A
     // live usage event overwrites it with exact numbers.
-    if (sessionId.value === sid && appStore.liveUsageSeq === usageSeqBefore) {
-      appStore.setContextUsage(data.context_tokens ?? 0, data.context_window)
+    if (sessionId.value === sid) {
+      if (appStore.liveUsageSeq === usageSeqBefore) {
+        appStore.setContextUsage(data.context_tokens ?? 0, data.context_window)
+      } else if (data.context_window) {
+        // A live event superseded the token seed, but the window is a
+        // model capability: keep the live count and accept it if the
+        // window only just became known.
+        appStore.setContextUsage(appStore.contextUsage, data.context_window)
+      }
     }
   } catch {
     // Session might not exist yet - that's fine

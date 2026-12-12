@@ -208,12 +208,12 @@ function hookTitle(h: HookSnapshot): string {
 watch(sessionId, load)
 
 onMounted(async () => {
-  if (sessionStore.sessions.length === 0) {
-    try {
-      await sessionStore.fetchSessions()
-    } catch {
-      // sessions are optional context; the user layer still renders
-    }
+  // Always unfiltered: the shared list may hold results of a Sessions-page
+  // search, and the project-scope selector here must offer every session.
+  try {
+    await sessionStore.fetchSessions('')
+  } catch {
+    // sessions are optional context; the user layer still renders
   }
   await load()
 })

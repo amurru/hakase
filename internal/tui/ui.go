@@ -1352,6 +1352,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logViewport.MouseWheelEnabled = false
 			m.taskViewport.MouseWheelEnabled = false
 
+			// AppendLog can run before the first resize (e.g. the startup
+			// "Continuing session" announcement); the fresh viewport starts
+			// empty, so restore the lines it collected.
+			m.logViewport.SetContentLines(m.highlightLines(m.logLines, 0))
+
 			m.ready = true
 		}
 		m.sizePanes()

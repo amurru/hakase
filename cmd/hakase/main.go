@@ -216,8 +216,10 @@ func runTUI(launch tuiLaunch) int {
 			fmt.Fprintf(os.Stderr, "hakase: %v\n", err)
 			return 1
 		}
-	} else if launch.resumeID != "" {
-		fmt.Fprintln(os.Stderr, "hakase: cannot resume: the session store is unavailable")
+	} else if launch.resumeID != "" || launch.continueLast {
+		// Both flags promise to reopen a session; a broken store must not
+		// masquerade as "no previous session" (and silently lose messages).
+		fmt.Fprintln(os.Stderr, "hakase: cannot reopen a session: the session store is unavailable")
 		return 1
 	}
 
