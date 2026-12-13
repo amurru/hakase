@@ -305,10 +305,11 @@ func runTUI(launch tuiLaunch) int {
 	program = tea.NewProgram(&m)
 	m.SetProgram(program)
 
-	// Announce the resumed conversation (resume paths only): the title is the
-	// only handle on a session, so it must be visible at boot.
+	// Resume paths only: render the active session's history into the chat
+	// pane and announce it. Without the load the TUI would keep appending to
+	// a conversation that is invisible on screen.
 	if sessionSvc != nil && sessionSvc.HasActiveSession() {
-		if sess, err := sessionSvc.Store().Load(sessionSvc.ActiveSessionID()); err == nil {
+		if sess := m.ResumeActiveSession(); sess != nil {
 			m.AppendLog(fmt.Sprintf("Continuing session %q - /new starts a fresh one", sess.Title))
 		}
 	} else if launch.continueLast {

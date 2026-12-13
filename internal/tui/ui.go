@@ -3032,6 +3032,15 @@ func (m *AppModel) switchToSession(id string) tea.Cmd {
 	if session == nil {
 		return nil
 	}
+	m.loadSessionIntoView(session)
+	m.AppendLog("Resumed session: " + session.Title)
+	return nil
+}
+
+// loadSessionIntoView replaces the chat pane with the given session's
+// messages and resets the per-run bookkeeping so the next run does not
+// re-persist history it did not produce.
+func (m *AppModel) loadSessionIntoView(session *session.Session) {
 	m.chatHistory = make([]ChatMessage, 0, len(session.Messages))
 	for _, msg := range session.Messages {
 		cm := ChatMessage{Role: msg.Role, Content: msg.Content, Thinking: msg.Thinking}
@@ -3055,8 +3064,22 @@ func (m *AppModel) switchToSession(id string) tea.Cmd {
 	m.rebuildRenderedLines()
 	m.chatScrollOffset = m.maxChatScrollOffset()
 	m.renderChatViewport()
-	m.AppendLog("Resumed session: " + session.Title)
-	return nil
+}
+
+// ResumeActiveSession loads the already-active session into the chat view.
+// The launch path (--continue/--resume) selects the session before the model
+// exists, so without this the TUI appends to a conversation that is invisible
+// on screen. Returns the resumed session, nil when there is none.
+func (m *AppModel) ResumeActiveSession() *session.Session {
+	if m.sessionService == nil {
+		return nil
+	}
+	sess, err := m.sessionService.GetActiveSession()
+	if err != nil || sess == nil {
+		return nil
+	}
+	m.loadSessionIntoView(sess)
+	return sess
 }
 
 // deleteSessionConfirm deletes a session by ID.
