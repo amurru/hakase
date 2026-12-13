@@ -52,6 +52,38 @@ func TestSplitShellSegmentsLiteOps(t *testing.T) {
 	}
 }
 
+// TestWindowsSlashTokenIsPathTable pins the cross-platform half of the
+// Windows "/" token classifier (issue #184): it is pure string logic
+// compiled on every GOOS, but only the //go:build windows test exercised
+// it. Bare switch names stay non-path (the audit leaves them on the option
+// path); the drive root, multi-segment, extensioned and whitespace-carrying
+// shapes are paths (confined as absolute).
+func TestWindowsSlashTokenIsPathTable(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+		want  bool
+	}{
+		{name: "switch s", token: "/s", want: false},
+		{name: "switch all", token: "/all", want: false},
+		{name: "switch D", token: "/D", want: false},
+		{name: "switch svc", token: "/svc", want: false},
+		{name: "drive root", token: "/", want: true},
+		{name: "second separator", token: "/tmp/x", want: true},
+		{name: "dot segment", token: "/config.json", want: true},
+		{name: "space clause", token: "/opt + echo", want: true},
+		{name: "space path", token: "/Program Files", want: true},
+		{name: "embedded tab", token: "/a\tb", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := windowsSlashTokenIsPath(tc.token); got != tc.want {
+				t.Errorf("windowsSlashTokenIsPath(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestShellFormCarrierIsPOSIX pins the carrier gate: only a sh carrier
 // applies the POSIX cd-containment model. Windows carries shell-form lines
 // through cmd /D /C, where `&` is sequential and `;`/`{}`/`$()` are not
