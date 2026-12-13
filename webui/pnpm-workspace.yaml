@@ -1,2 +1,13 @@
 allowBuilds:
   vue-demi: true
+
+# Security overrides (issue #218):
+# - katex 0.16.47 (via @vscode/markdown-it-katex, which pins ^0.16.4) is
+#   affected by GHSA-238p-pmpm-9mq7; 0.18.2+ is fixed. The plugin's KaTeX API
+#   use is version-stable, and the direct dependency already runs 0.19.x.
+# - ws 8.21.3 (dev-only, via happy-dom -> vitest) is affected by
+#   GHSA-37g9-w4hg-h9qr; 8.23.0+ is fixed and happy-dom already allows
+#   ^8.21.0, so the override only moves the resolution forward.
+overrides:
+  '@vscode/markdown-it-katex>katex': ^0.19.1
+  ws: ^8.23.2
