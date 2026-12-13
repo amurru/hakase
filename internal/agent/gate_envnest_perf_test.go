@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -35,13 +36,31 @@ func alternatingEnvArgv(pairs int, tail ...string) []string {
 // baseline, plus generous headroom; a linear scan stays near the baseline,
 // while the quadratic/cubic re-expansion this pins exceeds it by orders of
 // magnitude. A floor keeps microsecond baselines from making the bound
-// meaningless.
+// meaningless: at 64 layers the baseline is ~2ms, so the factor alone only
+// allows ~116ms and a loaded runner measured 127ms (issue #213). The floor is
+// sized to absorb shared-runner noise while still catching the cubic
+// re-expansion (~1.5s at 500 layers) these tests exist to pin.
 func perfBudget(baseline time.Duration, factor int) time.Duration {
 	allowed := baseline * time.Duration(factor)
-	if allowed < 100*time.Millisecond {
-		allowed = 100 * time.Millisecond
+	if allowed < 250*time.Millisecond {
+		allowed = 250 * time.Millisecond
 	}
 	return allowed
+}
+
+// measure warms up once, then returns the median of runs samples of f.
+// Warm-up plus a median keeps a single scheduler spike on a loaded shared
+// runner from turning a green build red (issue #213).
+func measure(runs int, f func()) time.Duration {
+	f()
+	samples := make([]time.Duration, runs)
+	for i := range samples {
+		start := time.Now()
+		f()
+		samples[i] = time.Since(start)
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	return samples[runs/2]
 }
 
 // TestCheckEnvPositionHardDenyDeepNestingFast pins the chain-walk
@@ -124,27 +143,23 @@ func TestGateEnvInterleavedScanLinear(t *testing.T) {
 func TestEvaluateCommandDeepEnvNestingFast(t *testing.T) {
 	const depth = 500
 	sb := round2AllowSB()
-	baseStart := time.Now()
-	_ = EvaluateCommand(sb, strings.Repeat("env ", 64)+"git status", nil)
-	baseline := time.Since(baseStart)
+	baseline := measure(5, func() {
+		_ = EvaluateCommand(sb, strings.Repeat("env ", 64)+"git status", nil)
+	})
 
 	benign := strings.Repeat("env ", depth) + "git status"
-	start := time.Now()
-	d := EvaluateCommand(sb, benign, nil)
-	elapsed := time.Since(start)
-	if d.Action != ActionAllow {
+	if d := EvaluateCommand(sb, benign, nil); d.Action != ActionAllow {
 		t.Fatalf("EvaluateCommand(%d bare env layers) = %s, want allow (%s)", depth, d.Action, d.Reason)
 	}
-	if elapsed >= perfBudget(baseline, 64) {
+	if elapsed := measure(5, func() { _ = EvaluateCommand(sb, benign, nil) }); elapsed >= perfBudget(baseline, 64) {
 		t.Fatalf("EvaluateCommand(%d bare env layers) took %v, baseline %v", depth, elapsed, baseline)
 	}
 
 	hostile := strings.Repeat("env ", depth) + "rm -rf /"
-	start = time.Now()
 	if d := EvaluateCommand(sb, hostile, nil); d.Action != ActionDeny {
 		t.Fatalf("EvaluateCommand(%d bare env layers + rm) = %s, want deny (%s)", depth, d.Action, d.Reason)
 	}
-	if elapsed := time.Since(start); elapsed >= perfBudget(baseline, 64) {
+	if elapsed := measure(5, func() { _ = EvaluateCommand(sb, hostile, nil) }); elapsed >= perfBudget(baseline, 64) {
 		t.Fatalf("hostile %d bare env layers took %v, baseline %v", depth, elapsed, baseline)
 	}
 }
