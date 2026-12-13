@@ -1734,6 +1734,9 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 		name    string
 		command string
 		args    []string
+		// windowsErr overrides the expected error substring on Windows.
+		// Empty means "denied sandbox root" on every platform.
+		windowsErr string
 	}{
 		{name: "attached stdin", command: `cat</home/user/.ssh/id_rsa`},
 		{name: "attached stdout", command: `echo hi >/home/user/.ssh/out`},
@@ -1741,7 +1744,7 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 		{name: "attached append", command: `echo hi 2>>/home/user/.ssh/out`},
 		{name: "fd prefixed stdin", command: `cat0</home/user/.ssh/id_rsa`},
 		{name: "amp redirect", command: `cat&>/home/user/.ssh/out`},
-		{name: "doubled slash target", command: `cat<//home/user/.ssh/id_rsa`},
+		{name: "doubled slash target", command: `cat<//home/user/.ssh/id_rsa`, windowsErr: "outside the sandbox"},
 		{name: "escaped target character", command: `cat</home/user/.ssh/id_r\sa`},
 		{name: "dot segments in target", command: `cat</home/user/.ssh/../.ssh/id_rsa`},
 		{name: "explicit argv attached stdin", command: "cat", args: []string{"</home/user/.ssh/id_rsa"}},
@@ -1760,8 +1763,8 @@ func TestAuditAttachedRedirectDenyRoot(t *testing.T) {
 			// verdicts are rejections (fail-closed); only the authority
 			// differs.
 			want := "denied sandbox root"
-			if tc.name == "doubled slash target" && runtime.GOOS == "windows" {
-				want = "outside the sandbox"
+			if tc.windowsErr != "" && runtime.GOOS == "windows" {
+				want = tc.windowsErr
 			}
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("attached redirect target must be rejected, got %v", err)
