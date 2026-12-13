@@ -34,9 +34,16 @@ export interface SSEClarify {
 }
 
 export interface SSEUsage {
+  // tokens is the latest model call's total: the best available measure of
+  // context in use.
   tokens: number
   cached?: number
+  // percent is a legacy wire slot (always 0 from the driver); never context
+  // fill. Kept in the type so old payloads parse; do not read it.
   percent: number
+  // context_window is the active model's context window in tokens (additive
+  // field; absent on older servers). Context fill = tokens / context_window.
+  context_window?: number
   cost_usd?: number
   budget_pct?: number
 }
@@ -166,15 +173,18 @@ export function useSSE(sessionId: () => string | null) {
     // usage event: context usage update
     eventSource.addEventListener('usage', (e) => {
       try {
+        // The stream may still be open after the user switched to a new
+        // chat: its late events must not update the new session's meter.
+        if (sessionId() !== sid) return
         const data: SSEUsage = JSON.parse(e.data)
-        appStore.setContextUsage(data.tokens, undefined)
+        // tokens is the latest call's total and context_window the model's
+        // window (when the server knows it) - the store derives the chip
+        // percent from the two. The legacy percent field is ignored.
+        appStore.noteLiveUsage()
+        appStore.setContextUsage(data.tokens, data.context_window)
         appStore.setTotalTokens(data.tokens)
         appStore.setCachedTokens(typeof data.cached === 'number' ? data.cached : 0)
         appStore.setCostMeter(data.cost_usd ?? -1, data.budget_pct ?? -1)
-        // percent from the server overrides our calculation
-        if (data.percent > 0) {
-          appStore.setContextUsage(Math.round((data.percent / 100) * appStore.contextMax))
-        }
       } catch {
         // ignore
       }
@@ -450,16 +460,25 @@ export function useSSE(sessionId: () => string | null) {
     onCron = handler
   }
 
-  onUnmounted(() => {
+  // disconnect closes the active stream and prevents the reconnect logic
+  // from resurrecting it. Used on unmount and when the view switches to a
+  // different session (e.g. /new), so late events from the old stream are
+  // discarded with it.
+  function disconnect() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
+      reconnectTimer = null
     }
+    doneReceived = true
     if (eventSource) {
-      doneReceived = true // prevent reconnect
       eventSource.close()
       eventSource = null
     }
-  })
+    isStreaming.value = false
+    connected.value = false
+  }
+
+  onUnmounted(disconnect)
 
   return {
     messages,
@@ -473,6 +492,7 @@ export function useSSE(sessionId: () => string | null) {
     stopRun,
     clearMessages,
     connect,
+    disconnect,
     onApprovalEvent,
     onApprovalTimeoutEvent,
     onClarifyEvent,

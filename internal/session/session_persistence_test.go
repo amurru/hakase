@@ -126,6 +126,60 @@ func TestListUsesIndex(t *testing.T) {
 	}
 }
 
+// TestSearchMatchesTitleDescriptionAndContent verifies Search covers the
+// three findability surfaces (title, rolling description, message content),
+// is case-insensitive, and never returns archived sessions.
+func TestSearchMatchesTitleDescriptionAndContent(t *testing.T) {
+	store, err := NewSessionStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+
+	byTitle := NewSession("TOEFL costs in Syria")
+	byDescription := NewSession("hamster speed")
+	byDescription.AddMessage("user", "how much is the IELTS exam?", "")
+	byContent := NewSession("English tests abroad")
+	byContent.AddMessage("agent", "The TOEFL iBT costs US$205 in Syria", "")
+	archived := NewSession("TOEFL archive")
+	for _, s := range []*Session{byTitle, byDescription, byContent, archived} {
+		if err := store.Save(s); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+	if err := store.Archive(archived.ID); err != nil {
+		t.Fatalf("Archive: %v", err)
+	}
+
+	cases := []struct {
+		query string
+		want  []string
+	}{
+		{"", []string{byTitle.ID, byDescription.ID, byContent.ID}},
+		{"toefl", []string{byTitle.ID, byContent.ID}}, // title + content, archived excluded
+		{"IELTS", []string{byDescription.ID}},         // description, case-insensitive
+		{"205", []string{byContent.ID}},               // message content only
+		{"no-such-thing", nil},
+	}
+	for _, tc := range cases {
+		got, err := store.Search(tc.query)
+		if err != nil {
+			t.Fatalf("Search(%q): %v", tc.query, err)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("Search(%q) = %d sessions, want %d (%+v)", tc.query, len(got), len(tc.want), got)
+		}
+		ids := make(map[string]bool, len(got))
+		for _, s := range got {
+			ids[s.ID] = true
+		}
+		for _, id := range tc.want {
+			if !ids[id] {
+				t.Fatalf("Search(%q) missing %s", tc.query, id)
+			}
+		}
+	}
+}
+
 // TestLoadQuarantinesCorrupt verifies a torn file is preserved aside and
 // reported, and List skips it instead of wedging.
 func TestLoadQuarantinesCorrupt(t *testing.T) {

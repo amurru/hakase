@@ -104,6 +104,36 @@ func TestSessionModalEnterSwitchesSession(t *testing.T) {
 	}
 }
 
+// The chooser filter also matches message content, so a session whose title
+// no longer reflects its topic is still findable by something said in it.
+func TestSessionModalFilterMatchesContent(t *testing.T) {
+	m := newModelWithSvc(t)
+	if _, err := m.sessionService.CreateSession("first question"); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	// An agent message: only message content carries the term, so the match
+	// must come from the transcript scan (user turns also feed Description).
+	if err := m.sessionService.RecordUsage("agent", "tell me about TOEFL in Latakia", "", 5); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	m.toggleSessionList()
+	if len(m.sessionListFiltered) != 1 {
+		t.Fatalf("expected 1 session before filtering, got %d", len(m.sessionListFiltered))
+	}
+
+	m.sessionListFilter = "toefl"
+	m.filterSessionList()
+	if len(m.sessionListFiltered) != 1 {
+		t.Fatalf("content filter should keep the session, got %d", len(m.sessionListFiltered))
+	}
+
+	m.sessionListFilter = "not-anywhere"
+	m.filterSessionList()
+	if len(m.sessionListFiltered) != 0 {
+		t.Fatalf("non-matching filter should drop the session, got %d", len(m.sessionListFiltered))
+	}
+}
+
 func TestSessionModalFilterNarrows(t *testing.T) {
 	m, _ := openChooserWithSessions(t, "alpha", "alpine", "beta")
 

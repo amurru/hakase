@@ -5,6 +5,7 @@ import { apiFetch } from '@/lib/api'
 export interface SessionSummary {
   id: string
   title: string
+  description?: string
   project_id?: string
   project_name?: string
   updated_at: string
@@ -19,6 +20,9 @@ export interface SessionDetail {
   created_at: string
   updated_at: string
   archived: boolean
+  // Active model's context window in tokens (absent when the server does not
+  // know it); seeds the context-fill chip on chat load.
+  context_window?: number
   messages: Array<{
     role: string
     content: string
@@ -27,6 +31,7 @@ export interface SessionDetail {
     tokens: number
     sequence: number
     kind: string
+    in_context: boolean
   }>
 }
 
@@ -52,16 +57,28 @@ export const useSessionStore = defineStore('session', () => {
   // Last list-load failure, surfaced with a retry affordance (UX-09). Null
   // on success; a failed refresh keeps the previous list in place.
   const loadError = ref<string | null>(null)
+  // Last search query so refreshes after create/rename/archive keep the
+  // active search instead of silently resetting the list.
+  const lastQuery = ref('')
+  // Monotonic request id: a slower older search must never overwrite the
+  // results (or error/loading state) of a newer one.
+  let requestSeq = 0
 
-  async function fetchSessions() {
+  async function fetchSessions(query = lastQuery.value) {
+    const seq = ++requestSeq
     loading.value = true
     loadError.value = null
+    lastQuery.value = query
     try {
-      sessions.value = await apiFetch<SessionSummary[]>('/sessions')
+      const qs = query ? `?q=${encodeURIComponent(query)}` : ''
+      const result = await apiFetch<SessionSummary[]>(`/sessions${qs}`)
+      if (seq !== requestSeq) return
+      sessions.value = result
     } catch (e) {
+      if (seq !== requestSeq) return
       loadError.value = e instanceof Error ? e.message : 'Failed to load sessions'
     } finally {
-      loading.value = false
+      if (seq === requestSeq) loading.value = false
     }
   }
 

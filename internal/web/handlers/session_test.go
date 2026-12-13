@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"amurru/hakase/internal/session"
+	"amurru/hakase/internal/util"
+	"amurru/hakase/internal/web/sse"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -111,6 +113,35 @@ func TestListSessionsWithData(t *testing.T) {
 		if s.UpdatedAt.IsZero() {
 			t.Fatal("session UpdatedAt should not be zero")
 		}
+	}
+}
+
+// TestListSessionsSearchQuery verifies GET /sessions?q= filters by content and
+// exposes the rolling description the search matches on.
+func TestListSessionsSearchQuery(t *testing.T) {
+	_, svc, r := newTestSessionAPI(t)
+
+	hamster := createTestSession(t, svc, "hamster speed")
+	if err := svc.RecordUsage("user", "how fast is a hamster?", "", 5); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	createTestSession(t, svc, "unrelated topic")
+
+	req := httptest.NewRequest("GET", "/api/sessions?q=HAMSTER", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var sessions []SessionSummaryDTO
+	if err := json.NewDecoder(w.Body).Decode(&sessions); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != hamster.ID {
+		t.Fatalf("search = %+v, want only %s", sessions, hamster.ID)
+	}
+	if sessions[0].Description != "how fast is a hamster?" {
+		t.Fatalf("description = %q, want the latest user message", sessions[0].Description)
 	}
 }
 
@@ -632,6 +663,47 @@ func TestGetSessionWithMessages(t *testing.T) {
 	}
 	if msg1.Thinking != "I should greet the user" {
 		t.Fatalf("expected thinking, got %q", msg1.Thinking)
+	}
+}
+
+// TestGetSessionSeedsContextFillFields pins the data the SPA seeds its
+// context-fill chip from on chat load: per-message in_context and token
+// count, plus the active model's context window from the SSE bridge.
+func TestGetSessionSeedsContextFillFields(t *testing.T) {
+	svc := newTestSessionSvc(t)
+	bridge := sse.NewEventBridge()
+	bridge.SetContextWindow(func() int64 { return 200_000 })
+	api := &SessionAPI{svc: svc, bridge: bridge}
+	r := chi.NewRouter()
+	r.Get("/api/sessions/{id}", api.GetSession)
+
+	sess := createTestSession(t, svc, "seed")
+	if err := svc.RecordUsage("agent", "answer", "", 1234); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	req := httptest.NewRequest("GET", "/api/sessions/"+sess.ID, nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var dto SessionDetailDTO
+	if err := json.NewDecoder(w.Body).Decode(&dto); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if dto.ContextWindow != 200_000 {
+		t.Fatalf("context_window = %d, want 200000", dto.ContextWindow)
+	}
+	if len(dto.Messages) != 1 {
+		t.Fatalf("expected 1 message, got %d", len(dto.Messages))
+	}
+	if !dto.Messages[0].InContext || dto.Messages[0].Tokens != 1234 {
+		t.Fatalf("message seed fields = in_context:%v tokens:%d, want true/1234",
+			dto.Messages[0].InContext, dto.Messages[0].Tokens)
+	}
+	// The seed is an estimate of the surviving context, not the stored
+	// whole-turn total (1234), which would double count after compaction.
+	if want := util.EstimateTokens("answer"); dto.ContextTokens != want {
+		t.Fatalf("context_tokens = %d, want %d", dto.ContextTokens, want)
 	}
 }
 

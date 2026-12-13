@@ -427,6 +427,10 @@ type AppModel struct {
 	sessionListFilter   string
 	sessionListSessions []session.SessionSummary
 	sessionListFiltered []session.SessionSummary
+	// sessionSearchText caches lowercased message text per session id so the
+	// chooser filter can match content without re-reading files on every
+	// keystroke. Reset each time the chooser opens.
+	sessionSearchText map[string]string
 
 	// MCP server list modal state (/mcp).
 	showMCPList     bool
@@ -1328,6 +1332,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		firstResize := !m.ready
 
 		if !m.ready {
 			m.chatViewport = viewport.New(
@@ -1348,6 +1353,11 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logViewport.MouseWheelEnabled = false
 			m.taskViewport.MouseWheelEnabled = false
 
+			// AppendLog can run before the first resize (e.g. the startup
+			// "Continuing session" announcement); the fresh viewport starts
+			// empty, so restore the lines it collected.
+			m.logViewport.SetContentLines(m.highlightLines(m.logLines, 0))
+
 			m.ready = true
 		}
 		m.sizePanes()
@@ -1364,6 +1374,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Re-render chat viewport on resize
 		m.renderChatViewport()
+		// A resumed session loads before the first resize, when the viewport
+		// height is unknown and the offset is forced to zero - leaving the
+		// oldest turns on screen. Pin the view to the newest turn once the
+		// real dimensions exist; later resizes keep the reader's position.
+		if firstResize {
+			m.chatScrollOffset = m.maxChatScrollOffset()
+			m.renderChatViewport()
+		}
 		m.RefreshTaskBoard()
 
 	case agentTextMsg:
@@ -2853,6 +2871,7 @@ func (m *AppModel) toggleSessionList() tea.Cmd {
 	m.showMCPList = false // modals are mutually exclusive
 	m.sessionListIndex = 0
 	m.sessionListFilter = ""
+	m.sessionSearchText = make(map[string]string)
 	if m.sessionService != nil {
 		summaries, err := m.sessionService.ListSessions()
 		if err == nil {
@@ -2868,7 +2887,7 @@ func (m *AppModel) filterSessionList() {
 	filter := strings.ToLower(m.sessionListFilter)
 	var filtered []session.SessionSummary
 	for _, s := range m.sessionListSessions {
-		if filter == "" || strings.Contains(strings.ToLower(s.Title), filter) {
+		if filter == "" || m.sessionMatchesFilter(s, filter) {
 			filtered = append(filtered, s)
 		}
 	}
@@ -2879,6 +2898,47 @@ func (m *AppModel) filterSessionList() {
 			m.sessionListIndex = 0
 		}
 	}
+}
+
+// sessionMatchesFilter reports whether the chooser filter matches the
+// session's title, rolling description, or message content. Message text is
+// loaded lazily and cached for the lifetime of one chooser opening, so a
+// conversation can be found by something said in it, not just its title.
+func (m *AppModel) sessionMatchesFilter(s session.SessionSummary, filter string) bool {
+	if strings.Contains(strings.ToLower(s.Title), filter) ||
+		strings.Contains(strings.ToLower(s.Description), filter) {
+		return true
+	}
+	text, ok := m.sessionSearchText[s.ID]
+	if !ok {
+		text = m.loadSessionSearchText(s.ID)
+		if m.sessionSearchText == nil {
+			m.sessionSearchText = make(map[string]string)
+		}
+		m.sessionSearchText[s.ID] = text
+	}
+	return strings.Contains(text, filter)
+}
+
+// loadSessionSearchText returns the lowercased content+thinking of every
+// message in the session, or "" when the session cannot be read. The store is
+// local files, so this is a one-time read per session per chooser opening.
+func (m *AppModel) loadSessionSearchText(id string) string {
+	if m.sessionService == nil {
+		return ""
+	}
+	sess, err := m.sessionService.Store().Load(id)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for i := range sess.Messages {
+		b.WriteString(strings.ToLower(sess.Messages[i].Content))
+		b.WriteByte('\n')
+		b.WriteString(strings.ToLower(sess.Messages[i].Thinking))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // handleSessionListKey handles key presses within the session list modal.
@@ -2981,6 +3041,15 @@ func (m *AppModel) switchToSession(id string) tea.Cmd {
 	if session == nil {
 		return nil
 	}
+	m.loadSessionIntoView(session)
+	m.AppendLog("Resumed session: " + session.Title)
+	return nil
+}
+
+// loadSessionIntoView replaces the chat pane with the given session's
+// messages and resets the per-run bookkeeping so the next run does not
+// re-persist history it did not produce.
+func (m *AppModel) loadSessionIntoView(session *session.Session) {
 	m.chatHistory = make([]ChatMessage, 0, len(session.Messages))
 	for _, msg := range session.Messages {
 		cm := ChatMessage{Role: msg.Role, Content: msg.Content, Thinking: msg.Thinking}
@@ -3004,8 +3073,22 @@ func (m *AppModel) switchToSession(id string) tea.Cmd {
 	m.rebuildRenderedLines()
 	m.chatScrollOffset = m.maxChatScrollOffset()
 	m.renderChatViewport()
-	m.AppendLog("Resumed session: " + session.Title)
-	return nil
+}
+
+// ResumeActiveSession loads the already-active session into the chat view.
+// The launch path (--continue/--resume) selects the session before the model
+// exists, so without this the TUI appends to a conversation that is invisible
+// on screen. Returns the resumed session, nil when there is none.
+func (m *AppModel) ResumeActiveSession() *session.Session {
+	if m.sessionService == nil {
+		return nil
+	}
+	sess, err := m.sessionService.GetActiveSession()
+	if err != nil || sess == nil {
+		return nil
+	}
+	m.loadSessionIntoView(sess)
+	return sess
 }
 
 // deleteSessionConfirm deletes a session by ID.

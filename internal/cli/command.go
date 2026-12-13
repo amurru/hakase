@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 )
 
 // Command is a single subcommand in the hakase CLI tree.
@@ -74,6 +75,13 @@ func Dispatch(args []string) int {
 	case "-h", "-help", "--help", "help":
 		printUsage()
 		return 0
+	}
+
+	// Leading flags belong to the interactive TUI (`hakase --continue`,
+	// `hakase --resume <id>`): there are no global flags beyond help, so
+	// route them to the TUI handler like a bare invocation.
+	if strings.HasPrefix(name, "-") {
+		return commands["tui"].Handler(args)
 	}
 
 	cmd, ok := commands[name]

@@ -318,6 +318,50 @@ func (s *SessionStore) listFiltered(archived bool) ([]SessionSummary, error) {
 	return out, nil
 }
 
+// Search returns the non-archived sessions matching query
+// case-insensitively in the title, the rolling description, or any message
+// content/thinking, sorted by updated_at descending. An empty query is
+// List(). Content matching loads transcripts, so callers use it only for
+// explicit user searches, never in hot paths.
+func (s *SessionStore) Search(query string) ([]SessionSummary, error) {
+	summaries, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return summaries, nil
+	}
+	var out []SessionSummary
+	for _, sum := range summaries {
+		if strings.Contains(strings.ToLower(sum.Title), q) ||
+			strings.Contains(strings.ToLower(sum.Description), q) {
+			out = append(out, sum)
+			continue
+		}
+		sess, err := s.Load(sum.ID)
+		if err != nil {
+			continue // an unreadable session cannot match; List already logged it
+		}
+		if sessionContains(sess, q) {
+			out = append(out, sum)
+		}
+	}
+	return out, nil
+}
+
+// sessionContains reports whether any message content or thinking block
+// contains the already-lowercased query.
+func sessionContains(sess *Session, q string) bool {
+	for i := range sess.Messages {
+		if strings.Contains(strings.ToLower(sess.Messages[i].Content), q) ||
+			strings.Contains(strings.ToLower(sess.Messages[i].Thinking), q) {
+			return true
+		}
+	}
+	return false
+}
+
 // Delete removes a session file from disk and drops its index entry.
 func (s *SessionStore) Delete(id string) error {
 	if !validSessionID(id) {

@@ -266,6 +266,8 @@ A split-pane terminal interface built with [Bubble Tea](https://github.com/charm
 - **Herdr awareness** - when launched inside a [Herdr](https://github.com/amurru/herdr) pane, hakase reports its lifecycle (start/finish) and releases authority on exit so the multiplexer stops tracking it
 - **Inline math rendering** -- LaTeX math in agent responses renders natively in the chat pane: display math (`$$...$$`) compiles to a transparent PNG via tectonic + poppler and displays through the kitty graphics protocol in kitty/WezTerm/ghostty terminals; everywhere else it degrades to a Unicode character grid (stacked fractions, `∑`/`∫` limits, matrix delimiters) via the pure-Go termtex parser. Inline math (`$...$`) always uses Unicode. Streaming shows Unicode math that upgrades to images when the message completes; no terminal or toolchain is required for the fallback to work.
 
+Launch behavior: `hakase` (or `hakase tui`) starts a **new session**. Pass `--continue` (`-c`) to resume the most recent session in the current directory, or `--resume <id>` (`-r`) to open a named one; the flags also work without the `tui` subcommand (`hakase --continue`). The resumed session's title is announced at boot, and `/new` starts a fresh one at any time.
+
 ### Keyboard Shortcuts
 
 | Shortcut | Action |

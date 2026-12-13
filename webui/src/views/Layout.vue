@@ -43,11 +43,6 @@ const sectionLabels: Record<string, string> = {
 }
 const sectionLabel = computed(() => sectionLabels[route.path.replace('/', '')] ?? 'Hakase')
 
-const contextPercent = computed(() => {
-  if (appStore.contextMax === 0) return 0
-  return Math.round((appStore.contextUsage / appStore.contextMax) * 100)
-})
-
 // cachePct is the prompt-cache read share of the turn's total tokens
 // (PC-007 SSE field; 0 until a usage event carries cached tokens).
 const cachePct = computed(() => {
@@ -206,15 +201,15 @@ onUnmounted(() => {
                 aria-label="Model usage details"
               >
                 <Gauge class="h-4 w-4" />
-                <span class="text-xs tabular-nums">{{ contextPercent }}%</span>
+                <span class="text-xs tabular-nums">{{ appStore.contextPercent }}%</span>
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" class="w-64 p-3">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-medium text-muted-foreground">Context</span>
-                <span class="text-xs tabular-nums text-muted-foreground">{{ contextPercent }}%</span>
+                <span class="text-xs tabular-nums text-muted-foreground">{{ appStore.contextPercent }}%</span>
               </div>
-              <Progress :model-value="contextPercent" class="mt-1.5 h-1.5 w-full" />
+              <Progress :model-value="appStore.contextPercent" class="mt-1.5 h-1.5 w-full" />
               <div v-if="appStore.totalTokens > 0" class="mt-2.5 flex items-center justify-between gap-2">
                 <span class="text-xs font-medium text-muted-foreground">Prompt-cache read</span>
                 <span class="text-xs tabular-nums text-muted-foreground">{{ cachePct }}%</span>

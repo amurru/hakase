@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore, type SessionSummary, type ProjectSummary } from '@/stores/session'
 import { useAppStore } from '@/stores/app'
@@ -107,11 +107,20 @@ async function handleCreate() {
   }
 }
 
+// Search runs on the server: GET /sessions?q= matches the title, the rolling
+// description, and message content, so a session can be found by something
+// said in it. Debounced so typing does not fire one request per keystroke.
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+watch(searchQuery, (q) => {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    sessionStore.fetchSessions(q.trim())
+  }, 250)
+})
+
 const filteredSessions = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
   const now = Date.now()
   const list = sessionStore.sessions.filter((s) => {
-    if (q && !s.title.toLowerCase().includes(q)) return false
     if (filter.value === 'pinned' && !isPinned(s)) return false
     if (filter.value === 'week' && now - new Date(s.updated_at).getTime() > WEEK_MS) return false
     return true
@@ -134,7 +143,7 @@ function clearFilters() {
 }
 
 function reload() {
-  sessionStore.fetchSessions()
+  sessionStore.fetchSessions(searchQuery.value.trim())
   sessionStore.fetchArchivedSessions()
 }
 
@@ -215,9 +224,15 @@ async function handleDelete() {
 }
 
 onMounted(() => {
-  sessionStore.fetchSessions()
+  // The store outlives this page: start unfiltered so the visible (empty)
+  // search input always matches the list.
+  sessionStore.fetchSessions('')
   sessionStore.fetchArchivedSessions()
   sessionStore.fetchActiveSession()
+})
+
+onUnmounted(() => {
+  clearTimeout(searchTimer)
 })
 </script>
 
@@ -431,6 +446,12 @@ onMounted(() => {
                   Active
                 </Badge>
               </div>
+              <p
+                v-if="session.description"
+                class="mt-0.5 truncate text-xs text-muted-foreground/80"
+              >
+                {{ session.description }}
+              </p>
               <div class="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
                 <span
                   v-if="session.project_name"

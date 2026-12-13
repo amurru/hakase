@@ -22,6 +22,21 @@ func newTestModel(t *testing.T) *AppModel {
 	return model.(*AppModel)
 }
 
+// TestStartupLogSurvivesFirstResize pins that log lines appended before the
+// first WindowSizeMsg (the startup session announcement) survive the log
+// viewport being created on that message.
+func TestStartupLogSurvivesFirstResize(t *testing.T) {
+	m := newModel(context.Background(), nil, nil, 100, true, "test-model", "")
+	m.AppendLog(`Continuing session "TOEFL notes" - /new starts a fresh one`)
+
+	model, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	mm := model.(*AppModel)
+	rendered := ansiStrip.ReplaceAllString(mm.View().Content, "")
+	if !strings.Contains(rendered, "Continuing session") {
+		t.Fatalf("startup log line lost after first resize:\n%s", rendered)
+	}
+}
+
 func TestThinkingBoxIsSingleBlock(t *testing.T) {
 	m := newTestModel(t)
 	m.showThinking = true

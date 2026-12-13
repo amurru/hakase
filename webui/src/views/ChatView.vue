@@ -67,6 +67,7 @@ const {
   sendMessage,
   stopRun,
   connect,
+  disconnect,
   onApprovalEvent,
   onApprovalTimeoutEvent,
   onClarifyEvent,
@@ -158,18 +159,6 @@ async function refreshProjectState(id: string | null | undefined) {
     projectDirtyDetail.value = dirtyDescription(st)
   }
 }
-
-// Context usage warning (>= 80%)
-const contextWarning = computed(() => {
-  if (appStore.contextMax === 0) return false
-  const pct = (appStore.contextUsage / appStore.contextMax) * 100
-  return pct >= 80
-})
-
-const contextPct = computed(() => {
-  if (appStore.contextMax === 0) return 0
-  return Math.round((appStore.contextUsage / appStore.contextMax) * 100)
-})
 
 // --- Inline session-title rename (double-click the header title) ---
 const isRenamingTitle = ref(false)
@@ -427,14 +416,25 @@ function isCompact(index: number): boolean {
   return Math.abs((cur.timestamp || 0) - (prev.timestamp || 0)) < COMPACT_GAP_MS
 }
 
+// Monotonic history-load id: a newer load (e.g. the reload after /compact)
+// must win over an older response that resolves later.
+let historySeq = 0
+
 // Load session history
 async function loadSessionHistory(sid: string) {
+  const seq = ++historySeq
   isLoadingHistory.value = true
+  // A live usage event that lands while the history request is in flight is
+  // fresher than any seed we could compute - capture the revision and skip
+  // the seed if it moved (or if the user already switched sessions).
+  const usageSeqBefore = appStore.liveUsageSeq
   try {
     const data = await apiFetch<{
       title?: string
       project_id?: string
       project_name?: string
+      context_window?: number
+      context_tokens?: number
       messages?: Array<{
         role: string
         content: string
@@ -446,6 +446,9 @@ async function loadSessionHistory(sid: string) {
     }>(
       `/sessions/${sid}`,
     )
+    // A newer load superseded this response: drop it entirely so it cannot
+    // duplicate messages or overwrite the newer context estimate.
+    if (seq !== historySeq) return
     if (data.title) {
       appStore.setActiveSessionTitle(data.title)
     }
@@ -483,10 +486,24 @@ async function loadSessionHistory(sid: string) {
       }
       scrollToBottom()
     }
+    // Seed context fill from the surviving in-context history (the server
+    // estimates it; past call totals would double count evicted messages),
+    // so opening an existing chat does not read 0% until the next run. A
+    // live usage event overwrites it with exact numbers.
+    if (sessionId.value === sid) {
+      if (appStore.liveUsageSeq === usageSeqBefore) {
+        appStore.setContextUsage(data.context_tokens ?? 0, data.context_window)
+      } else if (data.context_window) {
+        // A live event superseded the token seed, but the window is a
+        // model capability: keep the live count and accept it if the
+        // window only just became known.
+        appStore.setContextUsage(appStore.contextUsage, data.context_window)
+      }
+    }
   } catch {
     // Session might not exist yet - that's fine
   } finally {
-    isLoadingHistory.value = false
+    if (seq === historySeq) isLoadingHistory.value = false
   }
 }
 
@@ -616,6 +633,11 @@ async function startNewSession() {
     return
   }
   clearMessages()
+  // Drop the old stream first: its late events must not land in the new
+  // chat, and a fresh session has no usage yet (without the reset the
+  // header chip keeps the previous conversation's percentage).
+  disconnect()
+  appStore.resetContextUsage()
   sessionId.value = created.id
   appStore.setActiveSessionTitle(created.title || 'New Session')
   appStore.setActiveProjectName(created.project_name ?? '')
@@ -725,8 +747,11 @@ onMounted(() => {
     loadSessionHistory(sid)
     connect(sid)
   } else {
-    // Create a new session on first message (lazy - no session ID yet)
+    // Create a new session on first message (lazy - no session ID yet).
+    // The header chip must start clean instead of showing the previous
+    // conversation's context fill.
     appStore.setActiveSessionTitle('New Session')
+    appStore.resetContextUsage()
     refreshProjectState(null)
   }
 })
@@ -803,14 +828,14 @@ onMounted(() => {
       </div>
 
       <div class="flex shrink-0 items-center gap-2">
-        <!-- Context warning badge -->
+        <!-- Context warning badge (>= 80% of the model's context window) -->
         <Badge
-          v-if="contextWarning"
+          v-if="appStore.contextPercent >= 80"
           variant="destructive"
           class="gap-1 text-xs"
         >
           <AlertTriangle class="h-3 w-3" />
-          Context {{ contextPct }}%
+          Context {{ appStore.contextPercent }}%
         </Badge>
         <Button
           variant="ghost"

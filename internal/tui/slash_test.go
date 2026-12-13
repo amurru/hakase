@@ -299,3 +299,80 @@ func newModelWithSvc(t *testing.T) *AppModel {
 	model, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	return model.(*AppModel)
 }
+
+// ResumeActiveSession must render the active conversation into the chat pane.
+// --continue used to keep appending to a session whose history was invisible.
+func TestResumeActiveSessionLoadsHistory(t *testing.T) {
+	m := newModelWithSvc(t)
+	if _, err := m.sessionService.CreateSession("old topic"); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := m.sessionService.RecordUsage("user", "first question", "", 5); err != nil {
+		t.Fatalf("RecordUsage user: %v", err)
+	}
+	if err := m.sessionService.RecordUsage("agent", "first answer", "", 5); err != nil {
+		t.Fatalf("RecordUsage agent: %v", err)
+	}
+
+	// A fresh model at process start has an empty chat pane.
+	fresh := newModel(context.Background(), nil, m.sessionService, 100, true, "test-model", "")
+	freshModel, _ := fresh.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	mm := freshModel.(*AppModel)
+	if len(mm.chatHistory) != 0 {
+		t.Fatalf("fresh model chat history = %d, want 0", len(mm.chatHistory))
+	}
+
+	sess := mm.ResumeActiveSession()
+	if sess == nil {
+		t.Fatal("expected the active session to resume")
+	}
+	if len(mm.chatHistory) != 2 {
+		t.Fatalf("resumed chat history = %d, want 2", len(mm.chatHistory))
+	}
+	if mm.chatHistory[0].Role != "user" || mm.chatHistory[0].Content != "first question" {
+		t.Fatalf("first resumed message = %+v", mm.chatHistory[0])
+	}
+	// Old turns must not be re-persisted by the next run's done handler.
+	if mm.runStartHistoryLen != 2 {
+		t.Fatalf("runStartHistoryLen = %d, want 2", mm.runStartHistoryLen)
+	}
+	rendered := ansiStrip.ReplaceAllString(mm.View().Content, "")
+	if !strings.Contains(rendered, "first question") {
+		t.Fatalf("resumed history not rendered:\n%s", rendered)
+	}
+}
+
+// TestResumeActiveSessionPinsLatestTurnAfterResize pins the launch order: the
+// session loads before the first resize (viewport height unknown), so the
+// first resize must pin the chat to the newest turn instead of leaving a long
+// transcript at its oldest messages.
+func TestResumeActiveSessionPinsLatestTurnAfterResize(t *testing.T) {
+	m := newModelWithSvc(t)
+	if _, err := m.sessionService.CreateSession("long conversation"); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		if err := m.sessionService.RecordUsage("user", strings.Repeat("question ", 5), "", 50); err != nil {
+			t.Fatalf("RecordUsage user: %v", err)
+		}
+		if err := m.sessionService.RecordUsage("agent", strings.Repeat("answer ", 10), "", 50); err != nil {
+			t.Fatalf("RecordUsage agent: %v", err)
+		}
+	}
+
+	// Launch order: resume before the first WindowSizeMsg.
+	fresh := newModel(context.Background(), nil, m.sessionService, 100, true, "test-model", "")
+	if sess := fresh.ResumeActiveSession(); sess == nil {
+		t.Fatal("expected the active session to resume")
+	}
+	model, _ := fresh.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	mm := model.(*AppModel)
+
+	if max := mm.maxChatScrollOffset(); max == 0 {
+		t.Fatal("fixture should exceed one viewport")
+	}
+	if mm.chatScrollOffset != mm.maxChatScrollOffset() {
+		t.Fatalf("resumed chat not pinned to the latest turn: offset=%d max=%d",
+			mm.chatScrollOffset, mm.maxChatScrollOffset())
+	}
+}

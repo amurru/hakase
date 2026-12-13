@@ -16,11 +16,13 @@ func mustUsage(prompt, candidates, cached, thoughts, toolUse, total int64) finop
 
 // recordingSink captures EventSink callbacks for canvas assertions.
 type recordingSink struct {
-	logs   []string
-	events []interfaces.GraphEvent
-	done   bool
-	tokens int
-	cached int
+	logs      []string
+	events    []interfaces.GraphEvent
+	done      bool
+	tokens    int
+	cached    int
+	percent   int
+	budgetPct int
 }
 
 func (s *recordingSink) OnStream(sessionID, content, thinking string) {}
@@ -30,6 +32,8 @@ func (s *recordingSink) OnLog(sessionID, line string) { s.logs = append(s.logs, 
 func (s *recordingSink) OnUsage(sessionID string, tokens, cached, percent int, costUSD float64, budgetPct int) {
 	s.tokens = tokens
 	s.cached = cached
+	s.percent = percent
+	s.budgetPct = budgetPct
 }
 
 func (s *recordingSink) OnDone(sessionID string) { s.done = true }
@@ -254,12 +258,17 @@ func TestGraphTrackerUsageDeltas(t *testing.T) {
 	}
 }
 
-// TestEmitUsageCarriesCached pins PC-007: the prompt-cache read reaches the
-// transport sink alongside the token count.
+// TestEmitUsageCarriesCached pins PC-007 and the usage-slot contract: the
+// prompt-cache read reaches the transport sink alongside the token count, and
+// percent stays 0 (legacy slot - budget fill rides budgetPct, context fill is
+// derived by consumers from tokens and the model window).
 func TestEmitUsageCarriesCached(t *testing.T) {
 	sink := &recordingSink{}
 	emitUsage(sink, "sess-1", finops.UsageRecord{Prompt: 1000, Candidates: 300, Cached: 250, Total: 1300})
 	if sink.tokens != 1300 || sink.cached != 250 {
 		t.Fatalf("sink got tokens=%d cached=%d, want 1300/250", sink.tokens, sink.cached)
+	}
+	if sink.percent != 0 {
+		t.Fatalf("sink got percent=%d, want 0 (legacy slot, never context fill)", sink.percent)
 	}
 }

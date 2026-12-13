@@ -339,6 +339,12 @@ func (s *SessionService) ListArchivedSessions() ([]SessionSummary, error) {
 	return s.store.ListArchived()
 }
 
+// SearchSessions returns non-archived sessions matching query in title,
+// description or message content; an empty query lists everything.
+func (s *SessionService) SearchSessions(query string) ([]SessionSummary, error) {
+	return s.store.Search(query)
+}
+
 // CleanupStale removes sessions that have had no activity for longer
 // than maxAge. Returns the number of sessions removed.
 func (s *SessionService) CleanupStale(maxAge time.Duration) (int, error) {
@@ -357,6 +363,12 @@ func (s *SessionService) CleanupStale(maxAge time.Duration) (int, error) {
 	cutoff := time.Now().Add(-maxAge)
 	removed := 0
 	for _, summary := range all {
+		// Never reap the session the user is in: a resumed conversation may
+		// be older than maxAge but is actively in use, and deleting it would
+		// silently start a fresh session on the next message.
+		if summary.ID == s.activeSessionID {
+			continue
+		}
 		if summary.UpdatedAt.Before(cutoff) {
 			// DeleteSession (not store.Delete) so the session's snapshot
 			// directory dies with it — stale snapshots must not accumulate.

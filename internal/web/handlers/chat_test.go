@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	hctx "amurru/hakase/internal/context"
+	"amurru/hakase/internal/interfaces"
 	"amurru/hakase/internal/sandbox"
 	hakasesession "amurru/hakase/internal/session"
 	"amurru/hakase/internal/web/sse"
@@ -71,6 +73,53 @@ func postMessage(t *testing.T, router chi.Router, sessionID, body string) *httpt
 // ---------------------------------------------------------------------------
 // sessionSem unit tests
 // ---------------------------------------------------------------------------
+
+// TestRegisterChatRoutesWiresUsageContextWindow pins the context-fill wiring:
+// the chat routes install the shared HistoryBuilder's model window on the SSE
+// bridge, so a usage event carries context_window once the async model info
+// fetch has landed (and omits it before).
+func TestRegisterChatRoutesWiresUsageContextWindow(t *testing.T) {
+	bridge := sse.NewEventBridge()
+	history := hctx.NewHistoryBuilder(nil)
+	r := chi.NewRouter()
+	RegisterChatRoutes(r, bridge, nil, nil, nil, history)
+
+	_, ch := bridge.Subscribe("sess-1")
+	defer bridge.Unsubscribe("sess-1", 1)
+
+	readUsage := func() map[string]any {
+		t.Helper()
+		select {
+		case frame := <-ch:
+			line := string(frame)
+			i := strings.Index(line, "data: ")
+			if i < 0 {
+				t.Fatalf("no data line in frame %q", line)
+			}
+			payload := strings.SplitN(line[i+len("data: "):], "\n", 2)[0]
+			var out map[string]any
+			if err := json.Unmarshal([]byte(payload), &out); err != nil {
+				t.Fatalf("bad usage payload %q: %v", payload, err)
+			}
+			return out
+		default:
+			t.Fatal("expected usage event on channel")
+			return nil
+		}
+	}
+
+	// Before model info lands: no context_window, never a zero denominator.
+	bridge.SendUsage("sess-1", 1000, 0, 0, 0, 0)
+	if _, ok := readUsage()["context_window"]; ok {
+		t.Error("context_window must be omitted before model info is known")
+	}
+
+	history.SetModelInfo(&interfaces.ModelInfo{ContextWindow: 200_000})
+	bridge.SendUsage("sess-1", 50_000, 0, 0, 0, 0)
+	if got := readUsage()["context_window"]; got != float64(200_000) {
+		t.Errorf("context_window = %v, want 200000", got)
+	}
+}
 
 func TestSessionSemAcquireRelease(t *testing.T) {
 	s := &sessionSem{}
