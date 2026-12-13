@@ -275,8 +275,20 @@ func TestScheduleSummarizeDedup(t *testing.T) {
 		t.Fatal("summarization should be marked in-flight while the worker runs")
 	}
 
-	// Second schedule for the same session must be a no-op (dedup).
+	// Second schedule for the same session must be a no-op (dedup). The
+	// claim is decided synchronously at the scheduling boundary: while the
+	// worker holds the session, a new claim is refused, so no second worker
+	// can be launched even if it would only run after the first finishes.
+	if claimSummarize(id) {
+		t.Fatal("session claim must be refused while a summary is in flight")
+	}
 	b.ScheduleSummarize(id, "")
+	summarizeMu.Lock()
+	inFlight = summarizing[id]
+	summarizeMu.Unlock()
+	if !inFlight {
+		t.Fatal("dedup must not clear the in-flight marker")
+	}
 
 	// Release the worker and wait for it to persist the summary and clear
 	// the in-flight marker.

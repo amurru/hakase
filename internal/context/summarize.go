@@ -63,23 +63,12 @@ var (
 // already has a summary in flight. focus is an optional instruction threaded
 // into the summary prompt (used by the /compact [focus] command).
 func (h *HistoryBuilder) ScheduleSummarize(sessionID, focus string) {
-	if sessionID == "" {
+	if sessionID == "" || !claimSummarize(sessionID) {
 		return
 	}
-	summarizeMu.Lock()
-	if summarizing[sessionID] {
-		summarizeMu.Unlock()
-		return
-	}
-	summarizing[sessionID] = true
-	summarizeMu.Unlock()
 
 	go func() {
-		defer func() {
-			summarizeMu.Lock()
-			delete(summarizing, sessionID)
-			summarizeMu.Unlock()
-		}()
+		defer releaseSummarize(sessionID)
 		if err := h.runSummarize(sessionID, focus); err != nil {
 			h.logfSafe("⚠ summarization failed (falling back to deterministic compaction): %v", err)
 			// Fallback (cline's deterministic-behind-agentic pattern): the
@@ -88,6 +77,26 @@ func (h *HistoryBuilder) ScheduleSummarize(sessionID, focus string) {
 			h.fallbackCompaction(sessionID)
 		}
 	}()
+}
+
+// claimSummarize marks sessionID as having a summary in flight, refusing the
+// claim when one is already running so a session is never summarized twice
+// concurrently. A successful claim must be paired with releaseSummarize.
+func claimSummarize(sessionID string) bool {
+	summarizeMu.Lock()
+	defer summarizeMu.Unlock()
+	if summarizing[sessionID] {
+		return false
+	}
+	summarizing[sessionID] = true
+	return true
+}
+
+// releaseSummarize clears the in-flight marker for sessionID.
+func releaseSummarize(sessionID string) {
+	summarizeMu.Lock()
+	delete(summarizing, sessionID)
+	summarizeMu.Unlock()
 }
 
 // runSummarize performs the actual LLM summarization for a session.
