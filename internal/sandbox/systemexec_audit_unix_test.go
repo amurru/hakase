@@ -3,11 +3,14 @@
 package sandbox
 
 import (
+	"io"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestGitWorkdirConfigAuditNeverBlocksOnFifo pins the bounded-read rule:
@@ -83,5 +86,97 @@ func TestGitWorkdirConfigBadCommondirAsks(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("audit blocked on FIFO commondir")
+	}
+}
+
+// TestOpenAuditFileNeverBlocksOnFifo pins issue #177's non-blocking open:
+// a FIFO is opened with O_NONBLOCK, fstat'ed as non-regular, and rejected -
+// the call returns instead of waiting for a FIFO peer. This is exactly what
+// the open sees when a path is swapped to a FIFO between the audit's Lstat
+// and its open, the race the fix closes.
+func TestOpenAuditFileNeverBlocksOnFifo(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+	type result struct {
+		regular bool
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		f, regular, err := openAuditFile(fifo, true)
+		if f != nil {
+			_ = f.Close()
+		}
+		done <- result{regular, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("FIFO open error: %v", got.err)
+		}
+		if got.regular {
+			t.Fatal("FIFO must not be reported regular")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("openAuditFile blocked on FIFO")
+	}
+}
+
+// TestOpenAuditFileClearsNonblockOnRegular pins the second half of issue
+// #177's Unix fix: once the descriptor is known regular, O_NONBLOCK is
+// cleared before the fd is wrapped, so the handle is a plain blocking
+// regular-file fd that os.NewFile never registers with the runtime poller.
+func TestOpenAuditFileClearsNonblockOnRegular(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config")
+	mustWriteFile(t, path, "hello")
+	f, regular, err := openAuditFile(path, true)
+	if err != nil || !regular {
+		t.Fatalf("regular open = (regular %v, %v), want (true, nil)", regular, err)
+	}
+	defer func() { _ = f.Close() }()
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
+	if err != nil {
+		t.Fatalf("fcntl F_GETFL: %v", err)
+	}
+	if flags&syscall.O_NONBLOCK != 0 {
+		t.Fatalf("O_NONBLOCK still set on a regular audit fd (flags %#x)", flags)
+	}
+}
+
+// TestOpenAuditFileNoFollowRetriesSymlink pins the race arm of the
+// no-follow open: when the path is a symlink despite the caller's Lstat
+// having seen none (a swap between Lstat and open), the O_NOFOLLOW refusal
+// is retried with the historical follow instead of losing the audit.
+func TestOpenAuditFileNoFollowRetriesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	mustWriteFile(t, target, "hello")
+	link := filepath.Join(dir, "link")
+	mustSymlink(t, target, link)
+	f, regular, err := openAuditFile(link, true) // noFollow, but path is a symlink
+	if err != nil || !regular {
+		t.Fatalf("no-follow symlink retry = (regular %v, %v), want (true, nil)", regular, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(f)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("read = (%q, %v), want (hello, nil)", data, err)
+	}
+}
+
+// TestReadCappedAuditFileFollowsSymlink pins that the non-blocking open
+// keeps the historical one-level .git symlink follow: a symlinked config
+// is audited through its target.
+func TestReadCappedAuditFileFollowsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real-config")
+	mustWriteFile(t, target, "[core]\n")
+	link := filepath.Join(dir, "config")
+	mustSymlink(t, target, link)
+	data, tooLarge, err := readCappedAuditFile(link, 64)
+	if err != nil || tooLarge || string(data) != "[core]\n" {
+		t.Fatalf("symlink read = (%q, tooLarge %v, %v), want ([core], false, nil)", data, tooLarge, err)
 	}
 }
