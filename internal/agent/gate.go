@@ -5899,7 +5899,10 @@ func expandEnvSplitString(rest []string) ([]string, bool) {
 		// read-only.
 		return rest, false
 	}
-	expanded, bad, settled := expandEnvSplitOnce(rest)
+	// boundary is the start of the verbatim operand suffix: once a splice
+	// emits the utility, nothing past it is rescanned, even while a live
+	// -S emitted before the utility keeps the fixpoint going.
+	expanded, boundary, bad, settled := expandEnvSplitOnce(rest, len(rest))
 	if bad {
 		return expanded, true
 	}
@@ -5907,22 +5910,23 @@ func expandEnvSplitString(rest []string) ([]string, bool) {
 		return expanded, false
 	}
 	for d := 0; d < 31; d++ {
-		if !containsEnvSplitString(expanded) {
+		if !containsEnvSplitString(expanded[:boundary]) {
 			break
 		}
-		next, bad, settled := expandEnvSplitOnce(expanded)
+		next, nextBoundary, bad, settled := expandEnvSplitOnce(expanded, boundary)
 		if bad {
 			return next, true
 		}
 		if settled {
 			return next, false
 		}
-		if tokensEqual(expanded, next) {
+		if nextBoundary == boundary && tokensEqual(expanded, next) {
 			break
 		}
 		expanded = next
+		boundary = nextBoundary
 	}
-	if containsEnvSplitString(expanded) {
+	if containsEnvSplitString(expanded[:boundary]) {
 		return []string{envSplitUnknown}, true
 	}
 	return expanded, false
@@ -6154,14 +6158,25 @@ func envSplitUtilityIsEnv(tok string) bool {
 	return strings.ToLower(resolveBinaryBase(stripSubstPrefix(tok))) == "env"
 }
 
-func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
+// expandEnvSplitOnce runs one splice pass over rest[:limit] and appends
+// rest[limit:] verbatim. boundary is the index in the result where the
+// verbatim operand suffix starts: it stays at the end of the scanned prefix
+// unless a splice emits a non-env utility, in which case the utility (and
+// everything before it) ends the option prefix and the rest are operands.
+// Callers rescan only the prefix, so an emitted utility's operands are never
+// rewritten by a later pass.
+func expandEnvSplitOnce(rest []string, limit int) (out []string, boundary int, bad, settled bool) {
+	if limit > len(rest) {
+		limit = len(rest)
+	}
 	expanded := make([]string, 0, len(rest))
-	for i := 0; i < len(rest); i++ {
+	i := 0
+	for ; i < limit; i++ {
 		a := rest[i]
 		if a == "--" {
 			expanded = append(expanded, a)
 			expanded = append(expanded, rest[i+1:]...)
-			break
+			return expanded, len(expanded), false, true
 		}
 		if strings.HasPrefix(a, "--") {
 			name := strings.TrimPrefix(a, "--")
@@ -6175,23 +6190,33 @@ func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 			if resolveEnvLong(name) == envLongSplitString {
 				if !hasVal {
 					if i+1 >= len(rest) {
-						return []string{envSplitUnknown}, true, true
+						return []string{envSplitUnknown}, 1, true, true
 					}
 					val = rest[i+1]
 					i++
 				}
 				toks, ok := sandbox.SplitEnvSplitString(val)
 				if !ok {
-					return []string{envSplitUnknown}, true, true
+					return []string{envSplitUnknown}, 1, true, true
 				}
 				expanded = append(expanded, toks...)
-				var done, bad, settled bool
+				base := len(expanded) - len(toks)
+				var done bool
 				expanded, i, done, bad, settled = envSplitEmitted(expanded, toks, rest, i)
 				if bad {
-					return expanded, true, true
+					return expanded, len(expanded), true, true
 				}
 				if done {
-					return expanded, false, settled
+					if settled {
+						return expanded, len(expanded), false, true
+					}
+					// Carry the emitted utility boundary: the tokens
+					// after it are operands and stay verbatim while the
+					// live -S before it re-enters the next pass.
+					if u := envSplitUtilityIndex(toks); u >= 0 && !envSplitUtilityIsEnv(toks[u]) {
+						return expanded, base + u + 1, false, false
+					}
+					return expanded, len(expanded), false, false
 				}
 				continue
 			}
@@ -6203,7 +6228,7 @@ func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 				if i+1 >= len(rest) {
 					// Trailing value-taker without its operand: fail
 					// closed like unwrapEnvTrampoline (never bare env).
-					return []string{envSplitUnknown}, true, true
+					return []string{envSplitUnknown}, 1, true, true
 				}
 				expanded = append(expanded, a, rest[i+1])
 				i++
@@ -6223,26 +6248,34 @@ func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 					// Trailing S: the value is the next token
 					// ("-S VALUE", "-iS VALUE").
 					if i+1 >= len(rest) {
-						return []string{envSplitUnknown}, true, true
+						return []string{envSplitUnknown}, 1, true, true
 					}
 					val = rest[i+1]
 					i++
 				}
 				toks, ok := sandbox.SplitEnvSplitString(val)
 				if !ok {
-					return []string{envSplitUnknown}, true, true
+					return []string{envSplitUnknown}, 1, true, true
 				}
 				if prefix := a[1:k]; prefix != "" {
 					expanded = append(expanded, "-"+prefix)
 				}
 				expanded = append(expanded, toks...)
-				var done, bad, settled bool
+				base := len(expanded) - len(toks)
+				var done bool
 				expanded, i, done, bad, settled = envSplitEmitted(expanded, toks, rest, i)
 				if bad {
-					return expanded, true, true
+					return expanded, len(expanded), true, true
 				}
 				if done {
-					return expanded, false, settled
+					if settled {
+						return expanded, len(expanded), false, true
+					}
+					// Same boundary carry as the long leg above.
+					if u := envSplitUtilityIndex(toks); u >= 0 && !envSplitUtilityIsEnv(toks[u]) {
+						return expanded, base + u + 1, false, false
+					}
+					return expanded, len(expanded), false, false
 				}
 				continue
 			}
@@ -6252,7 +6285,7 @@ func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 			// "-S" and runs rm). Keep both tokens verbatim.
 			if envShortTakesNext(a) {
 				if i+1 >= len(rest) {
-					return []string{envSplitUnknown}, true, true
+					return []string{envSplitUnknown}, 1, true, true
 				}
 				expanded = append(expanded, a, rest[i+1])
 				i++
@@ -6263,7 +6296,16 @@ func expandEnvSplitOnce(rest []string) ([]string, bool, bool) {
 		}
 		expanded = append(expanded, a)
 	}
-	return expanded, false, false
+	// No new utility boundary in this pass: the old verbatim suffix starts
+	// right after the scanned prefix (and any token a pending operand
+	// consumed past it).
+	tailStart := limit
+	if i > tailStart {
+		tailStart = i
+	}
+	boundary = len(expanded)
+	expanded = append(expanded, rest[tailStart:]...)
+	return expanded, boundary, false, false
 }
 
 // unwrapEnvTrampoline resolves one leading env(1) layer (F1):
