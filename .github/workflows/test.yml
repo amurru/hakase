@@ -19,16 +19,14 @@ concurrency:
 
 jobs:
   linux:
-    # Pinned to 24.04 (GNU coreutils) instead of ubuntu-latest on this job:
-    # ubuntu-latest resolves to Ubuntu 26.04, the failing linux image. The
-    # uutils coreutils provider switch began upstream at 25.10 (/bin/rm ->
-    # gnurm). TestSymlinkBypass / TestResolveBinaryBase / TestClassifyRisk/
-    # rm_with_mkfs_prefix assume GNU coreutils. P0-T1.6B deviation from T1.3:
-    # unpin only when the resolveBinaryBase provider-prefix fix (gate hardening
-    # PR, P1) has landed AND TestResolveBinaryBase + TestSymlinkBypass pass on
-    # 26.04. Rebase warning: keep ubuntu-24.04; restoring ubuntu-latest
-    # re-reddens linux.
-    runs-on: ubuntu-24.04
+    # ubuntu-latest resolves to Ubuntu 26.04, whose uutils coreutils provider
+    # switch (upstream since 25.10: /bin/rm -> gnurm) broke the GNU-coreutils
+    # assumptions in TestSymlinkBypass / TestResolveBinaryBase / TestClassifyRisk.
+    # Pinned to ubuntu-24.04 while that was red; unpinned once the
+    # resolveBinaryBase provider-prefix fix landed and those tests passed on
+    # the 26.04 image. Rebase warning: if this job re-reddens on an image bump,
+    # re-pin to ubuntu-24.04 and record the failing assertion.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
