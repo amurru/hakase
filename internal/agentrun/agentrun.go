@@ -65,6 +65,10 @@ type Driver struct {
 	// Transport labels the surface runs come in on ("web", "telegram") for
 	// the tracing run span; empty omits the attribute.
 	Transport string
+	// MaxLLMCalls bounds the model calls one turn may make (ADK RunConfig
+	// MaxLLMCalls): a runaway tool-call loop ends with an error instead of
+	// spending without limit. 0 keeps the ADK default (500), -1 disables.
+	MaxLLMCalls int
 }
 
 // New creates a Driver.
@@ -309,7 +313,7 @@ outer:
 		// only when the pass dispatched no native function call.
 		passMark := contentBuf.Len()
 		sawFunctionCall := false
-		for ev, err := range d.Runner.Run(runCtx, hakaseagent.ResumeUserID, taskID, msg, adkagent.RunConfig{}) {
+		for ev, err := range d.Runner.Run(runCtx, hakaseagent.ResumeUserID, taskID, msg, adkagent.RunConfig{MaxLLMCalls: d.MaxLLMCalls}) {
 			if err != nil {
 				// Malformed tool-call JSON: re-enter the runner with a
 				// corrective user message instead of aborting the run. This

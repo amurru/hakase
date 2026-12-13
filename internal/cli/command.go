@@ -114,8 +114,8 @@ func printUsage() {
 
 // unregisteredExternal returns a fallback handler for commands whose real
 // implementation is wired by package main via RegisterCommand (web, serve,
-// tui). It only runs when the dispatcher is used without that wiring, e.g.
-// in tests that call Dispatch directly. Exit code 1 = runtime failure
+// tui, run). It only runs when the dispatcher is used without that wiring,
+// e.g. in tests that call Dispatch directly. Exit code 1 = runtime failure
 // (command unavailable in this context).
 func unregisteredExternal(name string) func(args []string) int {
 	return func(args []string) int {
@@ -137,8 +137,8 @@ func runTUIPlaceholder(args []string) int {
 }
 
 // init registers the command tree: the in-package commands with their real
-// handlers, plus web, serve and tui with fallback handlers that package main
-// replaces at startup with the real implementations.
+// handlers, plus web, serve, tui and run with fallback handlers that package
+// main replaces at startup with the real implementations.
 func init() {
 	registerCommand(Command{
 		Name:        "init",
@@ -244,5 +244,10 @@ func init() {
 		Name:        "tui",
 		Description: "launch the interactive terminal UI",
 		Handler:     runTUIPlaceholder,
+	})
+	registerCommand(Command{
+		Name:        "run",
+		Description: "run a single prompt non-interactively",
+		Handler:     unregisteredExternal("run"),
 	})
 }
