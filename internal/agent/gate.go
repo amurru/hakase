@@ -5863,8 +5863,12 @@ const envSplitUnknown = "__env_split_unknown__"
 // splice, so expansion runs to a fixpoint (capped at 32 passes so
 // adversarial nesting cannot blow up the scan; the payload shrinks each
 // pass, so depth-9 reviewer PoCs still expand fully and hard-deny).
-// A residual -S after the budget, or any unparseable value, fails closed
-// to the unknown sentinel (bad=true): callers Ask, never Allow.
+// A -S EMITTED by a splice is itself live: its operand is a split string
+// that re-enters the option stream, so the fixpoint does not settle on a
+// utility while one remains before it (`env -S '-S rm echo tmp'` runs rm,
+// not echo). A residual -S after the budget, or any unparseable value,
+// fails closed to the unknown sentinel (bad=true): callers Ask, never
+// Allow.
 //
 // Cross-layer contract: the gate splice is an over-approximation kept
 // inline in the option stream (the env layers are preserved for the
@@ -5992,6 +5996,13 @@ func tokensEqual(a, b []string) bool {
 // emitted, every remaining ORIGINAL token is its operand and must be kept
 // verbatim, never rescanned as an env option (LOW: `env -S 'printf %s' -u`
 // runs `printf %s -u`, the "-u" is printf's operand).
+//
+// The result is provisional while a live -S precedes it: an emitted -S's
+// operand re-enters the option stream, so this walk's skip of that operand
+// can hide a later value-taker (env -S '-S -u -S rm': the first -S emits
+// -u, which consumes the second -S). envSplitEmitted therefore keeps the
+// fixpoint running until no live split-string is left before the utility,
+// and only then trusts this index.
 func envSplitUtilityIndex(toks []string) int {
 	skipNext := false
 	for j, t := range toks {
@@ -6103,12 +6114,21 @@ func envSplitPendingOperand(emitted []string) (pending, terminator bool) {
 // otherwise an emitted trailing value-taking option owns the next original
 // token, which is appended verbatim and skipped. It returns the expanded
 // stream, the advanced index, whether this pass is done, whether the stream
-// is unparseable, and whether the fixpoint may stop (the utility was reached;
-// a nested env utility is the exception because its own -S options still
-// belong to the next env layer).
+// is unparseable, and whether the fixpoint may stop (the utility was reached
+// with no live emitted split-string before it; a nested env utility is the
+// exception because its own -S options still belong to the next env layer).
 func envSplitEmitted(expanded, toks, rest []string, i int) (out []string, next int, done, bad, settled bool) {
 	if u := envSplitUtilityIndex(toks); u >= 0 {
-		return append(expanded, rest[i+1:]...), i, true, false, !envSplitUtilityIsEnv(toks[u])
+		// A -S/--split-string EMITTED by the splice is itself live: its
+		// operand re-enters the option stream instead of being a plain
+		// operand, so the utility index is provisional while one sits
+		// before it. Settling here would strand that residual -S and
+		// fail closed to the unknown sentinel even though the utility
+		// is reachable (`env -S '-S rm echo tmp'` runs rm). Keep the
+		// fixpoint going so the next pass splices it; once no live
+		// split-string precedes the utility the walk is exact.
+		settled := !envSplitUtilityIsEnv(toks[u]) && !containsEnvSplitString(toks[:u])
+		return append(expanded, rest[i+1:]...), i, true, false, settled
 	}
 	pending, terminator := envSplitPendingOperand(expanded)
 	if terminator {

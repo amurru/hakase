@@ -2645,6 +2645,57 @@ func TestEnvSplitSpliceEmittedValueTakerKeepsOperand(t *testing.T) {
 	}
 }
 
+// TestEnvSplitSpliceEmittedSplitStringReexpands pins #186: a -S EMITTED by a
+// splice is itself live, so its operand re-enters the option stream instead
+// of being a plain operand. `env -S '-S rm echo tmp'` runs rm (the inner -S
+// splits "rm", then getopt sees rm as the utility); treating the emitted -S
+// as value-taking picked echo and settled one pass early, leaving a residual
+// -S that failed closed to RiskUnknown (Ask). Both shapes must resolve the
+// utility to rm, and a dangerous payload behind them must reach the
+// hard-deny leg instead of the weaker unknown sentinel.
+func TestEnvSplitSpliceEmittedSplitStringReexpands(t *testing.T) {
+	cases := []struct {
+		name string
+		rest []string
+	}{
+		{name: "live emitted split-string", rest: ss("-S", "-S rm echo tmp")},
+		{name: "triple split-string", rest: ss("-S", "-S -u -S rm echo tmp")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, bad := expandEnvSplitString(tc.rest)
+			if bad {
+				t.Fatalf("expandEnvSplitString(%q) = unknown, want expansion", tc.rest)
+			}
+			eff, isEnv := unwrapEnvTrampoline(append(ss("env"), got...))
+			if !isEnv || len(eff) == 0 || eff[0] != "rm" {
+				t.Fatalf("unwrapEnvTrampoline(env %q) = %q, want rm as the utility", got, eff)
+			}
+			// gateAskSB asks above Medium risk: rm is High, so the
+			// strictest outcome available is Ask/High - never Allow,
+			// and never the RiskUnknown sentinel.
+			d := EvaluateCommand(gateAskSB(), "env", tc.rest)
+			if d.Action == ActionAllow {
+				t.Errorf("EvaluateCommand(env %q) = allow, want ask/deny (rm is the utility)", tc.rest)
+			}
+			if d.Action != ActionAsk || d.Risk != RiskHigh {
+				t.Errorf("EvaluateCommand(env %q) = %s/%s, want ask/high (%s)", tc.rest, d.Action, d.Risk, d.Reason)
+			}
+		})
+	}
+	// `rm -rf /` behind the same shapes is a hard deny: before the fix the
+	// residual -S downgraded it to Ask/RiskUnknown, a weaker outcome than
+	// the Deny the real utility deserves.
+	for _, rest := range [][]string{
+		ss("-S", "-S rm -rf /"),
+		ss("-S", "-S -u -S rm -rf /"),
+	} {
+		if d := EvaluateCommand(gateAskSB(), "env", rest); d.Action != ActionDeny {
+			t.Errorf("EvaluateCommand(env %q) = %s/%s, want deny (%s)", rest, d.Action, d.Risk, d.Reason)
+		}
+	}
+}
+
 // TestEnvSplitUtilityArgsNotEnvOptions pins the LOW: once a spliced
 // non-option, non-assignment word is the env utility, the remaining
 // ORIGINAL tokens are its operands, never env options. GNU env runs
