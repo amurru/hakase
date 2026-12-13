@@ -416,8 +416,13 @@ function isCompact(index: number): boolean {
   return Math.abs((cur.timestamp || 0) - (prev.timestamp || 0)) < COMPACT_GAP_MS
 }
 
+// Monotonic history-load id: a newer load (e.g. the reload after /compact)
+// must win over an older response that resolves later.
+let historySeq = 0
+
 // Load session history
 async function loadSessionHistory(sid: string) {
+  const seq = ++historySeq
   isLoadingHistory.value = true
   // A live usage event that lands while the history request is in flight is
   // fresher than any seed we could compute - capture the revision and skip
@@ -441,6 +446,9 @@ async function loadSessionHistory(sid: string) {
     }>(
       `/sessions/${sid}`,
     )
+    // A newer load superseded this response: drop it entirely so it cannot
+    // duplicate messages or overwrite the newer context estimate.
+    if (seq !== historySeq) return
     if (data.title) {
       appStore.setActiveSessionTitle(data.title)
     }
@@ -495,7 +503,7 @@ async function loadSessionHistory(sid: string) {
   } catch {
     // Session might not exist yet - that's fine
   } finally {
-    isLoadingHistory.value = false
+    if (seq === historySeq) isLoadingHistory.value = false
   }
 }
 

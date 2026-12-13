@@ -207,15 +207,15 @@ function hookTitle(h: HookSnapshot): string {
 
 watch(sessionId, load)
 
-onMounted(async () => {
+onMounted(() => {
   // Always unfiltered: the shared list may hold results of a Sessions-page
   // search, and the project-scope selector here must offer every session.
-  try {
-    await sessionStore.fetchSessions('')
-  } catch {
+  // Not awaited: the hook list is the page's purpose and must not wait on a
+  // slow or failing /sessions - the selector fills in when the fetch lands.
+  sessionStore.fetchSessions('').catch(() => {
     // sessions are optional context; the user layer still renders
-  }
-  await load()
+  })
+  load()
 })
 </script>
 

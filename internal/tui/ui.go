@@ -1332,6 +1332,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		firstResize := !m.ready
 
 		if !m.ready {
 			m.chatViewport = viewport.New(
@@ -1373,6 +1374,14 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Re-render chat viewport on resize
 		m.renderChatViewport()
+		// A resumed session loads before the first resize, when the viewport
+		// height is unknown and the offset is forced to zero - leaving the
+		// oldest turns on screen. Pin the view to the newest turn once the
+		// real dimensions exist; later resizes keep the reader's position.
+		if firstResize {
+			m.chatScrollOffset = m.maxChatScrollOffset()
+			m.renderChatViewport()
+		}
 		m.RefreshTaskBoard()
 
 	case agentTextMsg:
