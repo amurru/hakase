@@ -380,6 +380,38 @@ func TestAuditWindowsPosixRootedTokensNotTrusted(t *testing.T) {
 	}
 }
 
+// TestReadCappedAuditFileContracts pins the capped-read contract issue
+// #177 preserves: a regular file is read whole up to the cap, exactly cap
+// bytes pass, one byte past the cap reports tooLarge (the +1 probe byte),
+// and a missing/unreadable path returns err so the caller stays green (git
+// itself errors on an unreadable repo).
+func TestReadCappedAuditFileContracts(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "config")
+	mustWriteFile(t, regular, "hello")
+
+	data, tooLarge, err := readCappedAuditFile(regular, 64)
+	if err != nil || tooLarge || string(data) != "hello" {
+		t.Fatalf("regular read = (%q, tooLarge %v, %v), want (hello, false, nil)", data, tooLarge, err)
+	}
+
+	exact := filepath.Join(dir, "exact")
+	mustWriteFile(t, exact, strings.Repeat("x", 64))
+	if data, tooLarge, err := readCappedAuditFile(exact, 64); err != nil || tooLarge || len(data) != 64 {
+		t.Fatalf("exact-cap read = (len %d, tooLarge %v, %v), want (64, false, nil)", len(data), tooLarge, err)
+	}
+
+	over := filepath.Join(dir, "over")
+	mustWriteFile(t, over, strings.Repeat("x", 65))
+	if _, tooLarge, err := readCappedAuditFile(over, 64); err != nil || !tooLarge {
+		t.Fatalf("oversize read = (tooLarge %v, %v), want (true, nil)", tooLarge, err)
+	}
+
+	if _, tooLarge, err := readCappedAuditFile(filepath.Join(dir, "missing"), 64); err == nil || tooLarge {
+		t.Fatalf("missing read = (tooLarge %v, %v), want (false, error)", tooLarge, err)
+	}
+}
+
 // TestGitWorkdirConfigAskReasonLinkedWorktree builds the faithful
 // linked-worktree layout git worktree add creates: the worktree .git file
 // points at <main>/.git/worktrees/<name>, which holds a commondir file
