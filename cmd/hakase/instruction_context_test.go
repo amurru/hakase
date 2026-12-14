@@ -10,11 +10,13 @@ import (
 	"amurru/hakase/internal/knowledge"
 	"amurru/hakase/internal/session"
 	"amurru/hakase/internal/skill"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -162,6 +164,30 @@ func TestInstructionFilesRemoteURL(t *testing.T) {
 	}
 	if !strings.Contains(files[0].Content, "remote rules") {
 		t.Errorf("expected fetched content, got %q", files[0].Content)
+	}
+}
+
+// TestInstructionFilesCanceledContextSkipsFetch pins the context-aware
+// discovery: once the caller's context is done, no further file (remote or
+// local) is fetched, so a run deadline bounds bootstrap instead of one fetch
+// timeout per URL.
+func TestInstructionFilesCanceledContextSkipsFetch(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte("# remote rules"))
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cfg := &config.Config{InstructionFiles: []string{srv.URL, srv.URL + "/second"}}
+	files := hctx.DiscoveredInstructionFilesContext(ctx, t.TempDir(), cfg, nil)
+	if len(files) != 0 {
+		t.Fatalf("canceled context still returned %d files", len(files))
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("canceled context still fetched %d remote file(s)", got)
 	}
 }
 

@@ -191,7 +191,9 @@ func LoadSandboxConfig(s *SandboxJSON) *SandboxConfig {
 	// platform (issue #14) and must fail loudly via ValidateSandboxConfig /
 	// buildExecCommand instead of silently becoming paths.
 	if runtime.GOOS == "windows" && sb.Mode == SandboxModeBubblewrap {
-		fmt.Printf("hakase: sandbox mode %q is not supported on Windows; coercing to %q\n",
+		// stderr, not stdout: this runs during config load, and stdout is the
+		// machine-output channel for commands like `hakase run --output json`.
+		fmt.Fprintf(os.Stderr, "hakase: sandbox mode %q is not supported on Windows; coercing to %q\n",
 			sb.Mode, SandboxModePaths)
 		sb.Mode = SandboxModePaths
 	}

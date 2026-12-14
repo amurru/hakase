@@ -22,6 +22,7 @@ import (
 	"amurru/hakase/internal/config"
 	"amurru/hakase/internal/interfaces"
 	"amurru/hakase/internal/session"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -122,15 +123,23 @@ func findProjectRoot(cwd string) string {
 // discovery; they are skipped with a logged warning (or blocked with a
 // placeholder). cfg may be nil (config extras skipped).
 func DiscoveredInstructionFiles(cwd string, cfg *config.Config, log interfaces.LogFunc) []InstructionFile {
+	return DiscoveredInstructionFilesContext(context.Background(), cwd, cfg, log)
+}
+
+// DiscoveredInstructionFilesContext is DiscoveredInstructionFiles bound to
+// ctx: once it is canceled or its deadline expires, the remaining files are
+// skipped (including across several remote URLs), so a caller's run deadline
+// bounds startup discovery instead of one fetch timeout per URL.
+func DiscoveredInstructionFilesContext(ctx context.Context, cwd string, cfg *config.Config, log interfaces.LogFunc) []InstructionFile {
 	var out []InstructionFile
 	seen := make(map[string]bool)
 
 	add := func(p string, remote bool) {
-		if p == "" || seen[p] {
+		if p == "" || seen[p] || ctx.Err() != nil {
 			return
 		}
 		seen[p] = true
-		content := readContextFile(p, remote, log)
+		content := readContextFile(ctx, p, remote, log)
 		if content == "" {
 			return
 		}
@@ -217,13 +226,20 @@ func expandContextPath(raw, root string) string {
 }
 
 // readContextFile reads a local file or fetches a remote URL. Local files
-// are read directly; remote URLs use a short timeout with a hard byte cap.
-// Any failure returns "" after logging a warning - context loading must
-// never fail agent startup.
-func readContextFile(p string, remote bool, log interfaces.LogFunc) string {
+// are read directly; remote URLs are bound to ctx and use a short timeout
+// with a hard byte cap. Any failure returns "" after logging a warning -
+// context loading must never fail agent startup.
+func readContextFile(ctx context.Context, p string, remote bool, log interfaces.LogFunc) string {
 	if remote {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p, nil)
+		if err != nil {
+			if log != nil {
+				log(fmt.Sprintf("[context] invalid instruction URL %q: %v", p, err))
+			}
+			return ""
+		}
 		client := &http.Client{Timeout: contextFetchTimeout}
-		resp, err := client.Get(p)
+		resp, err := client.Do(req)
 		if err != nil {
 			if log != nil {
 				log(fmt.Sprintf("[context] failed to fetch instruction URL %q: %v", p, err))

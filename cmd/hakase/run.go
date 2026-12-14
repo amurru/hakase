@@ -350,8 +350,11 @@ func runPrompt(opts runOptions, prompt string) int {
 	setupMedia(cfg, deps, interfaces.LogFunc(logFn))
 
 	// Non-interactive gates: policy answers every ask, so a gate can never
-	// block on a human that is not attached to this process.
-	gates := newRunGates(opts.approval, cfg)
+	// block on a human that is not attached to this process. The CLI policy is
+	// resolved into cfg before the stack is built because ApproveExec reads
+	// it before the gate.
+	approvalCfg := applyRunApproval(opts, cfg)
+	gates := newRunGates(approvalCfg, cfg)
 	runtime := &agent.Runtime{}
 	runtime.SetApprovalGate(gates)
 	runtime.SetClarifyGate(gates)
@@ -382,7 +385,11 @@ func runPrompt(opts runOptions, prompt string) int {
 
 	// Feed model capabilities to the HistoryBuilder for budget math and to
 	// the vision package for main-model vision detection (mirrors web.go).
+	// The accessor reads through the history builder's mutex, so the fetch
+	// goroutine only calls SetModelInfo: swapping the global function while a
+	// model request reads it would be a data race.
 	if deps.HistoryBuilder != nil {
+		vision.CurrentModelInfo = deps.HistoryBuilder.ModelInfo
 		go func() {
 			info, err := agent.FetchModelInfo(ctx, cfg)
 			if err != nil {
@@ -390,7 +397,6 @@ func runPrompt(opts runOptions, prompt string) int {
 				return
 			}
 			deps.HistoryBuilder.SetModelInfo(info)
-			vision.CurrentModelInfo = func() *interfaces.ModelInfo { return info }
 		}()
 	}
 
@@ -400,6 +406,12 @@ func runPrompt(opts runOptions, prompt string) int {
 	sink := newRunSink(opts.output, os.Stdout, os.Stderr)
 	res := runOneTurn(ctx, driver, sessionID, prompt, sink)
 	if err := emitRunOutput(opts.output, os.Stdout, os.Stderr, res); err != nil {
+		fmt.Fprintf(os.Stderr, "hakase run: writing output: %v\n", err)
+		return 1
+	}
+	// A streamed event that failed to write means the consumer did not get
+	// the full output, even when the final line made it: still a failure.
+	if err := sink.outputError(); err != nil {
 		fmt.Fprintf(os.Stderr, "hakase run: writing output: %v\n", err)
 		return 1
 	}
@@ -512,6 +524,18 @@ func runApprovalConfig(mode string, cfg *config.Config) interfaces.ApprovalConfi
 	return interfaces.ApprovalConfig{Mode: effective, ExpirySeconds: cfg.Approval.ExpirySeconds}
 }
 
+// applyRunApproval resolves the CLI policy into cfg before the agent stack is
+// built. ApproveExec reads cfg.Approval.Mode (copied into Deps.ApprovalCfg by
+// SetupRunner) before it consults the gate, so a config-file "allow" would
+// otherwise auto-approve past a CLI --approval deny, and a config-file "deny"
+// would override --approval allow. The flag always wins for this run;
+// unknown-risk and Flow Guard asks stay fail-closed inside ApproveExec.
+func applyRunApproval(opts runOptions, cfg *config.Config) interfaces.ApprovalConfig {
+	approval := runApprovalConfig(opts.approval, cfg)
+	cfg.Approval.Mode = approval.Mode
+	return approval
+}
+
 // runGates implements interfaces.ApprovalGate and interfaces.ClarifyGate for
 // `hakase run`. A one-shot process has no human attached, so every ask that
 // needs a decision is answered by policy immediately: the pure allow/deny
@@ -524,10 +548,11 @@ type runGates struct {
 	clarify  interfaces.ClarifyConfig
 }
 
-// newRunGates builds the non-interactive gate pair for a run.
-func newRunGates(approvalMode string, cfg *config.Config) *runGates {
+// newRunGates builds the non-interactive gate pair for a run from the
+// resolved approval config (see applyRunApproval).
+func newRunGates(approval interfaces.ApprovalConfig, cfg *config.Config) *runGates {
 	return &runGates{
-		approval: runApprovalConfig(approvalMode, cfg),
+		approval: approval,
 		clarify:  interfaces.ClarifyConfig{ExpirySeconds: cfg.Clarify.ExpirySeconds},
 	}
 }
@@ -642,13 +667,16 @@ type runStreamEvent struct {
 	Result     *runResult      `json:"result,omitempty"`
 }
 
-// writeStreamEvent prints one NDJSON event line.
-func writeStreamEvent(w io.Writer, ev runStreamEvent) {
+// writeStreamEvent prints one NDJSON event line. The write error is returned
+// so a broken stdout (closed pipe, full disk) reaches the exit code instead of
+// silently truncating the event stream.
+func writeStreamEvent(w io.Writer, ev runStreamEvent) error {
 	b, err := json.Marshal(ev)
 	if err != nil {
-		return
+		return err
 	}
-	_, _ = fmt.Fprintln(w, string(b))
+	_, err = fmt.Fprintln(w, string(b))
+	return err
 }
 
 // runSink maps agentrun.EventSink onto the run command's output and
@@ -675,6 +703,7 @@ type runSink struct {
 	openCalls    map[string]int
 	errorLine    string
 	thinkingOpen bool
+	outputErr    error // first failed stdout write, surfaced as exit code 1
 }
 
 // newRunSink creates a sink for the given output format.
@@ -685,6 +714,22 @@ func newRunSink(format string, out, errOut io.Writer) *runSink {
 		errOut:    errOut,
 		openCalls: map[string]int{},
 	}
+}
+
+// emit writes one stream-json event and remembers the first write failure:
+// EventSink callbacks cannot return errors, so the failure is reported after
+// the run (outputError) and turns the exit code into 1.
+func (s *runSink) emit(ev runStreamEvent) {
+	if err := writeStreamEvent(s.out, ev); err != nil && s.outputErr == nil {
+		s.outputErr = err
+	}
+}
+
+// outputError returns the first failed stdout write, if any.
+func (s *runSink) outputError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.outputErr
 }
 
 // OnStream reports a text delta: content for the answer, thinking for
@@ -702,14 +747,16 @@ func (s *runSink) OnStream(_, content, thinking string) {
 	case runOutputText:
 		if content != "" {
 			s.breakThinking()
-			_, _ = fmt.Fprint(s.out, content)
+			if _, err := fmt.Fprint(s.out, content); err != nil && s.outputErr == nil {
+				s.outputErr = err
+			}
 		}
 	case runOutputStreamJSON:
 		if content != "" {
-			writeStreamEvent(s.out, runStreamEvent{Type: "stream", SessionID: s.sessionID, Content: content})
+			s.emit(runStreamEvent{Type: "stream", SessionID: s.sessionID, Content: content})
 		}
 		if thinking != "" {
-			writeStreamEvent(s.out, runStreamEvent{Type: "thinking", SessionID: s.sessionID, Content: thinking})
+			s.emit(runStreamEvent{Type: "thinking", SessionID: s.sessionID, Content: thinking})
 		}
 	}
 }
@@ -745,21 +792,26 @@ func (s *runSink) OnLog(_, line string) {
 		s.errorLine = strings.TrimSpace(strings.TrimPrefix(line, runErrorPrefix))
 	}
 	if s.format == runOutputStreamJSON {
-		writeStreamEvent(s.out, runStreamEvent{Type: "log", SessionID: s.sessionID, Line: line})
+		s.emit(runStreamEvent{Type: "log", SessionID: s.sessionID, Line: line})
 		return
 	}
 	s.breakThinking()
 	_, _ = fmt.Fprintln(s.errOut, line)
 }
 
-// OnUsage records the latest token usage and forwards it to stream-json.
+// OnUsage aggregates token usage and cost across the turn's model calls.
+// The driver reports each response separately (per-call totals, not a running
+// total), so summing is what makes the final result the turn's spend; the
+// budget fill is a percentage and only the latest value is meaningful.
 func (s *runSink) OnUsage(_ string, tokens, cached, _ int, costUSD float64, budgetPct int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.usage = runUsage{Tokens: tokens, Cached: cached, BudgetPct: budgetPct}
-	s.costUSD = costUSD
+	s.usage.Tokens += tokens
+	s.usage.Cached += cached
+	s.usage.BudgetPct = budgetPct
+	s.costUSD += costUSD
 	if s.format == runOutputStreamJSON {
-		writeStreamEvent(s.out, runStreamEvent{
+		s.emit(runStreamEvent{
 			Type: "usage", SessionID: s.sessionID, Tokens: tokens, Cached: cached,
 			CostUSD: costUSD, BudgetPct: budgetPct,
 		})
@@ -772,13 +824,14 @@ func (s *runSink) OnDone(_ string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.format == runOutputStreamJSON {
-		writeStreamEvent(s.out, runStreamEvent{Type: "done", SessionID: s.sessionID})
+		s.emit(runStreamEvent{Type: "done", SessionID: s.sessionID})
 	}
 }
 
-// OnGraphEvent records tool calls for the result object and forwards them to
-// stream-json. Agent lifecycle and transfer events are not part of the CLI
-// output contract and are dropped.
+// OnGraphEvent records tool calls and the root run's terminal status for the
+// result object, and forwards tool events to stream-json. Other agent
+// lifecycle and transfer events are not part of the CLI output contract and
+// are dropped.
 func (s *runSink) OnGraphEvent(_ string, ev interfaces.GraphEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -787,7 +840,7 @@ func (s *runSink) OnGraphEvent(_ string, ev interfaces.GraphEvent) {
 		s.openCalls[ev.CallID] = len(s.tools)
 		s.tools = append(s.tools, runToolCall{Name: ev.Tool, Args: ev.Args})
 		if s.format == runOutputStreamJSON {
-			writeStreamEvent(s.out, runStreamEvent{
+			s.emit(runStreamEvent{
 				Type: "tool_call", SessionID: s.sessionID, Tool: ev.Tool, CallID: ev.CallID, Args: ev.Args,
 			})
 		}
@@ -805,10 +858,19 @@ func (s *runSink) OnGraphEvent(_ string, ev interfaces.GraphEvent) {
 		s.tools[idx].DurationMs = ev.DurationMs
 		if s.format == runOutputStreamJSON {
 			ok := ev.OK
-			writeStreamEvent(s.out, runStreamEvent{
+			s.emit(runStreamEvent{
 				Type: "tool_result", SessionID: s.sessionID, Tool: ev.Tool, CallID: ev.CallID,
 				OK: &ok, Error: ev.Error, DurationMs: ev.DurationMs,
 			})
+		}
+	case interfaces.GraphAgentEnd:
+		// The root run's terminal event carries failures that never surface
+		// as an "Error: " log line - a FinOps budget block logs
+		// "budget block: ..." and ends the root as failed. Only root nodes
+		// (no parent) count: a delegated child agent failing or a failed
+		// tool call must not fail the whole prompt.
+		if ev.ParentID == "" && ev.Status == interfaces.GraphStatusFailed && ev.Error != "" && s.errorLine == "" {
+			s.errorLine = ev.Error
 		}
 	}
 }
@@ -860,8 +922,7 @@ func emitRunOutput(format string, out, errOut io.Writer, res runResult) error {
 		_, err = fmt.Fprintln(out, string(b))
 		return err
 	case runOutputStreamJSON:
-		writeStreamEvent(out, runStreamEvent{Type: "result", SessionID: res.SessionID, Result: &res})
-		return nil
+		return writeStreamEvent(out, runStreamEvent{Type: "result", SessionID: res.SessionID, Result: &res})
 	default:
 		if res.Reply != "" && !strings.HasSuffix(res.Reply, "\n") {
 			if _, err := fmt.Fprintln(out); err != nil {

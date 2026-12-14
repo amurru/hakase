@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,7 +301,7 @@ func TestRunGatesNeverBlock(t *testing.T) {
 	cfg := &config.Config{}
 	for _, mode := range []string{runApprovalDeny, runApprovalAllow, runApprovalAskFail} {
 		t.Run(mode, func(t *testing.T) {
-			g := newRunGates(mode, cfg)
+			g := newRunGates(runApprovalConfig(mode, cfg), cfg)
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
@@ -318,13 +320,14 @@ func TestRunGatesNeverBlock(t *testing.T) {
 }
 
 func TestRunGatesPolicyAnswers(t *testing.T) {
-	g := newRunGates(runApprovalDeny, &config.Config{})
+	g := newRunGates(runApprovalConfig(runApprovalDeny, &config.Config{}), &config.Config{})
 	if ok, err := g.AskApproval(context.Background(), interfaces.ApprovalRequest{Tool: "system_exec"}); ok || err != nil {
 		t.Fatalf("deny mode = (%v, %v), want (false, nil)", ok, err)
 	}
 
 	for _, mode := range []string{runApprovalAllow, runApprovalAskFail} {
-		g := newRunGates(mode, &config.Config{})
+		cfg := &config.Config{}
+		g := newRunGates(runApprovalConfig(mode, cfg), cfg)
 		ok, err := g.AskApproval(context.Background(), interfaces.ApprovalRequest{Tool: "system_exec", Risk: "unknown"})
 		if ok {
 			t.Fatalf("%s mode approved a call the gate was asked about", mode)
@@ -351,6 +354,116 @@ func TestRunApprovalConfig(t *testing.T) {
 		if got.Mode != want || got.ExpirySeconds != 30 {
 			t.Fatalf("runApprovalConfig(%q) = %+v, want mode %q", flag, got, want)
 		}
+	}
+}
+
+// TestApplyRunApproval pins the security-relevant precedence: the CLI flag
+// wins over the config file in both directions, because ApproveExec reads
+// cfg.Approval.Mode before it consults the gate.
+func TestApplyRunApproval(t *testing.T) {
+	cases := []struct {
+		configMode string
+		flag       string
+		want       string
+	}{
+		{"allow", runApprovalDeny, "deny"},
+		{"deny", runApprovalAllow, "allow"},
+		{"allow", runApprovalAskFail, "interactive"},
+		{"deny", runApprovalDeny, "deny"},
+		{"", runApprovalAllow, "allow"},
+	}
+	for _, tc := range cases {
+		cfg := &config.Config{}
+		cfg.Approval.Mode = tc.configMode
+		got := applyRunApproval(runOptions{approval: tc.flag}, cfg)
+		if got.Mode != tc.want {
+			t.Fatalf("config %q flag %q: gate mode %q, want %q", tc.configMode, tc.flag, got.Mode, tc.want)
+		}
+		if cfg.Approval.Mode != tc.want {
+			t.Fatalf("config %q flag %q: cfg.Approval.Mode = %q, want %q (the flag must win)", tc.configMode, tc.flag, cfg.Approval.Mode, tc.want)
+		}
+	}
+}
+
+// failingWriter fails every write, like stdout redirected to /dev/full.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// TestRunStreamWriteFailure pins finding 5: a failed stream-json write is
+// retained by the sink and the final emission reports its write error, so the
+// command cannot exit 0 without delivering its output.
+func TestRunStreamWriteFailure(t *testing.T) {
+	sink := newRunSink(runOutputStreamJSON, failingWriter{}, &bytes.Buffer{})
+	res := runOneTurn(context.Background(), fakeTurner{fn: scriptedTurn}, "sess-1", "prompt", sink)
+	if err := sink.outputError(); err == nil {
+		t.Fatal("stream write failure not recorded by the sink")
+	}
+	if err := emitRunOutput(runOutputStreamJSON, failingWriter{}, &bytes.Buffer{}, res); err == nil {
+		t.Fatal("emitRunOutput with a failing writer = nil error")
+	}
+}
+
+// TestRunUsageAggregatesCalls pins finding 6: the driver reports usage per
+// model call, so the result sums tokens, cached tokens and cost instead of
+// keeping the last call's numbers.
+func TestRunUsageAggregatesCalls(t *testing.T) {
+	res, _, _ := runScripted(t, runOutputJSON, context.Background(), func(_ context.Context, sessionID string, sink agentrun.EventSink) {
+		sink.OnUsage(sessionID, 100, 10, 0, 0.01, 5)
+		sink.OnUsage(sessionID, 200, 20, 0, 0.02, 7)
+		sink.OnDone(sessionID)
+	})
+	if res.Usage.Tokens != 300 || res.Usage.Cached != 30 || res.Usage.BudgetPct != 7 {
+		t.Fatalf("usage = %+v, want the calls summed (tokens 300, cached 30, latest budget 7)", res.Usage)
+	}
+	if math.Abs(res.CostUSD-0.03) > 1e-9 {
+		t.Fatalf("cost = %v, want 0.03", res.CostUSD)
+	}
+}
+
+// TestRunRootAgentFailureSetsError pins finding 7: the root run's failed
+// agent_end (a FinOps budget block logs "budget block: ..." and never an
+// "Error: " line) must drive stop_reason error and exit 1, while a failed
+// tool call or child agent must not.
+func TestRunRootAgentFailureSetsError(t *testing.T) {
+	res, _, _ := runScripted(t, runOutputJSON, context.Background(), func(_ context.Context, sessionID string, sink agentrun.EventSink) {
+		// A failed tool call is part of a successful turn.
+		sink.OnGraphEvent(sessionID, interfaces.GraphEvent{
+			Type: interfaces.GraphToolEnd, CallID: "c1", Tool: "system_exec", OK: false, Error: "denied",
+		})
+		// A failed delegated child is not the root run.
+		sink.OnGraphEvent(sessionID, interfaces.GraphEvent{
+			Type: interfaces.GraphAgentEnd, NodeID: "transfer:general_purpose:1", ParentID: "root",
+			Status: interfaces.GraphStatusFailed, Error: "child failed",
+		})
+		// The root run failed (budget block path).
+		sink.OnGraphEvent(sessionID, interfaces.GraphEvent{
+			Type: interfaces.GraphAgentEnd, NodeID: "root", Status: interfaces.GraphStatusFailed,
+			Error: "budget block: daily cap reached",
+		})
+		sink.OnDone(sessionID)
+	})
+	if res.StopReason != runStopError || res.exitCode() != 1 {
+		t.Fatalf("result = %+v, want stop_reason error and exit 1", res)
+	}
+	if !strings.Contains(res.Error, "budget block") {
+		t.Fatalf("error = %q, want the root failure", res.Error)
+	}
+
+	// Control: the same non-root failures without a root failure stay a success.
+	res, _, _ = runScripted(t, runOutputJSON, context.Background(), func(_ context.Context, sessionID string, sink agentrun.EventSink) {
+		sink.OnGraphEvent(sessionID, interfaces.GraphEvent{
+			Type: interfaces.GraphToolEnd, CallID: "c1", Tool: "system_exec", OK: false, Error: "denied",
+		})
+		sink.OnGraphEvent(sessionID, interfaces.GraphEvent{
+			Type: interfaces.GraphAgentEnd, NodeID: "transfer:general_purpose:1", ParentID: "root",
+			Status: interfaces.GraphStatusFailed, Error: "child failed",
+		})
+		sink.OnStream(sessionID, "done anyway", "")
+		sink.OnDone(sessionID)
+	})
+	if res.StopReason != runStopCompleted || res.exitCode() != 0 {
+		t.Fatalf("control result = %+v, want completed with exit 0", res)
 	}
 }
 
@@ -471,9 +584,9 @@ type echoOut struct {
 	Echo string `json:"echo"`
 }
 
-// newScriptedRunner builds a real ADK runner over the scripted model with one
+// newScriptedRunner builds a real ADK runner over the given model with one
 // function tool; execs counts tool executions.
-func newScriptedRunner(t *testing.T, m *scriptedModel, execs *atomic.Int64) *runner.Runner {
+func newScriptedRunner(t *testing.T, m model.LLM, execs *atomic.Int64) *runner.Runner {
 	t.Helper()
 	echo, err := functiontool.New(functiontool.Config{
 		Name:        "echo",
@@ -564,6 +677,77 @@ func TestRunTurnEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(sess.Messages[1].Content, "echoed: hi") {
 		t.Fatalf("persisted answer = %q", sess.Messages[1].Content)
+	}
+}
+
+// repairModel fails its first failCalls GenerateContent calls with a
+// malformed tool-call error (the shape the OpenAI adapter produces), then
+// answers with text. It pins the MaxLLMCalls accounting across repair
+// re-entries of the driver loop.
+type repairModel struct {
+	mu        sync.Mutex
+	calls     int
+	failCalls int
+}
+
+func (m *repairModel) Name() string { return "repair" }
+
+func (m *repairModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *repairModel) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	m.mu.Lock()
+	m.calls++
+	call := m.calls
+	m.mu.Unlock()
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if call <= m.failCalls {
+			yield(nil, errors.New("openai: parse function call args: unexpected end of JSON"))
+			return
+		}
+		yield(modelText("recovered"), nil)
+	}
+}
+
+// TestRunRepairSharesTurnBudget pins finding 8: the MaxLLMCalls budget spans
+// the logical turn, so repair re-entries cannot reset it.
+func TestRunRepairSharesTurnBudget(t *testing.T) {
+	run := func(t *testing.T, maxCalls, failCalls int) runResult {
+		t.Helper()
+		isolateHome(t)
+		var execs atomic.Int64
+		r := newScriptedRunner(t, &repairModel{failCalls: failCalls}, &execs)
+		store, err := hakasesession.NewSessionStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewSessionStore: %v", err)
+		}
+		svc, err := hakasesession.NewSessionService(store)
+		if err != nil {
+			t.Fatalf("NewSessionService: %v", err)
+		}
+		sessionID, err := prepareRunSession(svc, "", "repair")
+		if err != nil {
+			t.Fatalf("prepareRunSession: %v", err)
+		}
+		driver := agentrun.NewForTransport(r, svc, "cli")
+		driver.MaxLLMCalls = maxCalls
+		sink := newRunSink(runOutputJSON, &bytes.Buffer{}, &bytes.Buffer{})
+		return runOneTurn(context.Background(), driver, sessionID, "repair", sink)
+	}
+
+	// Two calls of budget: the first failed call leaves one, the second
+	// exhausts it, so the second repair is refused and the turn errors.
+	res := run(t, 2, 5)
+	if res.StopReason != runStopError {
+		t.Fatalf("stop reason = %q, want error when the turn budget is exhausted (result %+v)", res.StopReason, res)
+	}
+	if !strings.Contains(res.Error, "parse function call args") {
+		t.Fatalf("error = %q, want the provider parse error", res.Error)
+	}
+
+	// Ample budget: the repair still happens and the run recovers.
+	res = run(t, 10, 2)
+	if res.StopReason != runStopCompleted || res.Reply != "recovered" {
+		t.Fatalf("ample budget result = %+v, want the repaired answer", res)
 	}
 }
 
