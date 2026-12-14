@@ -3586,8 +3586,9 @@ func auditGitHooksDir(hooksDir string) string {
 // gitAuditCap bounds every on-disk read in the repository-config audit
 // (the .git gitdir pointer, the worktree commondir file, and the config
 // itself): at most cap+1 bytes are read, so an oversize file is reported
-// without loading it and a FIFO can never block the audit (non-regular
-// files are never opened).
+// without loading it. A FIFO can never block the audit: the open is
+// non-blocking and the descriptor is verified regular before any read
+// (issue #177, see readCappedAuditFile).
 const gitAuditCap = 64 * 1024
 
 // readCappedAuditFile reads at most limit+1 bytes from path for the
@@ -3598,12 +3599,22 @@ const gitAuditCap = 64 * 1024
 // past the limit also reports tooLarge. A missing/unreadable path
 // returns err and the caller stays green, matching git itself erroring
 // on an unreadable repo.
+//
+// Issue #177: the Lstat above is only a fast path. The open is
+// non-blocking and the returned descriptor - not the path - is fstat'ed
+// before any read, so a path swapped to a FIFO between the Lstat and the
+// open cannot block the audit: the open returns immediately and the
+// non-regular descriptor is rejected. The capped read then comes from
+// that verified descriptor, so there is no second path race. The
+// non-blocking mechanics are platform-specific (openAuditFile); Windows
+// keeps a documented residual risk.
 func readCappedAuditFile(path string, limit int) (data []byte, tooLarge bool, err error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return nil, false, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	follow := fi.Mode()&os.ModeSymlink != 0
+	if follow {
 		fi, err = os.Stat(path)
 		if err != nil {
 			return nil, false, err
@@ -3612,15 +3623,12 @@ func readCappedAuditFile(path string, limit int) (data []byte, tooLarge bool, er
 	if !fi.Mode().IsRegular() {
 		return nil, true, nil
 	}
-	// Residual race (no functional change): Lstat above and Open below are
-	// separate syscalls, so a path swapped to a FIFO between them would
-	// block Open. Go has no portable O_NONBLOCK-then-fstat open, and the
-	// audit only ever targets repository metadata paths the parent process
-	// controls; this stays a known DoS-on-race window (never a bypass)
-	// tracked as issue #177 rather than fixed here.
-	f, err := os.Open(path)
+	f, regular, err := openAuditFile(path, !follow)
 	if err != nil {
 		return nil, false, err
+	}
+	if !regular {
+		return nil, true, nil
 	}
 	defer func() { _ = f.Close() }()
 	data, err = io.ReadAll(io.LimitReader(f, int64(limit)+1))

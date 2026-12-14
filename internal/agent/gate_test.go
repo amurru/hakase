@@ -2645,6 +2645,97 @@ func TestEnvSplitSpliceEmittedValueTakerKeepsOperand(t *testing.T) {
 	}
 }
 
+// TestEnvSplitSpliceEmittedSplitStringReexpands pins #186: a -S EMITTED by a
+// splice is itself live, so its operand re-enters the option stream instead
+// of being a plain operand. `env -S '-S rm echo tmp'` runs rm (the inner -S
+// splits "rm", then getopt sees rm as the utility); treating the emitted -S
+// as value-taking picked echo and settled one pass early, leaving a residual
+// -S that failed closed to RiskUnknown (Ask). Both shapes must resolve the
+// utility to rm, and a dangerous payload behind them must reach the
+// hard-deny leg instead of the weaker unknown sentinel.
+func TestEnvSplitSpliceEmittedSplitStringReexpands(t *testing.T) {
+	cases := []struct {
+		name string
+		rest []string
+	}{
+		{name: "live emitted split-string", rest: ss("-S", "-S rm echo tmp")},
+		{name: "triple split-string", rest: ss("-S", "-S -u -S rm echo tmp")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, bad := expandEnvSplitString(tc.rest)
+			if bad {
+				t.Fatalf("expandEnvSplitString(%q) = unknown, want expansion", tc.rest)
+			}
+			eff, isEnv := unwrapEnvTrampoline(append(ss("env"), got...))
+			if !isEnv || len(eff) == 0 || eff[0] != "rm" {
+				t.Fatalf("unwrapEnvTrampoline(env %q) = %q, want rm as the utility", got, eff)
+			}
+			// gateAskSB asks above Medium risk: rm is High, so the
+			// strictest outcome available is Ask/High - never Allow,
+			// and never the RiskUnknown sentinel.
+			d := EvaluateCommand(gateAskSB(), "env", tc.rest)
+			if d.Action == ActionAllow {
+				t.Errorf("EvaluateCommand(env %q) = allow, want ask/deny (rm is the utility)", tc.rest)
+			}
+			if d.Action != ActionAsk || d.Risk != RiskHigh {
+				t.Errorf("EvaluateCommand(env %q) = %s/%s, want ask/high (%s)", tc.rest, d.Action, d.Risk, d.Reason)
+			}
+		})
+	}
+	// `rm -rf /` behind the same shapes is a hard deny: before the fix the
+	// residual -S downgraded it to Ask/RiskUnknown, a weaker outcome than
+	// the Deny the real utility deserves.
+	for _, rest := range [][]string{
+		ss("-S", "-S rm -rf /"),
+		ss("-S", "-S -u -S rm -rf /"),
+	} {
+		if d := EvaluateCommand(gateAskSB(), "env", rest); d.Action != ActionDeny {
+			t.Errorf("EvaluateCommand(env %q) = %s/%s, want deny (%s)", rest, d.Action, d.Risk, d.Reason)
+		}
+	}
+}
+
+// TestEnvSplitSpliceEmittedUtilityBoundary pins the #186 follow-up finding:
+// once a splice emits the utility, the original tokens after it are that
+// utility's operands and must be appended verbatim, even while the fixpoint
+// keeps expanding a live -S emitted before the utility. Otherwise the
+// re-expansion scans past the utility and rewrites its operands (the
+// finding's triple shape used to drop the literal -S and split
+// "hello world" into two words).
+func TestEnvSplitSpliceEmittedUtilityBoundary(t *testing.T) {
+	rest := ss("-S", "-S -u -S printf %s", "-S", "hello world")
+	got, bad := expandEnvSplitString(rest)
+	if bad {
+		t.Fatalf("expandEnvSplitString(%q) = unknown, want expansion", rest)
+	}
+	want := ss("-u", "-S", "printf", "%s", "-S", "hello world")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(%q) = %q, want %q (operands verbatim)", rest, got, want)
+	}
+	eff, isEnv := unwrapEnvTrampoline(append(ss("env"), rest...))
+	if !isEnv || !reflect.DeepEqual(eff, ss("printf", "%s", "-S", "hello world")) {
+		t.Errorf("unwrapEnvTrampoline(env %q) = %q, want [printf %%s -S hello world]", rest, eff)
+	}
+
+	// A literal -S operand of the real utility must survive re-expansion
+	// even when the provisional utility index sits past it.
+	rest = ss("-S", "-S -i x -S y")
+	got, bad = expandEnvSplitString(rest)
+	if bad {
+		t.Fatalf("expandEnvSplitString(%q) = unknown, want expansion", rest)
+	}
+	if want := ss("-i", "x", "-S", "y"); !reflect.DeepEqual(got, want) {
+		t.Errorf("expandEnvSplitString(%q) = %q, want %q", rest, got, want)
+	}
+
+	// Raw streams keep the deliberate any-position over-approximation:
+	// no splice emitted the utility here, so the trailing -S still splices.
+	if got, bad := expandEnvSplitString(ss("ls", "-S", "foo")); bad || !reflect.DeepEqual(got, ss("ls", "foo")) {
+		t.Errorf("expandEnvSplitString(ls -S foo) = %q bad=%v, want [ls foo]", got, bad)
+	}
+}
+
 // TestEnvSplitUtilityArgsNotEnvOptions pins the LOW: once a spliced
 // non-option, non-assignment word is the env utility, the remaining
 // ORIGINAL tokens are its operands, never env options. GNU env runs
