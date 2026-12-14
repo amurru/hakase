@@ -55,5 +55,9 @@ func openAuditFile(path string, noFollow bool) (*os.File, bool, error) {
 		_ = syscall.Close(fd)
 		return nil, false, &os.PathError{Op: "setnonblock", Path: path, Err: err}
 	}
-	return os.NewFile(uintptr(fd), path), true, nil
+	// The fd is already opened and fstat'ed regular; the name is
+	// display-only, so do not feed the untrusted path into a path sink
+	// (CodeQL go/path-injection on os.NewFile). Error wrappers above
+	// already carry the real path.
+	return os.NewFile(uintptr(fd), "git-audit"), true, nil
 }
