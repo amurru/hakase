@@ -281,11 +281,12 @@ Budgets enforce at the turn boundary over rolling windows (24h/7d/30d/session-li
 
 ## CLI Reference
 
-Running with no subcommand launches the TUI; `web`/`serve` start the HTTP server. Other subcommands are file-only (no model needed unless noted):
+Running with no subcommand launches the TUI; `web`/`serve` start the HTTP server; `run` executes a single prompt non-interactively. Other subcommands are file-only (no model needed unless noted):
 
 | Command | Action |
 | ------- | ------ |
 | `init` | Create a config and set up hakase for first use (interactive wizard) |
+| `run` | Run one prompt non-interactively (`hakase run [flags] <prompt>` or `-` for stdin; `--output text\|json\|stream-json`, `--session`, `--project`, `--model`, `--provider`, `--approval deny\|allow\|ask-fail`, `--cwd`, `--timeout`, `--max-turns`) |
 | `doctor` | Preflight diagnostics (`--format table\|json`, `--skip-net`) for toolchain, config, provider, MCP, credentials |
 | `skill` | Manage markdown skills (`create`, `list`, `validate`, `evolve`) |
 | `task` | Manage the task board (`create`, `list`, `get`, `update`, `complete`, ...) |

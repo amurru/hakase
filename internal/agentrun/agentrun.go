@@ -65,6 +65,10 @@ type Driver struct {
 	// Transport labels the surface runs come in on ("web", "telegram") for
 	// the tracing run span; empty omits the attribute.
 	Transport string
+	// MaxLLMCalls bounds the model calls one turn may make (ADK RunConfig
+	// MaxLLMCalls): a runaway tool-call loop ends with an error instead of
+	// spending without limit. 0 keeps the ADK default (500), -1 disables.
+	MaxLLMCalls int
 }
 
 // New creates a Driver.
@@ -301,6 +305,12 @@ func (d *Driver) RunTurn(ctx context.Context, sessionID string, content *genai.C
 		}
 	}()
 
+	// llmBudget is the remaining model-call budget of the logical turn. ADK's
+	// MaxLLMCalls is per invocation, and a repair re-enters the runner: reusing
+	// the full limit would let repair rounds spend a multiple of it. Only an
+	// explicit positive limit is tracked; 0 keeps the ADK default and -1
+	// disables the limit.
+	llmBudget := d.MaxLLMCalls
 outer:
 	for attempt := 0; ; attempt++ {
 		var parseErr error
@@ -309,14 +319,16 @@ outer:
 		// only when the pass dispatched no native function call.
 		passMark := contentBuf.Len()
 		sawFunctionCall := false
-		for ev, err := range d.Runner.Run(runCtx, hakaseagent.ResumeUserID, taskID, msg, adkagent.RunConfig{}) {
+		passCalls := 0
+		for ev, err := range d.Runner.Run(runCtx, hakaseagent.ResumeUserID, taskID, msg, adkagent.RunConfig{MaxLLMCalls: llmBudget}) {
 			if err != nil {
 				// Malformed tool-call JSON: re-enter the runner with a
 				// corrective user message instead of aborting the run. This
 				// mirrors internal/tui/ui.go:runAgentTask and
 				// internal/agent/delegate.go so every transport survives the
-				// same provider hiccup.
-				if hakaseagent.IsToolCallJSONErr(err) && attempt < hakaseagent.MaxToolCallRepairAttempts {
+				// same provider hiccup. The budget check happens after the
+				// pass (it needs this pass's call count).
+				if hakaseagent.IsToolCallJSONErr(err) {
 					parseErr = err
 					break
 				}
@@ -328,6 +340,9 @@ outer:
 			}
 			if ev == nil {
 				continue
+			}
+			if isModelCallEvent(ev) {
+				passCalls++
 			}
 			graph.observeEvent(ev)
 			// Send usage update. The full record is kept (FO-001): cached,
@@ -371,15 +386,36 @@ outer:
 			}
 		}
 		if parseErr != nil {
-			log.Printf("agentrun: tool call repair for session %s (attempt %d): %v", sessionID, attempt+1, parseErr)
-			msg = hakaseagent.ToolCallRepairMessage(parseErr, attempt)
-			continue
+			// The malformed call produced no event: charge it too.
+			passCalls++
+		}
+		if llmBudget > 0 {
+			llmBudget -= passCalls
+			if llmBudget < 0 {
+				llmBudget = 0
+			}
+		}
+		if parseErr != nil {
+			// Repairs stay available while the turn budget has calls left;
+			// an exhausted budget ends the turn with the parse error instead
+			// of re-entering the runner with a fresh full limit.
+			if attempt < hakaseagent.MaxToolCallRepairAttempts && (d.MaxLLMCalls <= 0 || llmBudget > 0) {
+				log.Printf("agentrun: tool call repair for session %s (attempt %d): %v", sessionID, attempt+1, parseErr)
+				msg = hakaseagent.ToolCallRepairMessage(parseErr, attempt)
+				continue
+			}
+			log.Printf("agentrun: tool call repair budget exhausted for session %s: %v", sessionID, parseErr)
+			sink.OnLog(sessionID, fmt.Sprintf("Error: %v", parseErr))
+			graph.runStatus = interfaces.GraphStatusFailed
+			graph.runError = parseErr.Error()
+			break outer
 		}
 		// Pseudo-XML tool call: the model wrote a <tool_call> block instead
 		// of dispatching a native function call, so nothing executed and the
 		// raw markup is the visible answer. Re-enter with a corrective
-		// message under the same attempt budget as the JSON repair.
+		// message under the same attempt and turn budget as the JSON repair.
 		if !sawFunctionCall && attempt < hakaseagent.MaxToolCallRepairAttempts &&
+			(d.MaxLLMCalls <= 0 || llmBudget > 0) &&
 			hakaseagent.ContainsPseudoToolCall(contentBuf.String()[passMark:]) {
 			log.Printf("agentrun: pseudo tool call repair for session %s (attempt %d)", sessionID, attempt+1)
 			msg = hakaseagent.PseudoToolCallRepairMessage(attempt)
@@ -401,6 +437,14 @@ outer:
 	runSpan.EndWithUsage(graph.runStatus, graph.runError, turnUsage(lastUsage))
 	d.persistAgentResponse(sessionID, contentBuf.String(), thinkBuf.String(), lastUsage, graph.ToolDeltas)
 	sink.OnDone(sessionID)
+}
+
+// isModelCallEvent reports whether ev is a completed model response, for
+// charging model calls against the turn's MaxLLMCalls budget. Streaming
+// partials are skipped (the final aggregate carries the call); a provider
+// that emits only partials overcounts, which errs on the safe side.
+func isModelCallEvent(ev *session.Event) bool {
+	return ev != nil && ev.Content != nil && ev.Content.Role == string(genai.RoleModel) && !ev.Partial
 }
 
 // turnUsage converts the turn's usage record to span attributes, pricing

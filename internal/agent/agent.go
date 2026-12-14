@@ -2359,7 +2359,7 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 	// estimate is recorded on this run's HistoryBuilder (below) and feeds the
 	// compaction reserve in context.go.
 	cwd, _ := os.Getwd()
-	instructionFiles := hctx.DiscoveredInstructionFiles(cwd, cfg, log)
+	instructionFiles := hctx.DiscoveredInstructionFilesContext(ctx, cwd, cfg, log)
 	ctxBlock := hctx.RenderInstructionBlock(
 		instructionFiles,
 		cfg.Instruction,

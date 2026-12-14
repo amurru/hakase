@@ -25,10 +25,10 @@ func captureDispatchStderr(t *testing.T, fn func() int) (string, int) {
 	return string(buf[:n]), code
 }
 
-// Dispatching web/serve without the main-binary wiring hits the fallback,
+// Dispatching web/serve/run without the main-binary wiring hits the fallback,
 // which must point at the real wiring instead of claiming "not migrated".
 func TestDispatchExternalFallbackMessage(t *testing.T) {
-	for _, cmd := range []string{"web", "serve"} {
+	for _, cmd := range []string{"web", "serve", "run"} {
 		out, code := captureDispatchStderr(t, func() int { return Dispatch([]string{cmd}) })
 		if code != 1 {
 			t.Errorf("Dispatch(%s) without wiring: expected exit 1, got %d", cmd, code)
