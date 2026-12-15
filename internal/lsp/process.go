@@ -6,6 +6,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -77,27 +78,46 @@ func spawn(_ context.Context, command string, args []string, opts ...SpawnOption
 	return &execProcess{cmd: cmd, stdin: stdin, stdout: stdout}, nil
 }
 
-// drainStderr forwards server stderr to the logger in line chunks.
+// maxStderrPending bounds a newline-less stderr run so a chatty server
+// cannot grow the buffer indefinitely (bounded regardless of logf).
+const maxStderrPending = 16 << 10
+
+// drainStderr forwards server stderr to the logger in line chunks. It
+// always keeps reading: a server blocked on a full stderr pipe would
+// wedge, and its output must be drained even when nobody logs it.
 func drainStderr(r io.Reader, logf func(format string, args ...any)) {
 	if r == nil {
 		return
 	}
 	buf := make([]byte, 4096)
-	var pending string
+	var pending []byte
+	flush := func(line []byte) {
+		if logf == nil {
+			return
+		}
+		if len(line) > maxStderrPending {
+			line = line[:maxStderrPending]
+		}
+		if msg := strings.TrimRight(string(line), "\r"); msg != "" {
+			logf("lsp server: %s", msg)
+		}
+	}
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			pending += string(buf[:n])
+			pending = append(pending, buf[:n]...)
 			for {
-				idx := strings.IndexByte(pending, '\n')
+				idx := bytes.IndexByte(pending, '\n')
 				if idx < 0 {
 					break
 				}
-				line := strings.TrimRight(pending[:idx], "\r")
+				line := pending[:idx]
 				pending = pending[idx+1:]
-				if logf != nil && line != "" {
-					logf("lsp server: %s", line)
-				}
+				flush(line)
+			}
+			if len(pending) > maxStderrPending {
+				flush(pending)
+				pending = pending[:0]
 			}
 		}
 		if err != nil {

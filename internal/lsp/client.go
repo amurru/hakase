@@ -56,6 +56,8 @@ type Client struct {
 	timeout  time.Duration
 
 	mu           sync.Mutex
+	docMu        sync.Mutex // serializes per-document lifecycle (open/change/close + notification)
+	cleanup      sync.Once  // single cleanup owner: close stdin, kill, reap exactly once
 	nextID       int64
 	pending      map[int64]*pendingCall
 	diagnostics  map[string][]diagnostic
@@ -192,7 +194,9 @@ func (c *Client) handleNotification(msg *message) {
 	c.mu.Unlock()
 }
 
-// markDead fails every pending call and poisons later calls.
+// markDead fails every pending call, poisons later calls, and terminates
+// the process: a broken stream means the server is gone or wedged, so the
+// client owns its teardown instead of leaking the process until a restart.
 func (c *Client) markDead(reason error) {
 	c.mu.Lock()
 	if c.dead {
@@ -208,6 +212,9 @@ func (c *Client) markDead(reason error) {
 		_ = id
 		call.ch <- &message{Error: &responseError{Code: codeInternalError, Message: c.deadReason}}
 	}
+	// Asynchronous so the reader goroutine is never blocked on teardown;
+	// the sync.Once guarantees exactly one kill/wait pair per process.
+	go c.cleanup.Do(c.kill)
 }
 
 // request sends a request and waits for its response. ctx cancellation and
@@ -244,7 +251,7 @@ func (c *Client) request(ctx context.Context, method string, params any, result 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if err := c.writer.write(&message{JSONRPC: "2.0", ID: &id, Method: method, Params: body}); err != nil {
+	if err := c.writer.writeContext(callCtx, &message{JSONRPC: "2.0", ID: &id, Method: method, Params: body}); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -269,11 +276,15 @@ func (c *Client) request(ctx context.Context, method string, params any, result 
 		delete(c.pending, id)
 		c.mu.Unlock()
 		// Cancel server-side work when the request is still outstanding.
+		// Bounded so a wedged server cannot stall the caller here; the
+		// abandoned write's stream is torn down by the cleanup owner.
 		if stillPending {
 			cancelParams, _ := json.Marshal(struct {
 				ID int64 `json:"id"`
 			}{ID: id})
-			_ = c.writer.write(&message{JSONRPC: "2.0", Method: methodCancelRequest, Params: cancelParams})
+			cancelCtx, cancelNotify := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.writer.writeContext(cancelCtx, &message{JSONRPC: "2.0", Method: methodCancelRequest, Params: cancelParams})
+			cancelNotify()
 		}
 		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("lsp: %s: timed out after %s", method, timeout)
@@ -287,17 +298,30 @@ func (c *Client) Request(ctx context.Context, method string, params any, result 
 	return c.request(ctx, method, params, result)
 }
 
-// notify sends a notification (no response expected).
-func (c *Client) notify(method string, params any) error {
+// notify sends a notification (no response expected). The write is bounded
+// by ctx so a server that stopped reading stdin cannot block the caller
+// indefinitely.
+func (c *Client) notifyCtx(ctx context.Context, method string, params any) error {
 	body, err := json.Marshal(params)
 	if err != nil {
 		return fmt.Errorf("lsp: marshal %s params: %w", method, err)
 	}
-	if err := c.writer.write(&message{JSONRPC: "2.0", Method: method, Params: body}); err != nil {
+	if err := c.writer.writeContext(ctx, &message{JSONRPC: "2.0", Method: method, Params: body}); err != nil {
 		c.markDead(fmt.Errorf("lsp: write failed: %w", err))
 		return fmt.Errorf("lsp: %s: %w", method, err)
 	}
 	return nil
+}
+
+// notify sends a notification bounded by the client's request timeout.
+func (c *Client) notify(method string, params any) error {
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.notifyCtx(ctx, method, params)
 }
 
 // Notify sends a notification.
@@ -306,25 +330,40 @@ func (c *Client) Notify(method string, params any) error {
 }
 
 // DidOpen registers a document with the server (full sync). The text is
-// retained for position-encoding conversion.
+// retained for position-encoding conversion. The whole sequence - cache
+// update plus notification - is serialized per URI so concurrent first
+// use cannot emit two didOpen notifications.
 func (c *Client) DidOpen(uri, languageID, text string) error {
+	c.docMu.Lock()
+	defer c.docMu.Unlock()
 	c.mu.Lock()
-	c.docs[uri] = &document{text: text, version: 1}
-	version := 1
+	_, alreadyOpen := c.docs[uri]
+	if !alreadyOpen {
+		c.docs[uri] = &document{text: text, version: 1}
+	}
 	c.mu.Unlock()
+	if alreadyOpen {
+		// Re-open without state change: keep the wire consistent by
+		// sending the cached version's text (idempotent no-op).
+		return nil
+	}
 	return c.notify(methodDidOpen, didOpenTextDocumentParams{
 		TextDocument: textDocumentItem{
 			URI:        uri,
 			LanguageID: languageID,
-			Version:    version,
+			Version:    1,
 			Text:       text,
 		},
 	})
 }
 
 // DidChange pushes the new full text (this client always syncs full
-// documents, avoiding incremental diff bugs).
+// documents, avoiding incremental diff bugs). Version allocation, cache
+// update, and notification are one serialized step, so versions on the
+// wire are strictly increasing per URI.
 func (c *Client) DidChange(uri, text string) error {
+	c.docMu.Lock()
+	defer c.docMu.Unlock()
 	c.mu.Lock()
 	doc, ok := c.docs[uri]
 	if !ok {
@@ -349,7 +388,10 @@ func (c *Client) DidSave(uri string) error {
 }
 
 // DidClose drops the document from the client cache and tells the server.
+// Serialized with open/change under docMu.
 func (c *Client) DidClose(uri string) error {
+	c.docMu.Lock()
+	defer c.docMu.Unlock()
 	c.mu.Lock()
 	delete(c.docs, uri)
 	c.mu.Unlock()
@@ -401,18 +443,22 @@ func (c *Client) SyncDocument(uri, languageID, text string) error {
 // (callers own the failure mode).
 func (c *Client) convertPosition(uri string, line, col int) position {
 	c.mu.Lock()
-	doc := c.docs[uri]
+	var text string
+	if doc := c.docs[uri]; doc != nil {
+		text = doc.text
+	}
 	enc := c.positionEnc
 	c.mu.Unlock()
-	if doc == nil {
+	if text == "" {
 		return position{Line: line, Character: col}
 	}
-	return toServerPosition(doc.text, line, col, enc)
+	return toServerPosition(text, line, col, enc)
 }
 
 // toServerPosition converts a zero-based line plus rune-index column (the
-// agent-facing unit) into the target LSP encoding. Emoji and CJK make
-// UTF-16 offsets differ from rune counts; this is the single conversion
+// agent-facing unit) into the target LSP encoding. LSP 3.17 utf-8 offsets
+// are bytes, utf-32 offsets are runes, utf-16 offsets are code units -
+// emoji and CJK make all three differ; this is the single conversion
 // point.
 func toServerPosition(text string, line, col int, encoding string) position {
 	lineText := lineOf(text, line)
@@ -420,7 +466,9 @@ func toServerPosition(text string, line, col int, encoding string) position {
 		return position{Line: line, Character: col}
 	}
 	switch encoding {
-	case positionEncodingUTF8, positionEncodingUTF32:
+	case positionEncodingUTF8:
+		return position{Line: line, Character: runeToByteOffset(lineText, col)}
+	case positionEncodingUTF32:
 		if col > utf8.RuneCountInString(lineText) {
 			col = utf8.RuneCountInString(lineText)
 		}
@@ -443,11 +491,15 @@ func toServerPosition(text string, line, col int, encoding string) position {
 }
 
 // fromServerPosition converts a server-encoded character offset back to a
-// zero-based rune-index column for display.
+// zero-based rune-index column for display. utf-8 offsets are bytes (they
+// may land mid-rune: clamp into the rune containing the byte); utf-32
+// offsets are already rune counts.
 func fromServerPosition(text string, line, character int, encoding string) int {
 	lineText := lineOf(text, line)
 	switch encoding {
-	case positionEncodingUTF8, positionEncodingUTF32:
+	case positionEncodingUTF8:
+		return byteOffsetToRuneIndex(lineText, character)
+	case positionEncodingUTF32:
 		if n := utf8.RuneCountInString(lineText); character > n {
 			return n
 		}
@@ -470,6 +522,38 @@ func fromServerPosition(text string, line, character int, encoding string) int {
 		}
 		return runes
 	}
+}
+
+// runeToByteOffset converts a rune index into the UTF-8 byte offset of the
+// rune at that index (line end when the index is past the last rune).
+func runeToByteOffset(line string, col int) int {
+	if col <= 0 {
+		return 0
+	}
+	idx, off := 0, 0
+	for _, r := range line {
+		if idx >= col {
+			return off
+		}
+		off += utf8.RuneLen(r)
+		idx++
+	}
+	return off
+}
+
+// byteOffsetToRuneIndex converts a UTF-8 byte offset into the index of the
+// rune containing that byte, clamped to the line end.
+func byteOffsetToRuneIndex(line string, character int) int {
+	idx, off := 0, 0
+	for _, r := range line {
+		size := utf8.RuneLen(r)
+		if off >= character || off+size > character {
+			return idx
+		}
+		off += size
+		idx++
+	}
+	return idx
 }
 
 // lineOf returns the zero-indexed line's text without its terminator.
@@ -500,7 +584,7 @@ func (c *Client) Shutdown() {
 	_ = c.request(ctx, methodShutdown, nil, nil)
 	cancel()
 	_ = c.notify(methodExit, nil)
-	c.kill()
+	c.cleanup.Do(c.kill)
 }
 
 // kill closes stdin and terminates the process, bounded-waiting on Wait.

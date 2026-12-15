@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,6 +164,14 @@ type lspTools struct {
 	logf func(format string, args ...any)
 }
 
+// ctxOrBackground guards handlers against a nil agent context.
+func ctxOrBackground(ctx adkagent.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // resolveOpen resolves a tool path against the sandbox, reads the file and
 // syncs it to the right language server, returning the client, URI, and
 // text. One entry point keeps confinement and sync uniform across tools.
@@ -191,12 +200,9 @@ func (t *lspTools) resolveOpen(ctx context.Context, rawPath string) (*Client, st
 	return client, uri, text, nil
 }
 
-// dirOf returns the directory of an absolute path.
+// dirOf returns the directory of an absolute path (native separators).
 func (t *lspTools) dirOf(path string) string {
-	if idx := strings.LastIndexByte(path, '/'); idx > 0 {
-		return path[:idx]
-	}
-	return t.base
+	return filepath.Dir(path)
 }
 
 // toPosition converts agent 1-based line/column into a server-encoded
@@ -209,7 +215,7 @@ func (t *lspTools) toPosition(client *Client, uri string, line, character int) (
 }
 
 // diagnostics implements lsp_diagnostics.
-func (t *lspTools) diagnostics(_ adkagent.Context, in DiagnosticsToolInput) (DiagnosticsToolOutput, error) {
+func (t *lspTools) diagnostics(ctx adkagent.Context, in DiagnosticsToolInput) (DiagnosticsToolOutput, error) {
 	if in.Path == "" {
 		return t.allDiagnostics()
 	}
@@ -220,38 +226,68 @@ func (t *lspTools) diagnostics(_ adkagent.Context, in DiagnosticsToolInput) (Dia
 	if settle > 5000 {
 		settle = 5000
 	}
-	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	cctx := ctxOrBackground(ctx)
+	client, uri, text, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
 		return DiagnosticsToolOutput{}, err
 	}
-	// Push diagnostics arrive asynchronously: open, settle, drain.
-	time.Sleep(time.Duration(settle) * time.Millisecond)
+	// Push diagnostics arrive asynchronously: open, settle (cancellable),
+	// drain.
+	settleCtx, cancel := context.WithTimeout(cctx, 2*time.Duration(settle)*time.Millisecond)
+	defer cancel()
+	if !sleepContext(settleCtx, time.Duration(settle)*time.Millisecond) {
+		return DiagnosticsToolOutput{}, fmt.Errorf("lsp: cancelled while waiting for diagnostics")
+	}
 	diags := client.Diagnostics(uri)
 	if len(diags) == 0 {
 		// Give slow servers one extra bounded beat before concluding clean.
-		time.Sleep(time.Duration(settle) * time.Millisecond)
+		if !sleepContext(settleCtx, time.Duration(settle)*time.Millisecond) {
+			return DiagnosticsToolOutput{}, fmt.Errorf("lsp: cancelled while waiting for diagnostics")
+		}
 		diags = client.Diagnostics(uri)
 	}
 	path := uriToPath(uri)
-	items := make([]DiagnosticItem, 0, len(diags))
-	for _, d := range diags {
-		items = append(items, t.renderDiagnostic(path, d))
-	}
-	out := DiagnosticsToolOutput{Total: len(items)}
-	if len(items) > t.m.MaxResults() {
-		items = items[:t.m.MaxResults()]
+	out := DiagnosticsToolOutput{Total: len(diags)}
+	// Cap before rendering: displayColumn reads the file, so never do
+	// that work for diagnostics that will be dropped.
+	if len(diags) > t.m.MaxResults() {
+		diags = diags[:t.m.MaxResults()]
 		out.Truncated = true
 		out.Note = truncationNote(t.m.MaxResults())
+	}
+	items := make([]DiagnosticItem, 0, len(diags))
+	for _, d := range diags {
+		items = append(items, t.renderDiagnosticWithText(path, d, text))
 	}
 	out.Files = []FileDiagnostics{{Path: path, Diagnostics: items}}
 	return out, nil
 }
 
+// sleepContext waits for d, reporting false when ctx ends first.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // allDiagnostics drains every published diagnostic, newest view of the
-// workspace the server has pushed so far.
+// workspace the server has pushed so far. Traversal stops at the cap so
+// capped results do not carry hundreds of empty file entries.
 func (t *lspTools) allDiagnostics() (DiagnosticsToolOutput, error) {
 	out := DiagnosticsToolOutput{}
 	cap0 := t.m.MaxResults()
+	// Snapshot all (client, uri, diags) triples first, then sort by path so
+	// the cap cuts deterministically instead of by map iteration order.
+	type group struct {
+		path  string
+		diags []diagnostic
+	}
+	var groups []group
 	for _, client := range t.m.liveClients() {
 		for uri, diags := range client.AllDiagnostics() {
 			if len(diags) == 0 {
@@ -261,20 +297,28 @@ func (t *lspTools) allDiagnostics() (DiagnosticsToolOutput, error) {
 			if path == "" {
 				path = uri
 			}
-			file := FileDiagnostics{Path: path}
-			for _, d := range diags {
-				if out.Total >= cap0 {
-					out.Truncated = true
-					out.Note = truncationNote(cap0)
-					break
-				}
-				file.Diagnostics = append(file.Diagnostics, t.renderDiagnostic(path, d))
-				out.Total++
-			}
-			out.Files = append(out.Files, file)
+			groups = append(groups, group{path: path, diags: diags})
 		}
 	}
-	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].Path < out.Files[j].Path })
+	sort.Slice(groups, func(i, j int) bool { return groups[i].path < groups[j].path })
+	for _, g := range groups {
+		if out.Total >= cap0 {
+			out.Truncated = true
+			out.Note = truncationNote(cap0)
+			break
+		}
+		file := FileDiagnostics{Path: g.path}
+		for _, d := range g.diags {
+			if out.Total >= cap0 {
+				out.Truncated = true
+				out.Note = truncationNote(cap0)
+				break
+			}
+			file.Diagnostics = append(file.Diagnostics, t.renderDiagnostic(g.path, d))
+			out.Total++
+		}
+		out.Files = append(out.Files, file)
+	}
 	if out.Total == 0 {
 		out.Note = "no diagnostics published; open a file with a path argument to trigger analysis"
 	}
@@ -282,10 +326,10 @@ func (t *lspTools) allDiagnostics() (DiagnosticsToolOutput, error) {
 }
 
 // renderDiagnostic converts a server diagnostic (server-encoded positions)
-// into an agent item with 1-based UTF-8 columns.
+// into an agent item with 1-based columns, reading the file for conversion.
 func (t *lspTools) renderDiagnostic(path string, d diagnostic) DiagnosticItem {
 	enc := t.encodingFor(path)
-	item := DiagnosticItem{
+	return DiagnosticItem{
 		Path:     path,
 		Line:     d.Range.Start.Line + 1,
 		Column:   displayColumn(path, d.Range.Start, enc) + 1,
@@ -294,12 +338,27 @@ func (t *lspTools) renderDiagnostic(path string, d diagnostic) DiagnosticItem {
 		Message:  d.Message,
 		Source:   d.Source,
 	}
-	return item
+}
+
+// renderDiagnosticWithText is renderDiagnostic with a caller-provided text
+// snapshot, so capped rendering never re-reads the file per diagnostic.
+func (t *lspTools) renderDiagnosticWithText(path string, d diagnostic, text string) DiagnosticItem {
+	enc := t.encodingFor(path)
+	return DiagnosticItem{
+		Path:     path,
+		Line:     d.Range.Start.Line + 1,
+		Column:   columnFromText(text, d.Range.Start, enc) + 1,
+		EndLine:  d.Range.End.Line + 1,
+		Severity: d.severityName(),
+		Message:  d.Message,
+		Source:   d.Source,
+	}
 }
 
 // definition implements lsp_definition.
-func (t *lspTools) definition(_ adkagent.Context, in PositionToolInput) (LocationsToolOutput, error) {
-	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+func (t *lspTools) definition(ctx adkagent.Context, in PositionToolInput) (LocationsToolOutput, error) {
+	cctx := ctxOrBackground(ctx)
+	client, uri, _, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
 		return LocationsToolOutput{}, err
 	}
@@ -308,7 +367,7 @@ func (t *lspTools) definition(_ adkagent.Context, in PositionToolInput) (Locatio
 		return LocationsToolOutput{}, err
 	}
 	var result locationOrLocations
-	if err := client.Request(context.Background(), methodDefinition, textDocumentPositionParams{
+	if err := client.Request(cctx, methodDefinition, textDocumentPositionParams{
 		TextDocument: textDocumentIdentifier{URI: uri},
 		Position:     pos,
 	}, &result); err != nil {
@@ -318,8 +377,9 @@ func (t *lspTools) definition(_ adkagent.Context, in PositionToolInput) (Locatio
 }
 
 // references implements lsp_references.
-func (t *lspTools) references(_ adkagent.Context, in ReferencesToolInput) (LocationsToolOutput, error) {
-	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+func (t *lspTools) references(ctx adkagent.Context, in ReferencesToolInput) (LocationsToolOutput, error) {
+	cctx := ctxOrBackground(ctx)
+	client, uri, _, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
 		return LocationsToolOutput{}, err
 	}
@@ -328,7 +388,7 @@ func (t *lspTools) references(_ adkagent.Context, in ReferencesToolInput) (Locat
 		return LocationsToolOutput{}, err
 	}
 	var result locationOrLocations
-	if err := client.Request(context.Background(), methodReferences, referenceParams{
+	if err := client.Request(cctx, methodReferences, referenceParams{
 		TextDocument: textDocumentIdentifier{URI: uri},
 		Position:     pos,
 		Context:      referenceContext{IncludeDeclaration: in.IncludeDeclaration},
@@ -339,8 +399,9 @@ func (t *lspTools) references(_ adkagent.Context, in ReferencesToolInput) (Locat
 }
 
 // hover implements lsp_hover.
-func (t *lspTools) hover(_ adkagent.Context, in PositionToolInput) (HoverToolOutput, error) {
-	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+func (t *lspTools) hover(ctx adkagent.Context, in PositionToolInput) (HoverToolOutput, error) {
+	cctx := ctxOrBackground(ctx)
+	client, uri, _, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
 		return HoverToolOutput{}, err
 	}
@@ -349,7 +410,7 @@ func (t *lspTools) hover(_ adkagent.Context, in PositionToolInput) (HoverToolOut
 		return HoverToolOutput{}, err
 	}
 	var result hoverResult
-	if err := client.Request(context.Background(), methodHover, textDocumentPositionParams{
+	if err := client.Request(cctx, methodHover, textDocumentPositionParams{
 		TextDocument: textDocumentIdentifier{URI: uri},
 		Position:     pos,
 	}, &result); err != nil {
@@ -360,19 +421,22 @@ func (t *lspTools) hover(_ adkagent.Context, in PositionToolInput) (HoverToolOut
 
 // symbols implements lsp_symbols: document symbols with a path, workspace
 // symbol search with a query.
-func (t *lspTools) symbols(_ adkagent.Context, in SymbolsToolInput) (SymbolsToolOutput, error) {
+func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsToolOutput, error) {
+	cctx := ctxOrBackground(ctx)
 	if in.Query != "" {
-		return t.workspaceSymbols(in.Query)
+		return t.workspaceSymbols(cctx, in.Query)
 	}
 	if in.Path == "" {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: provide path (document symbols) or query (workspace symbols)")
 	}
-	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	client, uri, _, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
 		return SymbolsToolOutput{}, err
 	}
 	var result symbolResult
-	if err := client.Request(context.Background(), methodDocumentSymbol, textDocumentIdentifier{URI: uri}, &result); err != nil {
+	if err := client.Request(cctx, methodDocumentSymbol, documentSymbolParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+	}, &result); err != nil {
 		return SymbolsToolOutput{}, err
 	}
 	path := uriToPath(uri)
@@ -401,42 +465,52 @@ func (t *lspTools) symbols(_ adkagent.Context, in SymbolsToolInput) (SymbolsTool
 	return out, nil
 }
 
-// workspaceSymbols runs workspace/symbol and caps results. The method
-// answers SymbolInformation[] per LSP 3.17.
-func (t *lspTools) workspaceSymbols(query string) (SymbolsToolOutput, error) {
+// workspaceSymbols runs workspace/symbol on every live language server and
+// merges the results under one cap, so a symbol known to any running
+// server is found regardless of map iteration order. The method answers
+// SymbolInformation[] per LSP 3.17.
+func (t *lspTools) workspaceSymbols(ctx context.Context, query string) (SymbolsToolOutput, error) {
 	clients := t.m.liveClients()
 	if len(clients) == 0 {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: no language server is running yet; call lsp_symbols with a path first")
 	}
-	client := clients[0]
-	var result []symbolInformation
-	if err := client.Request(context.Background(), methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
-		return SymbolsToolOutput{}, err
-	}
 	out := SymbolsToolOutput{}
 	cap0 := t.m.MaxResults()
-	for _, si := range result {
-		if len(out.Symbols) >= cap0 {
-			out.Truncated = true
+	for _, client := range clients {
+		var result []symbolInformation
+		if err := client.Request(ctx, methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
+			continue
+		}
+		for _, si := range result {
+			if len(out.Symbols) >= cap0 {
+				out.Truncated = true
+				break
+			}
+			path := uriToPath(si.Location.URI)
+			if path == "" {
+				path = si.Location.URI
+			}
+			enc := t.encodingFor(path)
+			out.Symbols = append(out.Symbols, SymbolItem{
+				Name:   si.Name,
+				Kind:   symbolKindName(si.Kind),
+				Path:   path,
+				Line:   si.Location.Range.Start.Line + 1,
+				Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
+			})
+		}
+		if out.Truncated {
 			break
 		}
-		path := uriToPath(si.Location.URI)
-		if path == "" {
-			path = si.Location.URI
-		}
-		enc := t.encodingFor(path)
-		out.Symbols = append(out.Symbols, SymbolItem{
-			Name:   si.Name,
-			Kind:   symbolKindName(si.Kind),
-			Path:   path,
-			Line:   si.Location.Range.Start.Line + 1,
-			Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
-		})
 	}
 	return out, nil
 }
 
 // renderLocations converts server locations to capped agent output.
+// Server-returned paths are confinement-checked before any file read:
+// a language server can name files outside the approved roots (standard
+// library, module caches), and those are reported without snippets and
+// with the server's own column instead of being read.
 func (t *lspTools) renderLocations(locs []location) (LocationsToolOutput, error) {
 	out := LocationsToolOutput{}
 	cap0 := t.m.MaxResults()
@@ -452,20 +526,50 @@ func (t *lspTools) renderLocations(locs []location) (LocationsToolOutput, error)
 		if path == "" {
 			path = loc.URI
 		}
-		enc := t.encodingFor(path)
-		out.Locations = append(out.Locations, Location{
-			Path:    path,
-			Line:    loc.Range.Start.Line + 1,
-			Column:  displayColumn(path, loc.Range.Start, enc) + 1,
-			Snippet: t.snippet(path, loc.Range.Start.Line),
-		})
+		if column := t.displayColumnConstrained(path, loc.Range.Start); column >= 0 {
+			out.Locations = append(out.Locations, Location{
+				Path:    path,
+				Line:    loc.Range.Start.Line + 1,
+				Column:  column + 1,
+				Snippet: t.snippet(path, loc.Range.Start.Line),
+			})
+		} else {
+			out.Locations = append(out.Locations, Location{
+				Path:   path,
+				Line:   loc.Range.Start.Line + 1,
+				Column: loc.Range.Start.Character + 1,
+			})
+		}
 	}
 	return out, nil
 }
 
-// snippet returns the target line's text (bounded) for context.
+// displayColumnConstrained converts a server-encoded position into a
+// zero-based column when path is inside the approved roots; outside paths
+// return -1 and callers fall back to the server's own offset.
+func (t *lspTools) displayColumnConstrained(path string, pos position) int {
+	if !t.pathReadable(path) {
+		return -1
+	}
+	enc := t.encodingFor(path)
+	return displayColumn(path, pos, enc)
+}
+
+// pathReadable reports whether path passes the same sandbox resolution the
+// tool inputs go through. With no sandbox configured every existing file
+// is readable.
+func (t *lspTools) pathReadable(path string) bool {
+	if t.sb == nil {
+		return true
+	}
+	_, err := resolveInRoots(t.sb, t.base, path, false)
+	return err == nil
+}
+
+// snippet returns the target line's text (bounded) for context. Paths
+// outside the approved roots are never read.
 func (t *lspTools) snippet(path string, line int) string {
-	if line < 0 {
+	if line < 0 || !t.pathReadable(path) {
 		return ""
 	}
 	data, err := os.ReadFile(path)
@@ -506,14 +610,21 @@ func (t *lspTools) encodingFor(path string) string {
 	return client.PositionEncoding()
 }
 
-// displayColumn converts a server-encoded position into a zero-based UTF-8
-// column using the file's text from disk.
+// displayColumn converts a server-encoded position into a zero-based
+// column using the file's text from disk. Callers confinement-check the
+// path first (displayColumnConstrained); on a read failure the server's
+// own offset passes through.
 func displayColumn(path string, pos position, encoding string) int {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return pos.Character
 	}
-	return fromServerPosition(string(data), pos.Line, pos.Character, encoding)
+	return columnFromText(string(data), pos, encoding)
+}
+
+// columnFromText is displayColumn over an in-memory text snapshot.
+func columnFromText(text string, pos position, encoding string) int {
+	return fromServerPosition(text, pos.Line, pos.Character, encoding)
 }
 
 // symbolKindName renders the LSP SymbolKind enum subset.

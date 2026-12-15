@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -106,6 +107,14 @@ func (m *Manager) ClientFor(ctx context.Context, language, dir string) (*Client,
 		cl.Shutdown()
 		return existing, nil
 	}
+	// Close may have run while the handshake was in flight: do not
+	// register a live client into a closed manager, where a later Close
+	// would never see (or shut down) it.
+	if m.closed {
+		m.mu.Unlock()
+		cl.Shutdown()
+		return nil, fmt.Errorf("lsp: manager is closed")
+	}
 	m.clients[language] = cl
 	m.mu.Unlock()
 	return cl, nil
@@ -127,7 +136,11 @@ func (c *Client) requestProbe() error {
 }
 
 // workspaceRoot picks the nearest ancestor of dir containing one of the
-// server's root markers, falling back to the first approved root.
+// server's root markers, falling back to the first approved root. The
+// ancestor walk is clamped to the approved root containing dir: a marker
+// above the sandbox boundary (e.g. a go.mod in /parent for a workspace at
+// /parent/work) must not make the server's cwd and initialization root
+// escape the approved scope.
 func (m *Manager) workspaceRoot(dir string, markers []string) string {
 	base := dir
 	if base == "" && len(m.roots) > 0 {
@@ -144,10 +157,11 @@ func (m *Manager) workspaceRoot(dir string, markers []string) string {
 	if err != nil {
 		return base
 	}
+	boundary := m.containingRoot(abs)
 	if len(markers) == 0 {
-		return abs
+		return boundary
 	}
-	cur := abs
+	cur := boundary
 	for {
 		for _, marker := range markers {
 			if fi, err := os.Stat(filepath.Join(cur, marker)); err == nil && !fi.IsDir() {
@@ -155,12 +169,39 @@ func (m *Manager) workspaceRoot(dir string, markers []string) string {
 			}
 		}
 		parent := filepath.Dir(cur)
-		if parent == cur {
+		if parent == cur || !withinRoot(parent, boundary) {
 			break
 		}
 		cur = parent
 	}
-	return abs
+	return boundary
+}
+
+// containingRoot returns the longest approved root that contains abs, or
+// abs itself when no approved root applies (no sandbox configured).
+func (m *Manager) containingRoot(abs string) string {
+	best := ""
+	for _, root := range m.roots {
+		if root == "" {
+			continue
+		}
+		if withinRoot(abs, root) && len(root) > len(best) {
+			best = root
+		}
+	}
+	if best == "" {
+		return abs
+	}
+	return best
+}
+
+// withinRoot reports whether path is inside root (inclusive).
+func withinRoot(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (!strings.HasPrefix(rel, "..") && rel != "")
 }
 
 // Languages lists configured language ids (sorted; used by diagnostics).

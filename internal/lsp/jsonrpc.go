@@ -6,6 +6,7 @@ package lsp
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,6 +93,23 @@ func (mw *messageWriter) write(msg *message) error {
 	mw.mu.Lock()
 	defer mw.mu.Unlock()
 	return writeMessage(mw.w, msg)
+}
+
+// writeContext writes one framed message bounded by ctx. A server that
+// stopped reading stdin can block the underlying write forever, so the
+// timed-out caller is released and the write goroutine abandoned; the
+// stream itself is torn down by the client's cleanup owner (closing stdin
+// unblocks the abandoned write). Timed-out writes may still land on the
+// wire afterwards, which is harmless on a stream about to be killed.
+func (mw *messageWriter) writeContext(ctx context.Context, msg *message) error {
+	errCh := make(chan error, 1)
+	go func() { errCh <- mw.write(msg) }()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("lsp: write abandoned: %w", ctx.Err())
+	}
 }
 
 // readMessage reads one Content-Length framed message from r. Returns

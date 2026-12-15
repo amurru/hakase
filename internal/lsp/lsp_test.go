@@ -456,9 +456,9 @@ func TestPositionConversion(t *testing.T) {
 	// Line: "😀" is 1 rune / 2 UTF-16 units / 4 UTF-8 bytes; "中" is 1 rune
 	// / 1 UTF-16 unit / 3 UTF-8 bytes.
 	text := "x😀中\nsecond\n"
-	// UTF-8 negotiation: rune counts.
-	if got := toServerPosition(text, 0, 3, positionEncodingUTF8); got.Character != 3 {
-		t.Errorf("utf-8: character = %d, want 3", got.Character)
+	// UTF-8 negotiation: byte offsets. Line is "x😀中": 1+4+3 = 8 bytes.
+	if got := toServerPosition(text, 0, 3, positionEncodingUTF8); got.Character != 8 {
+		t.Errorf("utf-8: character = %d, want 8 (byte offset)", got.Character)
 	}
 	// UTF-16 fallback: emoji costs 2 units.
 	if got := toServerPosition(text, 0, 2, positionEncodingUTF16); got.Character != 3 {
@@ -468,8 +468,13 @@ func TestPositionConversion(t *testing.T) {
 	if got := fromServerPosition(text, 0, 3, positionEncodingUTF16); got != 2 {
 		t.Errorf("fromServerPosition utf-16: got %d, want rune index 2", got)
 	}
-	if got := fromServerPosition(text, 0, 3, positionEncodingUTF8); got != 3 {
-		t.Errorf("fromServerPosition utf-8: got %d, want 3", got)
+	// Byte offset 3 lands inside the emoji (bytes 1-4): it resolves to the
+	// rune containing it.
+	if got := fromServerPosition(text, 0, 3, positionEncodingUTF8); got != 1 {
+		t.Errorf("fromServerPosition utf-8: got %d, want 1 (rune index)", got)
+	}
+	if got := fromServerPosition(text, 0, 5, positionEncodingUTF8); got != 2 {
+		t.Errorf("fromServerPosition utf-8: got %d, want 2 (start of CJK rune)", got)
 	}
 }
 

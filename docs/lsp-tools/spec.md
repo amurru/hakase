@@ -54,7 +54,7 @@ Governing issue: #217. Reference: LSP 3.17 spec, JSON-RPC 2.0.
 
 - **First call per language pays server startup**: spawn + `initialize` + workspace indexing (gopls ~1-5s, pyright ~2-10s, tsserver ~2-5s on medium repos). Later calls are single round-trips (tens of ms).
 - **`lsp_diagnostics` settle wait** defaults to 750ms after opening a file (configurable per call via `settle_ms`, max 5000) so push diagnostics land; budget roughly 1.5s worst case before concluding a file is clean.
-- **Result caps**: every list is capped at `lsp.max_results` (default 100) with a `truncated` flag and a note naming the knob; locations render as `path:line:column` plus a one-line snippet - roughly 25-40 tokens per hit, so a capped 100-location reference list stays under ~4k tokens.
+- **Result caps, not pagination** (decision, supersedes the pagination option in issue #217): every list is capped at `lsp.max_results` (default 100) with a `truncated` flag and a note naming the knob; locations render as `path:line:column` plus a one-line snippet - roughly 25-40 tokens per hit, so a capped 100-location reference list stays under ~4k tokens. When results are truncated, the agent narrows the query (a different position, a more specific symbol) instead of paging; cursors and page tokens would add protocol state the tool calls do not need.
 - **Timeouts** default to 30s per request (`lsp.timeout_seconds`); a timed-out request is cancelled server-side (`$/cancelRequest`) and the tool returns immediately.
 
 ## Non-goals

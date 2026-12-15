@@ -155,6 +155,12 @@ type textDocumentIdentifier struct {
 	URI string `json:"uri"`
 }
 
+// documentSymbolParams is the textDocument/documentSymbol payload: the
+// identifier is wrapped in a textDocument field (LSP 3.17).
+type documentSymbolParams struct {
+	TextDocument textDocumentIdentifier `json:"textDocument"`
+}
+
 // textDocumentPositionParams is the shared shape of definition/references/
 // hover requests.
 type textDocumentPositionParams struct {
