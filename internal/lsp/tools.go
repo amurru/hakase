@@ -307,9 +307,10 @@ func (t *lspTools) diagnostics(ctx adkagent.Context, in DiagnosticsToolInput) (D
 	if hasMore {
 		out.Note = truncationNote(t.m.MaxResults())
 	}
+	enc := client.PositionEncoding()
 	items := make([]DiagnosticItem, 0, len(window))
 	for _, d := range window {
-		items = append(items, t.renderDiagnosticWithText(path, d, text))
+		items = append(items, t.renderDiagnosticWithText(path, d, text, enc))
 	}
 	out.Files = []FileDiagnostics{{Path: path, Diagnostics: items}}
 	return out, nil
@@ -337,16 +338,18 @@ func (t *lspTools) allDiagnostics(offset int) (DiagnosticsToolOutput, error) {
 	type flatDiag struct {
 		path string
 		d    diagnostic
+		enc  string
 	}
 	var flat []flatDiag
-	for _, client := range t.m.liveClients() {
+	for _, client := range t.m.liveClientsOrdered() {
+		enc := client.PositionEncoding()
 		for uri, diags := range client.AllDiagnostics() {
 			path := uriToPath(uri)
 			if path == "" {
 				path = uri
 			}
 			for _, d := range diags {
-				flat = append(flat, flatDiag{path: path, d: d})
+				flat = append(flat, flatDiag{path: path, d: d, enc: enc})
 			}
 		}
 	}
@@ -370,18 +373,18 @@ func (t *lspTools) allDiagnostics(offset int) (DiagnosticsToolOutput, error) {
 	}
 	for _, fd := range window {
 		if n := len(out.Files); n > 0 && out.Files[n-1].Path == fd.path {
-			out.Files[n-1].Diagnostics = append(out.Files[n-1].Diagnostics, t.renderDiagnostic(fd.path, fd.d))
+			out.Files[n-1].Diagnostics = append(out.Files[n-1].Diagnostics, t.renderDiagnostic(fd.path, fd.d, fd.enc))
 			continue
 		}
-		out.Files = append(out.Files, FileDiagnostics{Path: fd.path, Diagnostics: []DiagnosticItem{t.renderDiagnostic(fd.path, fd.d)}})
+		out.Files = append(out.Files, FileDiagnostics{Path: fd.path, Diagnostics: []DiagnosticItem{t.renderDiagnostic(fd.path, fd.d, fd.enc)}})
 	}
 	return out, nil
 }
 
-// renderDiagnostic converts a server diagnostic (server-encoded positions)
-// into an agent item with 1-based columns, reading the file for conversion.
-func (t *lspTools) renderDiagnostic(path string, d diagnostic) DiagnosticItem {
-	enc := t.encodingFor(path)
+// renderDiagnostic converts a server diagnostic (positions encoded in the
+// producing client's negotiated encoding) into an agent item with 1-based
+// columns, reading the file for conversion.
+func (t *lspTools) renderDiagnostic(path string, d diagnostic, enc string) DiagnosticItem {
 	return DiagnosticItem{
 		Path:     path,
 		Line:     d.Range.Start.Line + 1,
@@ -395,8 +398,7 @@ func (t *lspTools) renderDiagnostic(path string, d diagnostic) DiagnosticItem {
 
 // renderDiagnosticWithText is renderDiagnostic with a caller-provided text
 // snapshot, so capped rendering never re-reads the file per diagnostic.
-func (t *lspTools) renderDiagnosticWithText(path string, d diagnostic, text string) DiagnosticItem {
-	enc := t.encodingFor(path)
+func (t *lspTools) renderDiagnosticWithText(path string, d diagnostic, text, enc string) DiagnosticItem {
 	return DiagnosticItem{
 		Path:     path,
 		Line:     d.Range.Start.Line + 1,
@@ -426,7 +428,7 @@ func (t *lspTools) definition(ctx adkagent.Context, in DefinitionToolInput) (Loc
 	}, &result); err != nil {
 		return LocationsToolOutput{}, err
 	}
-	return t.renderLocations(result.Locations, in.Offset)
+	return t.renderLocations(client, result.Locations, in.Offset)
 }
 
 // references implements lsp_references.
@@ -448,7 +450,7 @@ func (t *lspTools) references(ctx adkagent.Context, in ReferencesToolInput) (Loc
 	}, &result); err != nil {
 		return LocationsToolOutput{}, err
 	}
-	return t.renderLocations(result.Locations, in.Offset)
+	return t.renderLocations(client, result.Locations, in.Offset)
 }
 
 // hover implements lsp_hover.
@@ -501,10 +503,11 @@ func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsTo
 		NextOffset: next,
 		HasMore:    hasMore,
 	}
+	enc := client.PositionEncoding()
 	var walk func(items []documentSymbolItem, parent *SymbolItem)
 	walk = func(items []documentSymbolItem, parent *SymbolItem) {
 		for _, it := range items {
-			item := t.renderSymbol(it, path)
+			item := t.renderSymbol(it, path, enc)
 			if parent == nil {
 				out.Symbols = append(out.Symbols, item)
 				walk(it.Children, &out.Symbols[len(out.Symbols)-1])
@@ -530,7 +533,11 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset in
 	cap0 := t.m.MaxResults()
 	succeeded := 0
 	var firstErr error
-	var all []symbolInformation
+	type wsItem struct {
+		si  symbolInformation
+		enc string
+	}
+	var all []wsItem
 	for _, client := range clients {
 		var result []symbolInformation
 		if err := client.Request(ctx, methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
@@ -543,7 +550,10 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset in
 			continue
 		}
 		succeeded++
-		all = append(all, result...)
+		enc := client.PositionEncoding()
+		for _, si := range result {
+			all = append(all, wsItem{si: si, enc: enc})
+		}
 	}
 	if succeeded == 0 && firstErr != nil {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: workspace/symbol failed on every running server: %w", firstErr)
@@ -555,18 +565,18 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset in
 		NextOffset: next,
 		HasMore:    hasMore,
 	}
-	for _, si := range window {
+	for _, wi := range window {
+		si := wi.si
 		path := uriToPath(si.Location.URI)
 		if path == "" {
 			path = si.Location.URI
 		}
-		enc := t.encodingFor(path)
 		out.Symbols = append(out.Symbols, SymbolItem{
 			Name:   si.Name,
 			Kind:   symbolKindName(si.Kind),
 			Path:   path,
 			Line:   si.Location.Range.Start.Line + 1,
-			Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
+			Column: displayColumn(path, si.Location.Range.Start, wi.enc) + 1,
 		})
 	}
 	return out, nil
@@ -577,7 +587,7 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset in
 // read: a language server can name files outside the approved roots
 // (standard library, module caches), and those are reported without
 // snippets and with the server's own column instead of being read.
-func (t *lspTools) renderLocations(locs []location, offset int) (LocationsToolOutput, error) {
+func (t *lspTools) renderLocations(client *Client, locs []location, offset int) (LocationsToolOutput, error) {
 	valid := make([]location, 0, len(locs))
 	for _, loc := range locs {
 		if loc.URI != "" {
@@ -596,7 +606,7 @@ func (t *lspTools) renderLocations(locs []location, offset int) (LocationsToolOu
 		if path == "" {
 			path = loc.URI
 		}
-		if column := t.displayColumnConstrained(path, loc.Range.Start); column >= 0 {
+		if column := t.displayColumnConstrained(path, client.PositionEncoding(), loc.Range.Start); column >= 0 {
 			out.Locations = append(out.Locations, Location{
 				Path:    path,
 				Line:    loc.Range.Start.Line + 1,
@@ -617,11 +627,10 @@ func (t *lspTools) renderLocations(locs []location, offset int) (LocationsToolOu
 // displayColumnConstrained converts a server-encoded position into a
 // zero-based column when path is inside the approved roots; outside paths
 // return -1 and callers fall back to the server's own offset.
-func (t *lspTools) displayColumnConstrained(path string, pos position) int {
+func (t *lspTools) displayColumnConstrained(path, enc string, pos position) int {
 	if !t.pathReadable(path) {
 		return -1
 	}
-	enc := t.encodingFor(path)
 	return displayColumn(path, pos, enc)
 }
 
@@ -659,8 +668,7 @@ func (t *lspTools) snippet(path string, line int) string {
 }
 
 // renderSymbol converts one document symbol to an agent item.
-func (t *lspTools) renderSymbol(it documentSymbolItem, path string) SymbolItem {
-	enc := t.encodingFor(path)
+func (t *lspTools) renderSymbol(it documentSymbolItem, path, enc string) SymbolItem {
 	return SymbolItem{
 		Name:   it.Name,
 		Kind:   symbolKindName(it.Kind),
@@ -668,16 +676,6 @@ func (t *lspTools) renderSymbol(it documentSymbolItem, path string) SymbolItem {
 		Line:   it.Range.Start.Line + 1,
 		Column: displayColumn(path, it.Range.Start, enc) + 1,
 	}
-}
-
-// encodingFor returns the position encoding of the client owning path's
-// language (utf-16 fallback when unknown).
-func (t *lspTools) encodingFor(path string) string {
-	client := t.m.clientForPath(path)
-	if client == nil {
-		return positionEncodingUTF16
-	}
-	return client.PositionEncoding()
 }
 
 // displayColumn converts a server-encoded position into a zero-based
