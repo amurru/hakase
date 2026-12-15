@@ -514,6 +514,7 @@ func runServer(args []string, serveSPA bool) int {
 	select {
 	case err := <-done:
 		stopChannels()
+		agent.CloseLSPLanguageServers()
 		if err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "hakase: server error: %v\n", err)
 			return 1
@@ -523,6 +524,7 @@ func runServer(args []string, serveSPA bool) int {
 		fmt.Fprintf(os.Stderr, "\nhakase: received %v, shutting down...\n", sig)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		agent.CloseLSPLanguageServers()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			fmt.Fprintf(os.Stderr, "hakase: shutdown error: %v\n", err)
 			stopChannels()

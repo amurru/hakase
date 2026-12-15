@@ -401,6 +401,10 @@ type Config struct {
 	// usage ledger, price overrides, budgets. Absent/disabled = no
 	// recording, no budget checks (default off).
 	FinOps FinOpsConfig `json:"finops,omitempty"`
+	// LSP configures the optional LSP-backed code intelligence tools
+	// (docs/lsp-tools/spec.md, issue #217). Off unless explicitly enabled;
+	// disabled means no language-server process is ever started.
+	LSP LSPConfig `json:"lsp,omitempty"`
 }
 
 // Tracing default constants.

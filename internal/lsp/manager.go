@@ -1,0 +1,252 @@
+// manager.go - per-language language-server lifecycle (docs/lsp-tools/
+// spec.md LT-003): lazy start on first use, one client per language,
+// actionable degradation when the binary is missing, idempotent Close.
+package lsp
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"amurru/hakase/internal/config"
+	"amurru/hakase/internal/sandbox"
+)
+
+// Manager owns one client per language for one agent runtime.
+type Manager struct {
+	mu      sync.Mutex
+	cfg     config.LSPConfig
+	roots   []string
+	sb      *sandbox.SandboxConfig
+	logf    func(format string, args ...any)
+	clients map[string]*Client
+	closed  bool
+
+	// startProc is the process factory; swapped in tests.
+	startProc func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error)
+}
+
+// NewManager builds the manager. roots are the approved workspace roots;
+// sb, when non-nil, confines file access. cfg defaults are applied in place.
+func NewManager(cfg config.LSPConfig, sb *sandbox.SandboxConfig, logf func(format string, args ...any)) *Manager {
+	cfg.ApplyDefaults()
+	var roots []string
+	if sb != nil {
+		roots = append(roots, sb.WorkspaceRoot())
+	}
+	m := &Manager{
+		cfg:     cfg,
+		sb:      sb,
+		roots:   roots,
+		logf:    logf,
+		clients: make(map[string]*Client),
+	}
+	m.startProc = spawn
+	return m
+}
+
+// Enabled reports whether the feature is switched on.
+func (m *Manager) Enabled() bool { return m.cfg.Enabled }
+
+// ClientFor returns (starting it if needed) the client for a language,
+// initialized against the workspace root nearest to dir.
+func (m *Manager) ClientFor(ctx context.Context, language, dir string) (*Client, error) {
+	if !m.cfg.Enabled {
+		return nil, fmt.Errorf("lsp: disabled (set lsp.enabled=true in config.json)")
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("lsp: manager is closed")
+	}
+	cl, cached := m.clients[language]
+	m.mu.Unlock()
+	if cached {
+		if err := cl.requestProbe(); err == nil {
+			return cl, nil
+		}
+		// The server died (crash, timeout kill): drop it and restart
+		// lazily below so one bad session does not poison the feature.
+		m.mu.Lock()
+		if m.clients[language] == cl {
+			delete(m.clients, language)
+		}
+		m.mu.Unlock()
+	}
+	sc, ok := m.cfg.Servers[language]
+	if !ok || sc.Command == "" {
+		return nil, fmt.Errorf("lsp: no language server configured for %q; set lsp.servers.%s in config.json", language, language)
+	}
+
+	root := m.workspaceRoot(dir, sc.RootMarkers)
+	timeout := time.Duration(m.cfg.LSPTimeout()) * time.Second
+	startCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	proc, err := m.startProc(startCtx, sc.Command, sc.Args,
+		WithDir(root),
+		WithEnv(sc.Env),
+		WithLogf(m.logf),
+	)
+	if err != nil {
+		return nil, err
+	}
+	cl, err = StartClient(startCtx, sc.Command, proc, root, sc.InitializationOptions, timeout)
+	if err != nil {
+		_ = proc.Kill()
+		return nil, err
+	}
+	m.mu.Lock()
+	// A concurrent start may have won; keep one client.
+	if existing, ok := m.clients[language]; ok {
+		m.mu.Unlock()
+		cl.Shutdown()
+		return existing, nil
+	}
+	m.clients[language] = cl
+	m.mu.Unlock()
+	return cl, nil
+}
+
+// requestProbe fails fast when a cached client's server has died, so the
+// next call restarts lazily instead of erroring mid-session forever.
+func (c *Client) requestProbe() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dead {
+		reason := c.deadReason
+		if reason != "" {
+			return fmt.Errorf("%s: %s", ErrClientDead, reason)
+		}
+		return ErrClientDead
+	}
+	return nil
+}
+
+// workspaceRoot picks the nearest ancestor of dir containing one of the
+// server's root markers, falling back to the first approved root.
+func (m *Manager) workspaceRoot(dir string, markers []string) string {
+	base := dir
+	if base == "" && len(m.roots) > 0 {
+		base = m.roots[0]
+	}
+	if base == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "."
+		}
+		base = wd
+	}
+	abs, err := filepath.Abs(base)
+	if err != nil {
+		return base
+	}
+	if len(markers) == 0 {
+		return abs
+	}
+	cur := abs
+	for {
+		for _, marker := range markers {
+			if fi, err := os.Stat(filepath.Join(cur, marker)); err == nil && !fi.IsDir() {
+				return cur
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return abs
+}
+
+// Languages lists configured language ids (sorted; used by diagnostics).
+func (m *Manager) Languages() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.cfg.Servers))
+	for lang := range m.cfg.Servers {
+		out = append(out, lang)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// liveClients returns every currently-alive client (dead ones excluded so
+// callers never route work into a dead stream).
+func (m *Manager) liveClients() []*Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*Client, 0, len(m.clients))
+	for _, cl := range m.clients {
+		if cl.alive() {
+			out = append(out, cl)
+		}
+	}
+	return out
+}
+
+// clientForPath returns the client for path's language, if one is running.
+func (m *Manager) clientForPath(path string) *Client {
+	language := DetectLanguage(path)
+	if language == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cl := m.clients[language]
+	if cl != nil && !cl.alive() {
+		return nil
+	}
+	return cl
+}
+
+// Close shuts every live client down. Idempotent.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	clients := make([]*Client, 0, len(m.clients))
+	for _, cl := range m.clients {
+		clients = append(clients, cl)
+	}
+	m.clients = make(map[string]*Client)
+	m.mu.Unlock()
+	for _, cl := range clients {
+		cl.Shutdown()
+	}
+}
+
+// LanguageForPath detects the language id for a file path.
+func (m *Manager) LanguageForPath(path string) (string, error) {
+	lang := DetectLanguage(path)
+	if lang == "" {
+		return "", fmt.Errorf("lsp: cannot determine language for %q", path)
+	}
+	return lang, nil
+}
+
+// ConfigSnapshot returns the effective server table for diagnostics.
+func (m *Manager) ConfigSnapshot() map[string]config.LSPServerConfig {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]config.LSPServerConfig, len(m.cfg.Servers))
+	for lang, sc := range m.cfg.Servers {
+		out[lang] = sc
+	}
+	return out
+}
+
+// MaxResults returns the configured per-result cap.
+func (m *Manager) MaxResults() int { return m.cfg.LSPMaxResults() }
+
+// Timeout returns the configured per-request timeout.
+func (m *Manager) Timeout() time.Duration {
+	return time.Duration(m.cfg.LSPTimeout()) * time.Second
+}

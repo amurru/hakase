@@ -1,0 +1,538 @@
+// tools.go - the lsp_* agent tools (docs/lsp-tools/spec.md LT-004): one
+// diagnostics surface, three navigation surfaces, one symbol surface.
+// Paths resolve through the sandbox before any file URI reaches the
+// server; every list result is capped by lsp.max_results.
+package lsp
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"amurru/hakase/internal/sandbox"
+	"amurru/hakase/internal/util"
+
+	adkagent "google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+)
+
+// DiagnosticsToolInput is the lsp_diagnostics argument schema.
+type DiagnosticsToolInput struct {
+	Path     string `json:"path,omitempty" doc:"File to diagnose. Relative to the working directory. Omit to list every published diagnostic across all files."`
+	SettleMS int    `json:"settle_ms,omitempty" doc:"Milliseconds to wait for the server to finish publishing diagnostics after opening the file (default 750, max 5000)."`
+}
+
+// DiagnosticItem is one diagnostic rendered for the agent.
+type DiagnosticItem struct {
+	Path     string `json:"path"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column"`
+	EndLine  int    `json:"end_line,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Message  string `json:"message"`
+	Source   string `json:"source,omitempty"`
+}
+
+// FileDiagnostics groups one file's diagnostics.
+type FileDiagnostics struct {
+	Path        string           `json:"path"`
+	Diagnostics []DiagnosticItem `json:"diagnostics"`
+}
+
+// DiagnosticsToolOutput is the lsp_diagnostics return payload.
+type DiagnosticsToolOutput struct {
+	Files     []FileDiagnostics `json:"files,omitempty"`
+	Total     int               `json:"total"`
+	Truncated bool              `json:"truncated,omitempty"`
+	Note      string            `json:"note,omitempty"`
+}
+
+// PositionToolInput is the shared argument schema of definition/references/
+// hover: a file plus a 1-based line and column.
+type PositionToolInput struct {
+	Path      string `json:"path" doc:"File containing the symbol. Relative to the working directory."`
+	Line      int    `json:"line" doc:"1-based line of the symbol."`
+	Character int    `json:"character" doc:"1-based column of the symbol."`
+}
+
+// ReferencesToolInput adds include_declaration to the position schema.
+type ReferencesToolInput struct {
+	Path               string `json:"path" doc:"File containing the symbol. Relative to the working directory."`
+	Line               int    `json:"line" doc:"1-based line of the symbol."`
+	Character          int    `json:"character" doc:"1-based column of the symbol."`
+	IncludeDeclaration bool   `json:"include_declaration,omitempty" doc:"Include the declaration site among the references (default false)."`
+}
+
+// Location is one definition/reference hit.
+type Location struct {
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Column  int    `json:"column"`
+	Snippet string `json:"snippet,omitempty"`
+}
+
+// LocationsToolOutput is the lsp_definition/lsp_references return payload.
+type LocationsToolOutput struct {
+	Locations []Location `json:"locations"`
+	Truncated bool       `json:"truncated,omitempty"`
+}
+
+// HoverToolOutput is the lsp_hover return payload.
+type HoverToolOutput struct {
+	Contents string `json:"contents"`
+	Found    bool   `json:"found"`
+}
+
+// SymbolsToolInput is the lsp_symbols argument schema.
+type SymbolsToolInput struct {
+	Path  string `json:"path,omitempty" doc:"File to list symbols for (document symbols). Omit to search the whole workspace."`
+	Query string `json:"query,omitempty" doc:"Workspace symbol search query; requires omitting path."`
+}
+
+// SymbolItem is one symbol rendered for the agent.
+type SymbolItem struct {
+	Name     string       `json:"name"`
+	Kind     string       `json:"kind,omitempty"`
+	Path     string       `json:"path,omitempty"`
+	Line     int          `json:"line"`
+	Column   int          `json:"column"`
+	Children []SymbolItem `json:"children,omitempty"`
+}
+
+// SymbolsToolOutput is the lsp_symbols return payload.
+type SymbolsToolOutput struct {
+	Symbols   []SymbolItem `json:"symbols"`
+	Truncated bool         `json:"truncated,omitempty"`
+}
+
+// defaultSettleMS waits for push diagnostics after opening a file.
+const defaultSettleMS = 750
+
+// CreateTools builds the five lsp_* tools backed by m.
+func CreateTools(m *Manager, sb *sandbox.SandboxConfig, base string, logf func(format string, args ...any)) ([]tool.Tool, error) {
+	t := &lspTools{m: m, sb: sb, base: base, logf: logf}
+
+	diagnosticsTool, err := util.NewDocTool(functiontool.Config{
+		Name:        "lsp_diagnostics",
+		Description: "Returns compiler diagnostics (errors, warnings, hints) for a file or the whole workspace via the configured language server. Use after write_file to catch compile errors before declaring work done; fix them and call again until clean. Requires lsp.enabled=true in config.json.",
+	}, t.diagnostics)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_diagnostics: %w", err)
+	}
+	definitionTool, err := util.NewDocTool(functiontool.Config{
+		Name:        "lsp_definition",
+		Description: "Goes to the definition of the symbol at a 1-based line/column and returns its location(s) as path/line/column. Use instead of re-reading whole files when navigating a large codebase. Requires lsp.enabled=true in config.json.",
+	}, t.definition)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_definition: %w", err)
+	}
+	referencesTool, err := util.NewDocTool(functiontool.Config{
+		Name:        "lsp_references",
+		Description: "Finds every reference to the symbol at a 1-based line/column, returned as path/line/column locations. Use to enumerate exact edit sites before a rename or signature change instead of guessing with text search. Requires lsp.enabled=true in config.json.",
+	}, t.references)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_references: %w", err)
+	}
+	hoverTool, err := util.NewDocTool(functiontool.Config{
+		Name:        "lsp_hover",
+		Description: "Returns signature and type information (hover markdown) for the symbol at a 1-based line/column. Use while writing call sites to confirm parameter types without opening the definition. Requires lsp.enabled=true in config.json.",
+	}, t.hover)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_hover: %w", err)
+	}
+	symbolsTool, err := util.NewDocTool(functiontool.Config{
+		Name:        "lsp_symbols",
+		Description: "Lists document symbols (functions, types, methods) for a file, or searches workspace symbols by query - a cheap structural map before a refactor. Requires lsp.enabled=true in config.json.",
+	}, t.symbols)
+	if err != nil {
+		return nil, fmt.Errorf("lsp_symbols: %w", err)
+	}
+	return []tool.Tool{diagnosticsTool, definitionTool, referencesTool, hoverTool, symbolsTool}, nil
+}
+
+// lspTools holds the shared tool dependencies.
+type lspTools struct {
+	m    *Manager
+	sb   *sandbox.SandboxConfig
+	base string
+	logf func(format string, args ...any)
+}
+
+// resolveOpen resolves a tool path against the sandbox, reads the file and
+// syncs it to the right language server, returning the client, URI, and
+// text. One entry point keeps confinement and sync uniform across tools.
+func (t *lspTools) resolveOpen(ctx context.Context, rawPath string) (*Client, string, string, error) {
+	path, err := resolveInRoots(t.sb, t.base, rawPath, false)
+	if err != nil {
+		return nil, "", "", err
+	}
+	language := DetectLanguage(path)
+	if language == "" {
+		return nil, "", "", fmt.Errorf("lsp: cannot determine language for %q", rawPath)
+	}
+	client, err := t.m.ClientFor(ctx, language, t.dirOf(path))
+	if err != nil {
+		return nil, "", "", err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("lsp: reading %q: %w", path, err)
+	}
+	text := string(data)
+	uri := pathToURI(path)
+	if err := client.SyncDocument(uri, language, text); err != nil {
+		return nil, "", "", err
+	}
+	return client, uri, text, nil
+}
+
+// dirOf returns the directory of an absolute path.
+func (t *lspTools) dirOf(path string) string {
+	if idx := strings.LastIndexByte(path, '/'); idx > 0 {
+		return path[:idx]
+	}
+	return t.base
+}
+
+// toPosition converts agent 1-based line/column into a server-encoded
+// position.
+func (t *lspTools) toPosition(client *Client, uri string, line, character int) (position, error) {
+	if line < 1 || character < 1 {
+		return position{}, fmt.Errorf("lsp: line and character are 1-based (got line=%d, character=%d)", line, character)
+	}
+	return client.convertPosition(uri, line-1, character-1), nil
+}
+
+// diagnostics implements lsp_diagnostics.
+func (t *lspTools) diagnostics(_ adkagent.Context, in DiagnosticsToolInput) (DiagnosticsToolOutput, error) {
+	if in.Path == "" {
+		return t.allDiagnostics()
+	}
+	settle := in.SettleMS
+	if settle <= 0 {
+		settle = defaultSettleMS
+	}
+	if settle > 5000 {
+		settle = 5000
+	}
+	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	if err != nil {
+		return DiagnosticsToolOutput{}, err
+	}
+	// Push diagnostics arrive asynchronously: open, settle, drain.
+	time.Sleep(time.Duration(settle) * time.Millisecond)
+	diags := client.Diagnostics(uri)
+	if len(diags) == 0 {
+		// Give slow servers one extra bounded beat before concluding clean.
+		time.Sleep(time.Duration(settle) * time.Millisecond)
+		diags = client.Diagnostics(uri)
+	}
+	path := uriToPath(uri)
+	items := make([]DiagnosticItem, 0, len(diags))
+	for _, d := range diags {
+		items = append(items, t.renderDiagnostic(path, d))
+	}
+	out := DiagnosticsToolOutput{Total: len(items)}
+	if len(items) > t.m.MaxResults() {
+		items = items[:t.m.MaxResults()]
+		out.Truncated = true
+		out.Note = truncationNote(t.m.MaxResults())
+	}
+	out.Files = []FileDiagnostics{{Path: path, Diagnostics: items}}
+	return out, nil
+}
+
+// allDiagnostics drains every published diagnostic, newest view of the
+// workspace the server has pushed so far.
+func (t *lspTools) allDiagnostics() (DiagnosticsToolOutput, error) {
+	out := DiagnosticsToolOutput{}
+	cap0 := t.m.MaxResults()
+	for _, client := range t.m.liveClients() {
+		for uri, diags := range client.AllDiagnostics() {
+			if len(diags) == 0 {
+				continue
+			}
+			path := uriToPath(uri)
+			if path == "" {
+				path = uri
+			}
+			file := FileDiagnostics{Path: path}
+			for _, d := range diags {
+				if out.Total >= cap0 {
+					out.Truncated = true
+					out.Note = truncationNote(cap0)
+					break
+				}
+				file.Diagnostics = append(file.Diagnostics, t.renderDiagnostic(path, d))
+				out.Total++
+			}
+			out.Files = append(out.Files, file)
+		}
+	}
+	sort.Slice(out.Files, func(i, j int) bool { return out.Files[i].Path < out.Files[j].Path })
+	if out.Total == 0 {
+		out.Note = "no diagnostics published; open a file with a path argument to trigger analysis"
+	}
+	return out, nil
+}
+
+// renderDiagnostic converts a server diagnostic (server-encoded positions)
+// into an agent item with 1-based UTF-8 columns.
+func (t *lspTools) renderDiagnostic(path string, d diagnostic) DiagnosticItem {
+	enc := t.encodingFor(path)
+	item := DiagnosticItem{
+		Path:     path,
+		Line:     d.Range.Start.Line + 1,
+		Column:   displayColumn(path, d.Range.Start, enc) + 1,
+		EndLine:  d.Range.End.Line + 1,
+		Severity: d.severityName(),
+		Message:  d.Message,
+		Source:   d.Source,
+	}
+	return item
+}
+
+// definition implements lsp_definition.
+func (t *lspTools) definition(_ adkagent.Context, in PositionToolInput) (LocationsToolOutput, error) {
+	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	if err != nil {
+		return LocationsToolOutput{}, err
+	}
+	pos, err := t.toPosition(client, uri, in.Line, in.Character)
+	if err != nil {
+		return LocationsToolOutput{}, err
+	}
+	var result locationOrLocations
+	if err := client.Request(context.Background(), methodDefinition, textDocumentPositionParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &result); err != nil {
+		return LocationsToolOutput{}, err
+	}
+	return t.renderLocations(result.Locations)
+}
+
+// references implements lsp_references.
+func (t *lspTools) references(_ adkagent.Context, in ReferencesToolInput) (LocationsToolOutput, error) {
+	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	if err != nil {
+		return LocationsToolOutput{}, err
+	}
+	pos, err := t.toPosition(client, uri, in.Line, in.Character)
+	if err != nil {
+		return LocationsToolOutput{}, err
+	}
+	var result locationOrLocations
+	if err := client.Request(context.Background(), methodReferences, referenceParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Position:     pos,
+		Context:      referenceContext{IncludeDeclaration: in.IncludeDeclaration},
+	}, &result); err != nil {
+		return LocationsToolOutput{}, err
+	}
+	return t.renderLocations(result.Locations)
+}
+
+// hover implements lsp_hover.
+func (t *lspTools) hover(_ adkagent.Context, in PositionToolInput) (HoverToolOutput, error) {
+	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	if err != nil {
+		return HoverToolOutput{}, err
+	}
+	pos, err := t.toPosition(client, uri, in.Line, in.Character)
+	if err != nil {
+		return HoverToolOutput{}, err
+	}
+	var result hoverResult
+	if err := client.Request(context.Background(), methodHover, textDocumentPositionParams{
+		TextDocument: textDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &result); err != nil {
+		return HoverToolOutput{}, err
+	}
+	return HoverToolOutput{Contents: result.Contents, Found: result.Contents != ""}, nil
+}
+
+// symbols implements lsp_symbols: document symbols with a path, workspace
+// symbol search with a query.
+func (t *lspTools) symbols(_ adkagent.Context, in SymbolsToolInput) (SymbolsToolOutput, error) {
+	if in.Query != "" {
+		return t.workspaceSymbols(in.Query)
+	}
+	if in.Path == "" {
+		return SymbolsToolOutput{}, fmt.Errorf("lsp: provide path (document symbols) or query (workspace symbols)")
+	}
+	client, uri, _, err := t.resolveOpen(context.Background(), in.Path)
+	if err != nil {
+		return SymbolsToolOutput{}, err
+	}
+	var result symbolResult
+	if err := client.Request(context.Background(), methodDocumentSymbol, textDocumentIdentifier{URI: uri}, &result); err != nil {
+		return SymbolsToolOutput{}, err
+	}
+	path := uriToPath(uri)
+	out := SymbolsToolOutput{}
+	cap0 := t.m.MaxResults()
+	count := 0
+	var walk func(items []documentSymbolItem, parent *SymbolItem)
+	walk = func(items []documentSymbolItem, parent *SymbolItem) {
+		for _, it := range items {
+			if count >= cap0 {
+				out.Truncated = true
+				return
+			}
+			item := t.renderSymbol(it, path)
+			count++
+			if parent == nil {
+				out.Symbols = append(out.Symbols, item)
+				walk(it.Children, &out.Symbols[len(out.Symbols)-1])
+			} else {
+				parent.Children = append(parent.Children, item)
+				walk(it.Children, &parent.Children[len(parent.Children)-1])
+			}
+		}
+	}
+	walk(result.Symbols, nil)
+	return out, nil
+}
+
+// workspaceSymbols runs workspace/symbol and caps results. The method
+// answers SymbolInformation[] per LSP 3.17.
+func (t *lspTools) workspaceSymbols(query string) (SymbolsToolOutput, error) {
+	clients := t.m.liveClients()
+	if len(clients) == 0 {
+		return SymbolsToolOutput{}, fmt.Errorf("lsp: no language server is running yet; call lsp_symbols with a path first")
+	}
+	client := clients[0]
+	var result []symbolInformation
+	if err := client.Request(context.Background(), methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
+		return SymbolsToolOutput{}, err
+	}
+	out := SymbolsToolOutput{}
+	cap0 := t.m.MaxResults()
+	for _, si := range result {
+		if len(out.Symbols) >= cap0 {
+			out.Truncated = true
+			break
+		}
+		path := uriToPath(si.Location.URI)
+		if path == "" {
+			path = si.Location.URI
+		}
+		enc := t.encodingFor(path)
+		out.Symbols = append(out.Symbols, SymbolItem{
+			Name:   si.Name,
+			Kind:   symbolKindName(si.Kind),
+			Path:   path,
+			Line:   si.Location.Range.Start.Line + 1,
+			Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
+		})
+	}
+	return out, nil
+}
+
+// renderLocations converts server locations to capped agent output.
+func (t *lspTools) renderLocations(locs []location) (LocationsToolOutput, error) {
+	out := LocationsToolOutput{}
+	cap0 := t.m.MaxResults()
+	for _, loc := range locs {
+		if loc.URI == "" {
+			continue
+		}
+		if len(out.Locations) >= cap0 {
+			out.Truncated = true
+			break
+		}
+		path := uriToPath(loc.URI)
+		if path == "" {
+			path = loc.URI
+		}
+		enc := t.encodingFor(path)
+		out.Locations = append(out.Locations, Location{
+			Path:    path,
+			Line:    loc.Range.Start.Line + 1,
+			Column:  displayColumn(path, loc.Range.Start, enc) + 1,
+			Snippet: t.snippet(path, loc.Range.Start.Line),
+		})
+	}
+	return out, nil
+}
+
+// snippet returns the target line's text (bounded) for context.
+func (t *lspTools) snippet(path string, line int) string {
+	if line < 0 {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	if line >= len(lines) {
+		return ""
+	}
+	s := strings.TrimRight(lines[line], "\r")
+	const maxSnippet = 200
+	if len(s) > maxSnippet {
+		s = s[:maxSnippet] + "..."
+	}
+	return s
+}
+
+// renderSymbol converts one document symbol to an agent item.
+func (t *lspTools) renderSymbol(it documentSymbolItem, path string) SymbolItem {
+	enc := t.encodingFor(path)
+	return SymbolItem{
+		Name:   it.Name,
+		Kind:   symbolKindName(it.Kind),
+		Path:   path,
+		Line:   it.Range.Start.Line + 1,
+		Column: displayColumn(path, it.Range.Start, enc) + 1,
+	}
+}
+
+// encodingFor returns the position encoding of the client owning path's
+// language (utf-16 fallback when unknown).
+func (t *lspTools) encodingFor(path string) string {
+	client := t.m.clientForPath(path)
+	if client == nil {
+		return positionEncodingUTF16
+	}
+	return client.PositionEncoding()
+}
+
+// displayColumn converts a server-encoded position into a zero-based UTF-8
+// column using the file's text from disk.
+func displayColumn(path string, pos position, encoding string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return pos.Character
+	}
+	return fromServerPosition(string(data), pos.Line, pos.Character, encoding)
+}
+
+// symbolKindName renders the LSP SymbolKind enum subset.
+func symbolKindName(kind int) string {
+	names := map[int]string{
+		1: "file", 2: "module", 3: "namespace", 4: "package", 5: "class",
+		6: "method", 7: "property", 8: "field", 9: "constructor", 10: "enum",
+		11: "interface", 12: "function", 13: "variable", 14: "constant",
+		15: "string", 16: "number", 17: "boolean", 18: "array", 19: "object",
+		20: "key", 21: "null", 22: "enum-member", 23: "struct", 24: "event",
+		25: "operator", 26: "type-parameter",
+	}
+	if n, ok := names[kind]; ok {
+		return n
+	}
+	return strconv.Itoa(kind)
+}
+
+// truncationNote explains a capped result list.
+func truncationNote(cap0 int) string {
+	return fmt.Sprintf("results capped at %d (lsp.max_results); narrow the query or raise the cap", cap0)
+}

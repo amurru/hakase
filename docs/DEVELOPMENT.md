@@ -62,6 +62,8 @@ hakase/
 │   ├── interfaces/             # Shared contracts (approval/clarify gates, notifiers, log funcs)
 │   ├── knowledge/              # Knowledge base: note storage, [[wikilinks]], relevance-ranked
 │   │                           #   search, the eight knowledge tools
+│   ├── lsp/                    # LSP client (JSON-RPC 2.0 over stdio): language-server manager
+│   │                           #   and the lsp_* code intelligence tools (config-gated, off)
 │   ├── mcp/                    # MCP client: multi-server manager (stdio + streamable HTTP)
 │   ├── sandbox/                # Workspace path confinement, bubblewrap (bwrap) subprocess
 │   │                           #   isolation, system_exec, sandbox-aware file ops
