@@ -379,8 +379,15 @@ func (s *fakeServer) methodsSnapshot() []string {
 func TestShutdownSequence(t *testing.T) {
 	client, s := newTestClient(t, nil)
 	client.Shutdown()
-	if !s.sawShutdown() || !s.received(methodExit) {
-		t.Fatalf("shutdown handshake incomplete: shutdown=%v exit=%v", s.sawShutdown(), s.received(methodExit))
+	// The kill fires before the fake server drains the exit notification
+	// from the pipe, so poll briefly instead of asserting inline.
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.sawShutdown() || !s.received(methodExit) {
+		if time.Now().After(deadline) {
+			t.Fatalf("shutdown handshake incomplete: shutdown=%v exit=%v methods=%v",
+				s.sawShutdown(), s.received(methodExit), s.methodsSnapshot())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !s.proc.wasKilled() {
 		t.Fatal("process was not killed after shutdown")
