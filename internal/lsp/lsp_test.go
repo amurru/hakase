@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,6 +88,7 @@ type fakeServer struct {
 	methods  []string
 	handlers map[string]func(id int64, params json.RawMessage) (any, *responseError)
 	exitNow  chan struct{}
+	done     chan struct{}
 	shutdown bool
 }
 
@@ -105,13 +107,23 @@ func startFakeServer(t *testing.T, handlers map[string]func(id int64, params jso
 		reader:   bufio.NewReader(serverRead),
 		handlers: handlers,
 		exitNow:  make(chan struct{}),
+		done:     make(chan struct{}),
 	}
 	go s.serve()
+	// Once serve returns (the client closed its stdin), close the
+	// server-side pipe ends so the client's read loop unblocks too and no
+	// pipe-backed goroutine outlives the test.
+	go func() {
+		<-s.done
+		serverRead.Close()
+		serverWrite.Close()
+	}()
 	return s
 }
 
 // serve reads framed messages until exit or stream end.
 func (s *fakeServer) serve() {
+	defer close(s.done)
 	for {
 		msg, err := readMessage(s.reader)
 		if err != nil {
@@ -839,6 +851,7 @@ func TestReferencesPagination(t *testing.T) {
 	os.WriteFile(dir+"/use.go", []byte("package main\nfunc use() { helper() }\n"), 0o600)
 
 	m := newManagerForTools(t, dir)
+	t.Cleanup(func() { m.Close() })
 	m.cfg.MaxResults = 2
 	lt := &lspTools{m: m, sb: nil, base: dir}
 	page1, err := lt.references(nil, ReferencesToolInput{Path: "main.go", Line: 2, Character: 22})
@@ -869,6 +882,7 @@ func TestDiagnosticsPagination(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(dir+"/main.go", []byte("package main\nfunc main() { helper() }\n"), 0o600)
 	m := newManagerForTools(t, dir)
+	t.Cleanup(func() { m.Close() })
 	m.cfg.MaxResults = 2
 	lt := &lspTools{m: m, sb: nil, base: dir}
 	page1, err := lt.diagnostics(nil, DiagnosticsToolInput{Path: "main.go", SettleMS: 50})
@@ -911,6 +925,7 @@ func TestWorkspaceSymbolsPagination(t *testing.T) {
 			return s.proc, nil
 		},
 	}
+	t.Cleanup(func() { m.Close() })
 	m.cfg.MaxResults = 2
 	lt := &lspTools{m: m, sb: nil, base: dir}
 	if _, err := lt.symbols(nil, SymbolsToolInput{Path: "main.go"}); err != nil {
@@ -958,6 +973,7 @@ func TestDocumentSymbolsPagination(t *testing.T) {
 			return s.proc, nil
 		},
 	}
+	t.Cleanup(func() { m.Close() })
 	m.cfg.MaxResults = 2
 	lt := &lspTools{m: m, sb: nil, base: dir}
 	page1, err := lt.symbols(nil, SymbolsToolInput{Path: "main.go"})
@@ -975,6 +991,89 @@ func TestDocumentSymbolsPagination(t *testing.T) {
 		t.Fatalf("symbols page2: %v", err)
 	}
 	if page2.Total != 3 || page2.HasMore || len(page2.Symbols) != 1 || page2.Symbols[0].Name != "third" {
+		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+func goSymbols(dir string) []symbolInformation {
+	loc := location{URI: pathToURI(dir + "/main.go"), Range: rangeSpan{Start: position{Line: 1, Character: 0}, End: position{Line: 1, Character: 4}}}
+	return []symbolInformation{
+		{Name: "go-a", Kind: 12, Location: loc},
+		{Name: "go-b", Kind: 12, Location: loc},
+	}
+}
+
+func pySymbols(dir string) []symbolInformation {
+	loc := location{URI: pathToURI(dir + "/main.py"), Range: rangeSpan{Start: position{Line: 0, Character: 0}, End: position{Line: 0, Character: 4}}}
+	return []symbolInformation{
+		{Name: "py-a", Kind: 12, Location: loc},
+		{Name: "py-b", Kind: 12, Location: loc},
+	}
+}
+
+// TestPaginateLimitOverflow pins that a huge configured limit cannot
+// overflow the end-index arithmetic.
+func TestPaginateLimitOverflow(t *testing.T) {
+	items := []int{1, 2, 3}
+	window, total, next, hasMore := paginate(items, 1, math.MaxInt)
+	if total != 3 || hasMore || next != 0 || len(window) != 2 || window[0] != 2 || window[1] != 3 {
+		t.Fatalf("paginate(MaxInt) = %v total %d next %d hasMore %v", window, total, next, hasMore)
+	}
+	window, total, next, hasMore = paginate(items, 0, math.MaxInt)
+	if total != 3 || hasMore || next != 0 || len(window) != 3 {
+		t.Fatalf("paginate(MaxInt, 0) = %v total %d next %d hasMore %v", window, total, next, hasMore)
+	}
+}
+
+// TestWorkspaceSymbolsMultiServerOrder pins deterministic merge order
+// across two live servers: pages tile every symbol exactly once.
+func TestWorkspaceSymbolsMultiServerOrder(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/main.go", []byte("package main\nfunc main() {}\n"), 0o600)
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{dir},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			s := startFakeServer(t, nil)
+			s.mu.Lock()
+			if strings.Contains(command, "pyright") {
+				s.handlers[methodWorkspaceSymbol] = func(id int64, params json.RawMessage) (any, *responseError) {
+					return pySymbols(dir), nil
+				}
+			} else {
+				s.handlers[methodWorkspaceSymbol] = func(id int64, params json.RawMessage) (any, *responseError) {
+					return goSymbols(dir), nil
+				}
+			}
+			s.mu.Unlock()
+			return s.proc, nil
+		},
+	}
+	t.Cleanup(func() { m.Close() })
+	m.cfg.MaxResults = 2
+	ctx := context.Background()
+	if _, err := m.ClientFor(ctx, "go", dir); err != nil {
+		t.Fatalf("ClientFor go: %v", err)
+	}
+	if _, err := m.ClientFor(ctx, "python", dir); err != nil {
+		t.Fatalf("ClientFor python: %v", err)
+	}
+	lt := &lspTools{m: m, sb: nil, base: dir}
+	page1, err := lt.symbols(nil, SymbolsToolInput{Query: "sym"})
+	if err != nil {
+		t.Fatalf("symbols: %v", err)
+	}
+	if page1.Total != 4 || !page1.HasMore || page1.NextOffset != 2 || len(page1.Symbols) != 2 ||
+		page1.Symbols[0].Name != "go-a" || page1.Symbols[1].Name != "go-b" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2, err := lt.symbols(nil, SymbolsToolInput{Query: "sym", Offset: page1.NextOffset})
+	if err != nil {
+		t.Fatalf("symbols page2: %v", err)
+	}
+	if page2.Total != 4 || page2.HasMore || len(page2.Symbols) != 2 ||
+		page2.Symbols[0].Name != "py-a" || page2.Symbols[1].Name != "py-b" {
 		t.Fatalf("page2 = %+v", page2)
 	}
 }

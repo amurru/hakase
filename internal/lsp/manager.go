@@ -230,6 +230,30 @@ func (m *Manager) liveClients() []*Client {
 	return out
 }
 
+// liveClientsOrdered returns the live clients sorted by their language
+// key, so merges across several servers are deterministic between calls
+// (liveClients enumerates a map).
+func (m *Manager) liveClientsOrdered() []*Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type langClient struct {
+		lang string
+		cl   *Client
+	}
+	pairs := make([]langClient, 0, len(m.clients))
+	for lang, cl := range m.clients {
+		if cl.alive() {
+			pairs = append(pairs, langClient{lang, cl})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].lang < pairs[j].lang })
+	out := make([]*Client, 0, len(pairs))
+	for _, p := range pairs {
+		out = append(out, p.cl)
+	}
+	return out
+}
+
 // clientForPath returns the client for path's language, if one is running.
 func (m *Manager) clientForPath(path string) *Client {
 	language := DetectLanguage(path)

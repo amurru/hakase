@@ -149,9 +149,12 @@ func paginate[T any](items []T, offset, limit int) (window []T, total, next int,
 	if offset > total {
 		offset = total
 	}
-	end := offset + limit
-	if end > total {
-		end = total
+	// Bound the page length before adding it to the offset: a huge limit
+	// (config passes ints through unchanged) must not overflow.
+	remaining := total - offset
+	end := total
+	if limit < remaining {
+		end = offset + limit
 	}
 	hasMore = end < total
 	if hasMore {
@@ -516,11 +519,11 @@ func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsTo
 }
 
 // workspaceSymbols runs workspace/symbol on every live language server and
-// merges the results under one cap, so a symbol known to any running
-// server is found regardless of map iteration order. The method answers
-// SymbolInformation[] per LSP 3.17.
+// merges the results in deterministic (language) order under one cap, so
+// paging across several servers returns each symbol exactly once. The
+// method answers SymbolInformation[] per LSP 3.17.
 func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset int) (SymbolsToolOutput, error) {
-	clients := t.m.liveClients()
+	clients := t.m.liveClientsOrdered()
 	if len(clients) == 0 {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: no language server is running yet; call lsp_symbols with a path first")
 	}
