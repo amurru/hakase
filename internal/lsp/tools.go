@@ -26,6 +26,7 @@ import (
 type DiagnosticsToolInput struct {
 	Path     string `json:"path,omitempty" doc:"File to diagnose. Relative to the working directory. Omit to list every published diagnostic across all files."`
 	SettleMS int    `json:"settle_ms,omitempty" doc:"Milliseconds to wait for the server to finish publishing diagnostics after opening the file (default 750, max 5000)."`
+	Offset   int    `json:"offset,omitempty" doc:"0-based index into the full result list; pass next_offset from a previous page. Default 0."`
 }
 
 // DiagnosticItem is one diagnostic rendered for the agent.
@@ -47,10 +48,12 @@ type FileDiagnostics struct {
 
 // DiagnosticsToolOutput is the lsp_diagnostics return payload.
 type DiagnosticsToolOutput struct {
-	Files     []FileDiagnostics `json:"files,omitempty"`
-	Total     int               `json:"total"`
-	Truncated bool              `json:"truncated,omitempty"`
-	Note      string            `json:"note,omitempty"`
+	Files      []FileDiagnostics `json:"files,omitempty"`
+	Total      int               `json:"total"`
+	Truncated  bool              `json:"truncated,omitempty"`
+	Note       string            `json:"note,omitempty"`
+	NextOffset int               `json:"next_offset,omitempty" doc:"Offset to pass as the next call's offset when has_more."`
+	HasMore    bool              `json:"has_more,omitempty"`
 }
 
 // PositionToolInput is the shared argument schema of definition/references/
@@ -61,12 +64,22 @@ type PositionToolInput struct {
 	Character int    `json:"character" doc:"1-based column of the symbol."`
 }
 
+// DefinitionToolInput adds pagination to the position schema for
+// lsp_definition, which can return several locations (e.g. overload sites).
+type DefinitionToolInput struct {
+	Path      string `json:"path" doc:"File containing the symbol. Relative to the working directory."`
+	Line      int    `json:"line" doc:"1-based line of the symbol."`
+	Character int    `json:"character" doc:"1-based column of the symbol."`
+	Offset    int    `json:"offset,omitempty" doc:"0-based index into the full result list; pass next_offset from a previous page. Default 0."`
+}
+
 // ReferencesToolInput adds include_declaration to the position schema.
 type ReferencesToolInput struct {
 	Path               string `json:"path" doc:"File containing the symbol. Relative to the working directory."`
 	Line               int    `json:"line" doc:"1-based line of the symbol."`
 	Character          int    `json:"character" doc:"1-based column of the symbol."`
 	IncludeDeclaration bool   `json:"include_declaration,omitempty" doc:"Include the declaration site among the references (default false)."`
+	Offset             int    `json:"offset,omitempty" doc:"0-based index into the full result list; pass next_offset from a previous page. Default 0."`
 }
 
 // Location is one definition/reference hit.
@@ -79,8 +92,11 @@ type Location struct {
 
 // LocationsToolOutput is the lsp_definition/lsp_references return payload.
 type LocationsToolOutput struct {
-	Locations []Location `json:"locations"`
-	Truncated bool       `json:"truncated,omitempty"`
+	Locations  []Location `json:"locations"`
+	Total      int        `json:"total"`
+	Truncated  bool       `json:"truncated,omitempty"`
+	NextOffset int        `json:"next_offset,omitempty" doc:"Offset to pass as the next call's offset when has_more."`
+	HasMore    bool       `json:"has_more,omitempty"`
 }
 
 // HoverToolOutput is the lsp_hover return payload.
@@ -91,8 +107,9 @@ type HoverToolOutput struct {
 
 // SymbolsToolInput is the lsp_symbols argument schema.
 type SymbolsToolInput struct {
-	Path  string `json:"path,omitempty" doc:"File to list symbols for (document symbols). Omit to search the whole workspace."`
-	Query string `json:"query,omitempty" doc:"Workspace symbol search query; requires omitting path."`
+	Path   string `json:"path,omitempty" doc:"File to list symbols for (document symbols). Omit to search the whole workspace."`
+	Query  string `json:"query,omitempty" doc:"Workspace symbol search query; requires omitting path."`
+	Offset int    `json:"offset,omitempty" doc:"0-based index into the full result list; pass next_offset from a previous page. Document symbols page over top-level entries (children come whole). Default 0."`
 }
 
 // SymbolItem is one symbol rendered for the agent.
@@ -107,12 +124,41 @@ type SymbolItem struct {
 
 // SymbolsToolOutput is the lsp_symbols return payload.
 type SymbolsToolOutput struct {
-	Symbols   []SymbolItem `json:"symbols"`
-	Truncated bool         `json:"truncated,omitempty"`
+	Symbols    []SymbolItem `json:"symbols"`
+	Total      int          `json:"total"`
+	Truncated  bool         `json:"truncated,omitempty"`
+	NextOffset int          `json:"next_offset,omitempty" doc:"Offset to pass as the next call's offset when has_more."`
+	HasMore    bool         `json:"has_more,omitempty"`
 }
 
 // defaultSettleMS waits for push diagnostics after opening a file.
 const defaultSettleMS = 750
+
+// paginate slices the full result list into the page at offset under
+// limit. It returns the window plus the fields list outputs report:
+// total, the offset to pass for the next page (0 when done), and whether
+// more results follow this one.
+func paginate[T any](items []T, offset, limit int) (window []T, total, next int, hasMore bool) {
+	total = len(items)
+	if limit <= 0 {
+		return items, total, 0, false
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > total {
+		offset = total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	hasMore = end < total
+	if hasMore {
+		next = end
+	}
+	return items[offset:end], total, next, hasMore
+}
 
 // CreateTools builds the five lsp_* tools backed by m.
 func CreateTools(m *Manager, sb *sandbox.SandboxConfig, base string, logf func(format string, args ...any)) ([]tool.Tool, error) {
@@ -217,7 +263,7 @@ func (t *lspTools) toPosition(client *Client, uri string, line, character int) (
 // diagnostics implements lsp_diagnostics.
 func (t *lspTools) diagnostics(ctx adkagent.Context, in DiagnosticsToolInput) (DiagnosticsToolOutput, error) {
 	if in.Path == "" {
-		return t.allDiagnostics()
+		return t.allDiagnostics(in.Offset)
 	}
 	settle := in.SettleMS
 	if settle <= 0 {
@@ -246,16 +292,20 @@ func (t *lspTools) diagnostics(ctx adkagent.Context, in DiagnosticsToolInput) (D
 		diags = client.Diagnostics(uri)
 	}
 	path := uriToPath(uri)
-	out := DiagnosticsToolOutput{Total: len(diags)}
 	// Cap before rendering: displayColumn reads the file, so never do
 	// that work for diagnostics that will be dropped.
-	if len(diags) > t.m.MaxResults() {
-		diags = diags[:t.m.MaxResults()]
-		out.Truncated = true
+	window, total, next, hasMore := paginate(diags, in.Offset, t.m.MaxResults())
+	out := DiagnosticsToolOutput{
+		Total:      total,
+		Truncated:  hasMore || in.Offset > 0,
+		NextOffset: next,
+		HasMore:    hasMore,
+	}
+	if hasMore {
 		out.Note = truncationNote(t.m.MaxResults())
 	}
-	items := make([]DiagnosticItem, 0, len(diags))
-	for _, d := range diags {
+	items := make([]DiagnosticItem, 0, len(window))
+	for _, d := range window {
 		items = append(items, t.renderDiagnosticWithText(path, d, text))
 	}
 	out.Files = []FileDiagnostics{{Path: path, Diagnostics: items}}
@@ -275,51 +325,52 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 // allDiagnostics drains every published diagnostic, newest view of the
-// workspace the server has pushed so far. Traversal stops at the cap so
-// capped results do not carry hundreds of empty file entries.
-func (t *lspTools) allDiagnostics() (DiagnosticsToolOutput, error) {
-	out := DiagnosticsToolOutput{}
+// workspace the server has pushed so far. Results are flattened in path
+// order and paginated, so consecutive pages tile the full list.
+func (t *lspTools) allDiagnostics(offset int) (DiagnosticsToolOutput, error) {
 	cap0 := t.m.MaxResults()
-	// Snapshot all (client, uri, diags) triples first, then sort by path so
-	// the cap cuts deterministically instead of by map iteration order.
-	type group struct {
-		path  string
-		diags []diagnostic
+	// Snapshot all (path, diagnostic) pairs first, then sort by path so
+	// pages are deterministic instead of map iteration order.
+	type flatDiag struct {
+		path string
+		d    diagnostic
 	}
-	var groups []group
+	var flat []flatDiag
 	for _, client := range t.m.liveClients() {
 		for uri, diags := range client.AllDiagnostics() {
-			if len(diags) == 0 {
-				continue
-			}
 			path := uriToPath(uri)
 			if path == "" {
 				path = uri
 			}
-			groups = append(groups, group{path: path, diags: diags})
-		}
-	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].path < groups[j].path })
-	for _, g := range groups {
-		if out.Total >= cap0 {
-			out.Truncated = true
-			out.Note = truncationNote(cap0)
-			break
-		}
-		file := FileDiagnostics{Path: g.path}
-		for _, d := range g.diags {
-			if out.Total >= cap0 {
-				out.Truncated = true
-				out.Note = truncationNote(cap0)
-				break
+			for _, d := range diags {
+				flat = append(flat, flatDiag{path: path, d: d})
 			}
-			file.Diagnostics = append(file.Diagnostics, t.renderDiagnostic(g.path, d))
-			out.Total++
 		}
-		out.Files = append(out.Files, file)
 	}
-	if out.Total == 0 {
+	sort.Slice(flat, func(i, j int) bool {
+		if flat[i].path != flat[j].path {
+			return flat[i].path < flat[j].path
+		}
+		return flat[i].d.Range.Start.Line < flat[j].d.Range.Start.Line
+	})
+	window, total, next, hasMore := paginate(flat, offset, cap0)
+	out := DiagnosticsToolOutput{
+		Total:      total,
+		Truncated:  hasMore || offset > 0,
+		NextOffset: next,
+		HasMore:    hasMore,
+	}
+	if total == 0 {
 		out.Note = "no diagnostics published; open a file with a path argument to trigger analysis"
+	} else if hasMore {
+		out.Note = truncationNote(cap0)
+	}
+	for _, fd := range window {
+		if n := len(out.Files); n > 0 && out.Files[n-1].Path == fd.path {
+			out.Files[n-1].Diagnostics = append(out.Files[n-1].Diagnostics, t.renderDiagnostic(fd.path, fd.d))
+			continue
+		}
+		out.Files = append(out.Files, FileDiagnostics{Path: fd.path, Diagnostics: []DiagnosticItem{t.renderDiagnostic(fd.path, fd.d)}})
 	}
 	return out, nil
 }
@@ -355,7 +406,7 @@ func (t *lspTools) renderDiagnosticWithText(path string, d diagnostic, text stri
 }
 
 // definition implements lsp_definition.
-func (t *lspTools) definition(ctx adkagent.Context, in PositionToolInput) (LocationsToolOutput, error) {
+func (t *lspTools) definition(ctx adkagent.Context, in DefinitionToolInput) (LocationsToolOutput, error) {
 	cctx := ctxOrBackground(ctx)
 	client, uri, _, err := t.resolveOpen(cctx, in.Path)
 	if err != nil {
@@ -372,7 +423,7 @@ func (t *lspTools) definition(ctx adkagent.Context, in PositionToolInput) (Locat
 	}, &result); err != nil {
 		return LocationsToolOutput{}, err
 	}
-	return t.renderLocations(result.Locations)
+	return t.renderLocations(result.Locations, in.Offset)
 }
 
 // references implements lsp_references.
@@ -394,7 +445,7 @@ func (t *lspTools) references(ctx adkagent.Context, in ReferencesToolInput) (Loc
 	}, &result); err != nil {
 		return LocationsToolOutput{}, err
 	}
-	return t.renderLocations(result.Locations)
+	return t.renderLocations(result.Locations, in.Offset)
 }
 
 // hover implements lsp_hover.
@@ -423,7 +474,7 @@ func (t *lspTools) hover(ctx adkagent.Context, in PositionToolInput) (HoverToolO
 func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsToolOutput, error) {
 	cctx := ctxOrBackground(ctx)
 	if in.Query != "" {
-		return t.workspaceSymbols(cctx, in.Query)
+		return t.workspaceSymbols(cctx, in.Query, in.Offset)
 	}
 	if in.Path == "" {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: provide path (document symbols) or query (workspace symbols)")
@@ -439,18 +490,18 @@ func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsTo
 		return SymbolsToolOutput{}, err
 	}
 	path := uriToPath(uri)
-	out := SymbolsToolOutput{}
 	cap0 := t.m.MaxResults()
-	count := 0
+	window, total, next, hasMore := paginate(result.Symbols, in.Offset, cap0)
+	out := SymbolsToolOutput{
+		Total:      total,
+		Truncated:  hasMore || in.Offset > 0,
+		NextOffset: next,
+		HasMore:    hasMore,
+	}
 	var walk func(items []documentSymbolItem, parent *SymbolItem)
 	walk = func(items []documentSymbolItem, parent *SymbolItem) {
 		for _, it := range items {
-			if count >= cap0 {
-				out.Truncated = true
-				return
-			}
 			item := t.renderSymbol(it, path)
-			count++
 			if parent == nil {
 				out.Symbols = append(out.Symbols, item)
 				walk(it.Children, &out.Symbols[len(out.Symbols)-1])
@@ -460,7 +511,7 @@ func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsTo
 			}
 		}
 	}
-	walk(result.Symbols, nil)
+	walk(window, nil)
 	return out, nil
 }
 
@@ -468,15 +519,15 @@ func (t *lspTools) symbols(ctx adkagent.Context, in SymbolsToolInput) (SymbolsTo
 // merges the results under one cap, so a symbol known to any running
 // server is found regardless of map iteration order. The method answers
 // SymbolInformation[] per LSP 3.17.
-func (t *lspTools) workspaceSymbols(ctx context.Context, query string) (SymbolsToolOutput, error) {
+func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset int) (SymbolsToolOutput, error) {
 	clients := t.m.liveClients()
 	if len(clients) == 0 {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: no language server is running yet; call lsp_symbols with a path first")
 	}
-	out := SymbolsToolOutput{}
 	cap0 := t.m.MaxResults()
 	succeeded := 0
 	var firstErr error
+	var all []symbolInformation
 	for _, client := range clients {
 		var result []symbolInformation
 		if err := client.Request(ctx, methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
@@ -489,50 +540,55 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string) (SymbolsT
 			continue
 		}
 		succeeded++
-		for _, si := range result {
-			if len(out.Symbols) >= cap0 {
-				out.Truncated = true
-				break
-			}
-			path := uriToPath(si.Location.URI)
-			if path == "" {
-				path = si.Location.URI
-			}
-			enc := t.encodingFor(path)
-			out.Symbols = append(out.Symbols, SymbolItem{
-				Name:   si.Name,
-				Kind:   symbolKindName(si.Kind),
-				Path:   path,
-				Line:   si.Location.Range.Start.Line + 1,
-				Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
-			})
-		}
-		if out.Truncated {
-			break
-		}
+		all = append(all, result...)
 	}
 	if succeeded == 0 && firstErr != nil {
 		return SymbolsToolOutput{}, fmt.Errorf("lsp: workspace/symbol failed on every running server: %w", firstErr)
 	}
+	window, total, next, hasMore := paginate(all, offset, cap0)
+	out := SymbolsToolOutput{
+		Total:      total,
+		Truncated:  hasMore || offset > 0,
+		NextOffset: next,
+		HasMore:    hasMore,
+	}
+	for _, si := range window {
+		path := uriToPath(si.Location.URI)
+		if path == "" {
+			path = si.Location.URI
+		}
+		enc := t.encodingFor(path)
+		out.Symbols = append(out.Symbols, SymbolItem{
+			Name:   si.Name,
+			Kind:   symbolKindName(si.Kind),
+			Path:   path,
+			Line:   si.Location.Range.Start.Line + 1,
+			Column: displayColumn(path, si.Location.Range.Start, enc) + 1,
+		})
+	}
 	return out, nil
 }
 
-// renderLocations converts server locations to capped agent output.
-// Server-returned paths are confinement-checked before any file read:
-// a language server can name files outside the approved roots (standard
-// library, module caches), and those are reported without snippets and
-// with the server's own column instead of being read.
-func (t *lspTools) renderLocations(locs []location) (LocationsToolOutput, error) {
-	out := LocationsToolOutput{}
-	cap0 := t.m.MaxResults()
+// renderLocations converts server locations to one capped page of agent
+// output. Server-returned paths are confinement-checked before any file
+// read: a language server can name files outside the approved roots
+// (standard library, module caches), and those are reported without
+// snippets and with the server's own column instead of being read.
+func (t *lspTools) renderLocations(locs []location, offset int) (LocationsToolOutput, error) {
+	valid := make([]location, 0, len(locs))
 	for _, loc := range locs {
-		if loc.URI == "" {
-			continue
+		if loc.URI != "" {
+			valid = append(valid, loc)
 		}
-		if len(out.Locations) >= cap0 {
-			out.Truncated = true
-			break
-		}
+	}
+	window, total, next, hasMore := paginate(valid, offset, t.m.MaxResults())
+	out := LocationsToolOutput{
+		Total:      total,
+		Truncated:  hasMore || offset > 0,
+		NextOffset: next,
+		HasMore:    hasMore,
+	}
+	for _, loc := range window {
 		path := uriToPath(loc.URI)
 		if path == "" {
 			path = loc.URI
@@ -656,5 +712,5 @@ func symbolKindName(kind int) string {
 
 // truncationNote explains a capped result list.
 func truncationNote(cap0 int) string {
-	return fmt.Sprintf("results capped at %d (lsp.max_results); narrow the query or raise the cap", cap0)
+	return fmt.Sprintf("results capped at %d (lsp.max_results); narrow the query or pass next_offset to page through the rest", cap0)
 }

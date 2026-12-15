@@ -627,7 +627,7 @@ func TestDefinitionToolRendering(t *testing.T) {
 
 	m := newManagerForTools(t, dir)
 	lt := &lspTools{m: m, sb: nil, base: dir}
-	out, err := lt.definition(nil, PositionToolInput{Path: "main.go", Line: 2, Character: 22})
+	out, err := lt.definition(nil, DefinitionToolInput{Path: "main.go", Line: 2, Character: 22})
 	if err != nil {
 		t.Fatalf("definition: %v", err)
 	}
@@ -827,5 +827,154 @@ func TestWorkspaceRootMarkerDiscovery(t *testing.T) {
 	}
 	if got := m.workspaceRoot(sub, []string{"go.work"}); got != root {
 		t.Errorf("workspaceRoot with outside marker = %q, want clamped %q", got, root)
+	}
+}
+
+// TestReferencesPagination drives offset paging on lsp_references: two
+// consecutive pages tile the full location list.
+func TestReferencesPagination(t *testing.T) {
+	dir := t.TempDir()
+	file := dir + "/main.go"
+	os.WriteFile(file, []byte("package main\nfunc main() { helper(); helper() }\nfunc helper() {}\n"), 0o600)
+	os.WriteFile(dir+"/use.go", []byte("package main\nfunc use() { helper() }\n"), 0o600)
+
+	m := newManagerForTools(t, dir)
+	m.cfg.MaxResults = 2
+	lt := &lspTools{m: m, sb: nil, base: dir}
+	page1, err := lt.references(nil, ReferencesToolInput{Path: "main.go", Line: 2, Character: 22})
+	if err != nil {
+		t.Fatalf("references: %v", err)
+	}
+	if page1.Total != 3 || !page1.HasMore || page1.NextOffset != 2 || len(page1.Locations) != 2 {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2, err := lt.references(nil, ReferencesToolInput{Path: "main.go", Line: 2, Character: 22, Offset: page1.NextOffset})
+	if err != nil {
+		t.Fatalf("references page2: %v", err)
+	}
+	if page2.Total != 3 || page2.HasMore || page2.NextOffset != 0 || len(page2.Locations) != 1 {
+		t.Fatalf("page2 = %+v", page2)
+	}
+	if !strings.HasSuffix(page2.Locations[0].Path, "use.go") {
+		t.Fatalf("page2 content = %+v", page2.Locations)
+	}
+	if page1.Locations[0].Path == page2.Locations[0].Path && page1.Locations[0].Line == page2.Locations[0].Line {
+		t.Fatal("pages overlap")
+	}
+}
+
+// TestDiagnosticsPagination drives offset paging on lsp_diagnostics for a
+// single file.
+func TestDiagnosticsPagination(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/main.go", []byte("package main\nfunc main() { helper() }\n"), 0o600)
+	m := newManagerForTools(t, dir)
+	m.cfg.MaxResults = 2
+	lt := &lspTools{m: m, sb: nil, base: dir}
+	page1, err := lt.diagnostics(nil, DiagnosticsToolInput{Path: "main.go", SettleMS: 50})
+	if err != nil {
+		t.Fatalf("diagnostics: %v", err)
+	}
+	if page1.Total != 4 || !page1.HasMore || page1.NextOffset != 2 || len(page1.Files[0].Diagnostics) != 2 || page1.Note == "" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2, err := lt.diagnostics(nil, DiagnosticsToolInput{Path: "main.go", SettleMS: 50, Offset: page1.NextOffset})
+	if err != nil {
+		t.Fatalf("diagnostics page2: %v", err)
+	}
+	if page2.Total != 4 || page2.HasMore || page2.NextOffset != 0 || len(page2.Files[0].Diagnostics) != 2 {
+		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+// TestWorkspaceSymbolsPagination drives offset paging on the workspace
+// symbol search.
+func TestWorkspaceSymbolsPagination(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/main.go", []byte("package main\nfunc main() {}\n"), 0o600)
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{dir},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			s := startFakeServer(t, nil)
+			s.mu.Lock()
+			s.handlers[methodWorkspaceSymbol] = func(id int64, params json.RawMessage) (any, *responseError) {
+				loc := location{URI: pathToURI(dir + "/main.go"), Range: rangeSpan{Start: position{Line: 1, Character: 0}, End: position{Line: 1, Character: 4}}}
+				return []symbolInformation{
+					{Name: "alpha", Kind: 12, Location: loc},
+					{Name: "beta", Kind: 12, Location: loc},
+					{Name: "gamma", Kind: 12, Location: loc},
+				}, nil
+			}
+			s.mu.Unlock()
+			return s.proc, nil
+		},
+	}
+	m.cfg.MaxResults = 2
+	lt := &lspTools{m: m, sb: nil, base: dir}
+	if _, err := lt.symbols(nil, SymbolsToolInput{Path: "main.go"}); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	page1, err := lt.symbols(nil, SymbolsToolInput{Query: "sym"})
+	if err != nil {
+		t.Fatalf("symbols: %v", err)
+	}
+	if page1.Total != 3 || !page1.HasMore || page1.NextOffset != 2 || len(page1.Symbols) != 2 || page1.Symbols[0].Name != "alpha" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2, err := lt.symbols(nil, SymbolsToolInput{Query: "sym", Offset: page1.NextOffset})
+	if err != nil {
+		t.Fatalf("symbols page2: %v", err)
+	}
+	if page2.Total != 3 || page2.HasMore || len(page2.Symbols) != 1 || page2.Symbols[0].Name != "gamma" {
+		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+// TestDocumentSymbolsPagination pages over top-level document symbols;
+// children of a returned entry always come whole.
+func TestDocumentSymbolsPagination(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/main.go", []byte("package main\nfunc main() {}\n"), 0o600)
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{dir},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			s := startFakeServer(t, nil)
+			s.mu.Lock()
+			s.handlers[methodDocumentSymbol] = func(id int64, params json.RawMessage) (any, *responseError) {
+				top := func(name string, line int) documentSymbolItem {
+					return documentSymbolItem{
+						Name: name, Kind: 12,
+						Range:    rangeSpan{Start: position{Line: line, Character: 0}, End: position{Line: line, Character: 10}},
+						Children: []documentSymbolItem{{Name: name + ".inner", Kind: 13, Range: rangeSpan{Start: position{Line: line, Character: 2}, End: position{Line: line, Character: 8}}}},
+					}
+				}
+				return []documentSymbolItem{top("first", 1), top("second", 2), top("third", 3)}, nil
+			}
+			s.mu.Unlock()
+			return s.proc, nil
+		},
+	}
+	m.cfg.MaxResults = 2
+	lt := &lspTools{m: m, sb: nil, base: dir}
+	page1, err := lt.symbols(nil, SymbolsToolInput{Path: "main.go"})
+	if err != nil {
+		t.Fatalf("symbols: %v", err)
+	}
+	if page1.Total != 3 || !page1.HasMore || page1.NextOffset != 2 || len(page1.Symbols) != 2 || page1.Symbols[0].Name != "first" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	if len(page1.Symbols[0].Children) != 1 {
+		t.Fatalf("children must not be paged: %+v", page1.Symbols[0])
+	}
+	page2, err := lt.symbols(nil, SymbolsToolInput{Path: "main.go", Offset: page1.NextOffset})
+	if err != nil {
+		t.Fatalf("symbols page2: %v", err)
+	}
+	if page2.Total != 3 || page2.HasMore || len(page2.Symbols) != 1 || page2.Symbols[0].Name != "third" {
+		t.Fatalf("page2 = %+v", page2)
 	}
 }
