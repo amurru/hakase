@@ -7,6 +7,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"amurru/hakase/internal/config"
 	"amurru/hakase/internal/interfaces"
@@ -18,7 +19,10 @@ import (
 
 // lspManager holds the process-wide language-server manager. nil when the
 // feature is disabled (the default) or the tools failed to build.
-var lspManager *lsp.Manager
+var (
+	lspManagerMu sync.Mutex
+	lspManager   *lsp.Manager
+)
 
 // buildLSPTools returns the lsp_* tool slice, empty when disabled. The
 // manager is kept in lspManager so CloseLSPLanguageServers can shut every
@@ -41,8 +45,21 @@ func buildLSPTools(cfg *config.Config, sb *sandbox.SandboxConfig, log interfaces
 		log(fmt.Sprintf("WARN [lsp] tools disabled: %v", err))
 		return nil
 	}
-	lspManager = m
+	replaceLSPManager(m)
 	return tools
+}
+
+// replaceLSPManager swaps the process-wide manager and closes any previous
+// one so repeated setup cannot leak live language servers or race on the
+// global pointer.
+func replaceLSPManager(m *lsp.Manager) {
+	lspManagerMu.Lock()
+	prev := lspManager
+	lspManager = m
+	lspManagerMu.Unlock()
+	if prev != nil && prev != m {
+		prev.Close()
+	}
 }
 
 // workspaceBaseDir resolves the directory relative tool paths anchor to:
@@ -64,7 +81,11 @@ func workspaceBaseDir(sb *sandbox.SandboxConfig) string {
 // shutdown request, exit, tree kill). Safe to call always: a nil or closed
 // manager is a no-op.
 func CloseLSPLanguageServers() {
-	if lspManager != nil {
-		lspManager.Close()
+	lspManagerMu.Lock()
+	m := lspManager
+	lspManager = nil
+	lspManagerMu.Unlock()
+	if m != nil {
+		m.Close()
 	}
 }

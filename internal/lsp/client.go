@@ -88,6 +88,7 @@ func StartClient(ctx context.Context, name string, proc Process, rootURI string,
 	go c.readLoop()
 
 	if _, err := os.Stat(rootURI); err != nil {
+		c.cleanup.Do(c.kill)
 		return nil, fmt.Errorf("lsp: root %q: %w", rootURI, err)
 	}
 
@@ -110,7 +111,7 @@ func StartClient(ctx context.Context, name string, proc Process, rootURI string,
 	}
 	var result initializeResult
 	if err := c.Request(ctx, methodInitialize, params, &result); err != nil {
-		c.kill()
+		c.cleanup.Do(c.kill)
 		return nil, fmt.Errorf("lsp: %s initialize: %w", name, err)
 	}
 	if result.Capabilities.PositionEncoding != "" {
@@ -118,7 +119,7 @@ func StartClient(ctx context.Context, name string, proc Process, rootURI string,
 	}
 	c.capabilities = result.Capabilities
 	if err := c.Notify(methodInitialized, struct{}{}); err != nil {
-		c.kill()
+		c.cleanup.Do(c.kill)
 		return nil, fmt.Errorf("lsp: %s initialized: %w", name, err)
 	}
 	return c, nil
@@ -276,15 +277,11 @@ func (c *Client) request(ctx context.Context, method string, params any, result 
 		delete(c.pending, id)
 		c.mu.Unlock()
 		// Cancel server-side work when the request is still outstanding.
-		// Bounded so a wedged server cannot stall the caller here; the
-		// abandoned write's stream is torn down by the cleanup owner.
+		// Sent asynchronously so cancellation/timeout handling never waits
+		// for the notification write; if it cannot be written the stream is
+		// torn down by the cleanup owner.
 		if stillPending {
-			cancelParams, _ := json.Marshal(struct {
-				ID int64 `json:"id"`
-			}{ID: id})
-			cancelCtx, cancelNotify := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = c.writer.writeContext(cancelCtx, &message{JSONRPC: "2.0", Method: methodCancelRequest, Params: cancelParams})
-			cancelNotify()
+			go c.sendCancel(id)
 		}
 		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("lsp: %s: timed out after %s", method, timeout)
@@ -296,6 +293,23 @@ func (c *Client) request(ctx context.Context, method string, params any, result 
 // Request sends a request with the client's per-request timeout.
 func (c *Client) Request(ctx context.Context, method string, params any, result any) error {
 	return c.request(ctx, method, params, result)
+}
+
+// sendCancel writes $/cancelRequest for a timed-out or cancelled call. It is
+// bounded independently so a wedged writer cannot stall teardown, and marks
+// the client dead when the write cannot complete.
+func (c *Client) sendCancel(id int64) {
+	cancelParams, err := json.Marshal(struct {
+		ID int64 `json:"id"`
+	}{ID: id})
+	if err != nil {
+		return
+	}
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := c.writer.writeContext(cancelCtx, &message{JSONRPC: "2.0", Method: methodCancelRequest, Params: cancelParams}); err != nil {
+		c.markDead(fmt.Errorf("lsp: cancel write failed: %w", err))
+	}
 }
 
 // notify sends a notification (no response expected). The write is bounded
@@ -313,13 +327,19 @@ func (c *Client) notifyCtx(ctx context.Context, method string, params any) error
 	return nil
 }
 
-// notify sends a notification bounded by the client's request timeout.
-func (c *Client) notify(method string, params any) error {
+// timeoutContext derives a context bounded by the client's request timeout
+// in addition to any cleanup already attached to ctx.
+func (c *Client) timeoutContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := c.timeout
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return context.WithTimeout(ctx, timeout)
+}
+
+// notify sends a notification bounded by the client's request timeout.
+func (c *Client) notify(method string, params any) error {
+	ctx, cancel := c.timeoutContext(context.Background())
 	defer cancel()
 	return c.notifyCtx(ctx, method, params)
 }
@@ -331,9 +351,15 @@ func (c *Client) Notify(method string, params any) error {
 
 // DidOpen registers a document with the server (full sync). The text is
 // retained for position-encoding conversion. The whole sequence - cache
-// update plus notification - is serialized per URI so concurrent first
+// update plus notification - is serialized under docMu so concurrent first
 // use cannot emit two didOpen notifications.
 func (c *Client) DidOpen(uri, languageID, text string) error {
+	ctx, cancel := c.timeoutContext(context.Background())
+	defer cancel()
+	return c.didOpenCtx(ctx, uri, languageID, text)
+}
+
+func (c *Client) didOpenCtx(ctx context.Context, uri, languageID, text string) error {
 	c.docMu.Lock()
 	defer c.docMu.Unlock()
 	c.mu.Lock()
@@ -344,10 +370,10 @@ func (c *Client) DidOpen(uri, languageID, text string) error {
 	c.mu.Unlock()
 	if alreadyOpen {
 		// Re-open without state change: keep the wire consistent by
-		// sending the cached version's text (idempotent no-op).
+		// returning the idempotent no-op.
 		return nil
 	}
-	return c.notify(methodDidOpen, didOpenTextDocumentParams{
+	return c.notifyCtx(ctx, methodDidOpen, didOpenTextDocumentParams{
 		TextDocument: textDocumentItem{
 			URI:        uri,
 			LanguageID: languageID,
@@ -362,6 +388,12 @@ func (c *Client) DidOpen(uri, languageID, text string) error {
 // update, and notification are one serialized step, so versions on the
 // wire are strictly increasing per URI.
 func (c *Client) DidChange(uri, text string) error {
+	ctx, cancel := c.timeoutContext(context.Background())
+	defer cancel()
+	return c.didChangeCtx(ctx, uri, text)
+}
+
+func (c *Client) didChangeCtx(ctx context.Context, uri, text string) error {
 	c.docMu.Lock()
 	defer c.docMu.Unlock()
 	c.mu.Lock()
@@ -374,7 +406,7 @@ func (c *Client) DidChange(uri, text string) error {
 	doc.text = text
 	version := doc.version
 	c.mu.Unlock()
-	return c.notify(methodDidChange, didChangeTextDocumentParams{
+	return c.notifyCtx(ctx, methodDidChange, didChangeTextDocumentParams{
 		TextDocument:   versionedTextDocumentIdentifier{URI: uri, Version: version},
 		ContentChanges: []didChangeTextDocumentContent{{Text: text}},
 	})
@@ -429,13 +461,40 @@ func (c *Client) AllDiagnostics() map[string][]diagnostic {
 // SyncDocument opens or updates a document from disk text and returns its
 // URI. version 1 on first open, incrementing after.
 func (c *Client) SyncDocument(uri, languageID, text string) error {
+	return c.SyncDocumentCtx(context.Background(), uri, languageID, text)
+}
+
+// SyncDocumentCtx is SyncDocument bounded by the invocation context and the
+// client's per-request timeout. The open/change decision, cache update, and
+// notification are one serialized operation under docMu, so concurrent
+// first use emits exactly one didOpen and versions never reorder on the wire.
+func (c *Client) SyncDocumentCtx(ctx context.Context, uri, languageID, text string) error {
+	ctx, cancel := c.timeoutContext(ctx)
+	defer cancel()
+	c.docMu.Lock()
+	defer c.docMu.Unlock()
 	c.mu.Lock()
-	_, open := c.docs[uri]
-	c.mu.Unlock()
+	doc, open := c.docs[uri]
 	if open {
-		return c.DidChange(uri, text)
+		doc.version++
+		doc.text = text
+		version := doc.version
+		c.mu.Unlock()
+		return c.notifyCtx(ctx, methodDidChange, didChangeTextDocumentParams{
+			TextDocument:   versionedTextDocumentIdentifier{URI: uri, Version: version},
+			ContentChanges: []didChangeTextDocumentContent{{Text: text}},
+		})
 	}
-	return c.DidOpen(uri, languageID, text)
+	c.docs[uri] = &document{text: text, version: 1}
+	c.mu.Unlock()
+	return c.notifyCtx(ctx, methodDidOpen, didOpenTextDocumentParams{
+		TextDocument: textDocumentItem{
+			URI:        uri,
+			LanguageID: languageID,
+			Version:    1,
+			Text:       text,
+		},
+	})
 }
 
 // convertPosition converts a zero-based UTF-8 line/column into the server's
@@ -583,7 +642,11 @@ func (c *Client) Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	_ = c.request(ctx, methodShutdown, nil, nil)
 	cancel()
-	_ = c.notify(methodExit, nil)
+	if c.alive() {
+		exitCtx, exitCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.notifyCtx(exitCtx, methodExit, nil)
+		exitCancel()
+	}
 	c.cleanup.Do(c.kill)
 }
 

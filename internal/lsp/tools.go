@@ -17,6 +17,7 @@ import (
 	"amurru/hakase/internal/sandbox"
 	"amurru/hakase/internal/util"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -131,6 +132,35 @@ type SymbolsToolOutput struct {
 	HasMore    bool         `json:"has_more,omitempty"`
 }
 
+// symbolsOutputSchema describes SymbolsToolOutput without reflecting its
+// recursive SymbolItem type (jsonschema inference rejects type cycles).
+func symbolsOutputSchema() *jsonschema.Schema {
+	symbol := &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"name":     {Type: "string"},
+			"kind":     {Type: "string"},
+			"path":     {Type: "string"},
+			"line":     {Type: "integer"},
+			"column":   {Type: "integer"},
+			"children": {Type: "array", Items: &jsonschema.Schema{Ref: "#/$defs/symbol"}},
+		},
+		Required: []string{"name", "line", "column"},
+	}
+	return &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"symbols":     {Type: "array", Items: &jsonschema.Schema{Ref: "#/$defs/symbol"}},
+			"total":       {Type: "integer"},
+			"truncated":   {Type: "boolean"},
+			"next_offset": {Type: "integer"},
+			"has_more":    {Type: "boolean"},
+		},
+		Required: []string{"symbols", "total"},
+		Defs:     map[string]*jsonschema.Schema{"symbol": symbol},
+	}
+}
+
 // defaultSettleMS waits for push diagnostics after opening a file.
 const defaultSettleMS = 750
 
@@ -196,8 +226,9 @@ func CreateTools(m *Manager, sb *sandbox.SandboxConfig, base string, logf func(f
 		return nil, fmt.Errorf("lsp_hover: %w", err)
 	}
 	symbolsTool, err := util.NewDocTool(functiontool.Config{
-		Name:        "lsp_symbols",
-		Description: "Lists document symbols (functions, types, methods) for a file, or searches workspace symbols by query - a cheap structural map before a refactor. Requires lsp.enabled=true in config.json.",
+		Name:         "lsp_symbols",
+		Description:  "Lists document symbols (functions, types, methods) for a file, or searches workspace symbols by query - a cheap structural map before a refactor. Requires lsp.enabled=true in config.json.",
+		OutputSchema: symbolsOutputSchema(),
 	}, t.symbols)
 	if err != nil {
 		return nil, fmt.Errorf("lsp_symbols: %w", err)
@@ -243,7 +274,7 @@ func (t *lspTools) resolveOpen(ctx context.Context, rawPath string) (*Client, st
 	}
 	text := string(data)
 	uri := pathToURI(path)
-	if err := client.SyncDocument(uri, language, text); err != nil {
+	if err := client.SyncDocumentCtx(ctx, uri, language, text); err != nil {
 		return nil, "", "", err
 	}
 	return client, uri, text, nil
@@ -388,7 +419,7 @@ func (t *lspTools) renderDiagnostic(path string, d diagnostic, enc string) Diagn
 	return DiagnosticItem{
 		Path:     path,
 		Line:     d.Range.Start.Line + 1,
-		Column:   displayColumn(path, d.Range.Start, enc) + 1,
+		Column:   t.displayColumn(path, d.Range.Start, enc) + 1,
 		EndLine:  d.Range.End.Line + 1,
 		Severity: d.severityName(),
 		Message:  d.Message,
@@ -576,7 +607,7 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string, offset in
 			Kind:   symbolKindName(si.Kind),
 			Path:   path,
 			Line:   si.Location.Range.Start.Line + 1,
-			Column: displayColumn(path, si.Location.Range.Start, wi.enc) + 1,
+			Column: t.displayColumn(path, si.Location.Range.Start, wi.enc) + 1,
 		})
 	}
 	return out, nil
@@ -606,43 +637,67 @@ func (t *lspTools) renderLocations(client *Client, locs []location, offset int) 
 		if path == "" {
 			path = loc.URI
 		}
-		if column := t.displayColumnConstrained(path, client.PositionEncoding(), loc.Range.Start); column >= 0 {
-			out.Locations = append(out.Locations, Location{
-				Path:    path,
-				Line:    loc.Range.Start.Line + 1,
-				Column:  column + 1,
-				Snippet: t.snippet(path, loc.Range.Start.Line),
-			})
-		} else {
-			out.Locations = append(out.Locations, Location{
-				Path:   path,
-				Line:   loc.Range.Start.Line + 1,
-				Column: loc.Range.Start.Character + 1,
-			})
-		}
+		out.Locations = append(out.Locations, Location{
+			Path:    path,
+			Line:    loc.Range.Start.Line + 1,
+			Column:  t.displayColumn(path, loc.Range.Start, client.PositionEncoding()) + 1,
+			Snippet: t.snippet(path, loc.Range.Start.Line),
+		})
 	}
 	return out, nil
 }
 
-// displayColumnConstrained converts a server-encoded position into a
-// zero-based column when path is inside the approved roots; outside paths
-// return -1 and callers fall back to the server's own offset.
-func (t *lspTools) displayColumnConstrained(path, enc string, pos position) int {
+// displayColumn converts a server-encoded position into a zero-based
+// column using the file's text from disk, but only when path passes the
+// sandbox confinement check. Unreadable or outside-root paths keep the
+// server's own offset and are never opened.
+func (t *lspTools) displayColumn(path string, pos position, encoding string) int {
 	if !t.pathReadable(path) {
-		return -1
+		return pos.Character
 	}
-	return displayColumn(path, pos, enc)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return pos.Character
+	}
+	return columnFromText(string(data), pos, encoding)
 }
 
 // pathReadable reports whether path passes the same sandbox resolution the
-// tool inputs go through. With no sandbox configured every existing file
-// is readable.
+// tool inputs go through. Without an active sandbox it falls back to the
+// workspace base directory, and any failure is denied (fail closed).
 func (t *lspTools) pathReadable(path string) bool {
-	if t.sb == nil {
-		return true
+	if t.sb == nil || t.sb.Mode == sandbox.SandboxModeOff {
+		return t.pathWithinBase(path)
 	}
 	_, err := resolveInRoots(t.sb, t.base, path, false)
 	return err == nil
+}
+
+// pathWithinBase reports whether path resolves (after symlinks) inside the
+// tool's workspace base directory. Used as the fail-closed fallback when no
+// sandbox roots are configured.
+func (t *lspTools) pathWithinBase(path string) bool {
+	abs := path
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(t.base, abs)
+	}
+	abs = filepath.Clean(abs)
+	if _, err := os.Stat(abs); err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return false
+	}
+	baseAbs, err := filepath.Abs(t.base)
+	if err != nil {
+		return false
+	}
+	baseResolved, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return false
+	}
+	return withinRoot(resolved, baseResolved)
 }
 
 // snippet returns the target line's text (bounded) for context. Paths
@@ -674,23 +729,12 @@ func (t *lspTools) renderSymbol(it documentSymbolItem, path, enc string) SymbolI
 		Kind:   symbolKindName(it.Kind),
 		Path:   path,
 		Line:   it.Range.Start.Line + 1,
-		Column: displayColumn(path, it.Range.Start, enc) + 1,
+		Column: t.displayColumn(path, it.Range.Start, enc) + 1,
 	}
 }
 
-// displayColumn converts a server-encoded position into a zero-based
-// column using the file's text from disk. Callers confinement-check the
-// path first (displayColumnConstrained); on a read failure the server's
-// own offset passes through.
-func displayColumn(path string, pos position, encoding string) int {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return pos.Character
-	}
-	return columnFromText(string(data), pos, encoding)
-}
-
-// columnFromText is displayColumn over an in-memory text snapshot.
+// columnFromText converts a server-encoded position using an in-memory
+// text snapshot.
 func columnFromText(text string, pos position, encoding string) int {
 	return fromServerPosition(text, pos.Line, pos.Character, encoding)
 }

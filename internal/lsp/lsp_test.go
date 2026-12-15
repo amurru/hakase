@@ -16,7 +16,52 @@ import (
 	"time"
 
 	"amurru/hakase/internal/config"
+
+	adkagent "google.golang.org/adk/v2/agent"
 )
+
+// testAgentContext adapts a context.Context to adkagent.Context for tool
+// tests that exercise invocation cancellation.
+type testAgentContext struct {
+	adkagent.Context
+	ctx context.Context
+}
+
+func (c testAgentContext) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c testAgentContext) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c testAgentContext) Err() error                  { return c.ctx.Err() }
+func (c testAgentContext) Value(key any) any           { return c.ctx.Value(key) }
+
+// blockingWriteCloser lets calls succeed until allow writes have passed,
+// then blocks every further Write until Close unblocks the reader.
+type blockingWriteCloser struct {
+	mu      sync.Mutex
+	writes  int
+	allow   int
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func newBlockingWriteCloser(allow int) *blockingWriteCloser {
+	return &blockingWriteCloser{allow: allow, unblock: make(chan struct{})}
+}
+
+func (w *blockingWriteCloser) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	n := w.writes
+	w.mu.Unlock()
+	if n > w.allow {
+		<-w.unblock
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func (w *blockingWriteCloser) Close() error {
+	w.once.Do(func() { close(w.unblock) })
+	return nil
+}
 
 // fakeProcess is an in-process Process: the client talks over one pipe
 // pair, the fake server over the same pair from the other side.
@@ -1075,5 +1120,397 @@ func TestWorkspaceSymbolsMultiServerOrder(t *testing.T) {
 	if page2.Total != 4 || page2.HasMore || len(page2.Symbols) != 2 ||
 		page2.Symbols[0].Name != "py-a" || page2.Symbols[1].Name != "py-b" {
 		t.Fatalf("page2 = %+v", page2)
+	}
+}
+
+// TestWriteContextCancellation pins that a blocked transport write releases
+// the caller when its context ends instead of wedging on the writer mutex.
+func TestWriteContextCancellation(t *testing.T) {
+	w := newBlockingWriteCloser(0)
+	defer w.Close()
+	mw := newMessageWriter(w)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := mw.writeContext(ctx, &message{JSONRPC: "2.0", Method: "x"})
+	if err == nil || !strings.Contains(err.Error(), "write abandoned") {
+		t.Fatalf("writeContext error = %v, want write abandoned", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("writeContext waited %v after ctx expiry", elapsed)
+	}
+}
+
+// TestRequestTimeoutDoesNotWaitForCancelWrite pins that timeout/cancel
+// handling returns without waiting for the asynchronous $/cancelRequest
+// notification to finish writing.
+func TestRequestTimeoutDoesNotWaitForCancelWrite(t *testing.T) {
+	w := newBlockingWriteCloser(1)
+	proc := &fakeProcess{stdin: w, waited: make(chan struct{})}
+	c := &Client{
+		name:        "blocked",
+		proc:        proc,
+		timeout:     100 * time.Millisecond,
+		pending:     make(map[int64]*pendingCall),
+		diagnostics: make(map[string][]diagnostic),
+		docs:        make(map[string]*document),
+		positionEnc: positionEncodingUTF16,
+	}
+	c.writer = newMessageWriter(proc.stdin)
+	start := time.Now()
+	err := c.Request(context.Background(), methodHover, textDocumentPositionParams{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("Request error = %v, want timed out", err)
+	}
+	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
+		t.Fatalf("timeout handling waited %v for cancellation write", elapsed)
+	}
+	// Release the abandoned cancel write and let the cleanup owner finish.
+	w.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !proc.wasKilled() {
+		if time.Now().After(deadline) {
+			t.Fatal("client cleanup did not kill the process")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestBlockedRequestWriteTimesOutAndKills pins that a request whose write
+// is blocked by a stopped reader times out and tears the process down.
+func TestBlockedRequestWriteTimesOutAndKills(t *testing.T) {
+	w := newBlockingWriteCloser(0)
+	proc := &fakeProcess{stdin: w, waited: make(chan struct{})}
+	c := &Client{
+		name:        "blocked",
+		proc:        proc,
+		timeout:     100 * time.Millisecond,
+		pending:     make(map[int64]*pendingCall),
+		diagnostics: make(map[string][]diagnostic),
+		docs:        make(map[string]*document),
+		positionEnc: positionEncodingUTF16,
+	}
+	c.writer = newMessageWriter(proc.stdin)
+	start := time.Now()
+	err := c.Request(context.Background(), methodHover, textDocumentPositionParams{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "write abandoned") {
+		t.Fatalf("Request error = %v, want write abandoned", err)
+	}
+	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
+		t.Fatalf("blocked write took %v", elapsed)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !proc.wasKilled() {
+		if time.Now().After(deadline) {
+			t.Fatal("blocked write did not trigger process cleanup")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w.Close()
+}
+
+// TestDocumentSyncSerialized pins that concurrent SyncDocument calls for
+// one URI emit exactly one didOpen and strictly increasing wire versions
+// whose final text agrees with the client cache.
+func TestDocumentSyncSerialized(t *testing.T) {
+	type note struct {
+		method  string
+		version int
+		text    string
+	}
+	const n = 12
+	var mu sync.Mutex
+	var notes []note
+	got := make(chan struct{}, n)
+	record := func(method string, version int, text string) {
+		mu.Lock()
+		notes = append(notes, note{method: method, version: version, text: text})
+		mu.Unlock()
+		got <- struct{}{}
+	}
+	handlers := map[string]func(int64, json.RawMessage) (any, *responseError){
+		methodDidOpen: func(_ int64, params json.RawMessage) (any, *responseError) {
+			var p didOpenTextDocumentParams
+			_ = json.Unmarshal(params, &p)
+			record(methodDidOpen, p.TextDocument.Version, p.TextDocument.Text)
+			return nil, nil
+		},
+		methodDidChange: func(_ int64, params json.RawMessage) (any, *responseError) {
+			var p didChangeTextDocumentParams
+			_ = json.Unmarshal(params, &p)
+			text := ""
+			if len(p.ContentChanges) > 0 {
+				text = p.ContentChanges[0].Text
+			}
+			record(methodDidChange, p.TextDocument.Version, text)
+			return nil, nil
+		},
+	}
+	client, _ := newTestClient(t, handlers)
+	t.Cleanup(client.Shutdown)
+	uri := pathToURI(filepath.Join(t.TempDir(), "main.go"))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if err := client.SyncDocument(uri, "go", fmt.Sprintf("text-%d", i)); err != nil {
+				t.Errorf("SyncDocument(%d): %v", i, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d document notifications received", i)
+		}
+	}
+	mu.Lock()
+	gotNotes := append([]note(nil), notes...)
+	mu.Unlock()
+	if len(gotNotes) != n {
+		t.Fatalf("notifications = %d, want %d", len(gotNotes), n)
+	}
+	if gotNotes[0].method != methodDidOpen || gotNotes[0].version != 1 {
+		t.Fatalf("first notification = %+v, want didOpen v1", gotNotes[0])
+	}
+	for i := 1; i < len(gotNotes); i++ {
+		if gotNotes[i].method != methodDidChange || gotNotes[i].version != i+1 {
+			t.Fatalf("notification %d = %+v, want didChange v%d", i, gotNotes[i], i+1)
+		}
+	}
+	client.mu.Lock()
+	cached := ""
+	if doc := client.docs[uri]; doc != nil {
+		cached = doc.text
+	}
+	client.mu.Unlock()
+	if cached != gotNotes[len(gotNotes)-1].text {
+		t.Fatalf("cached text %q != last wire text %q", cached, gotNotes[len(gotNotes)-1].text)
+	}
+}
+
+// TestJavaScriptAliasesTypeScriptServer pins that .js files use the
+// typescript server config when no dedicated javascript entry is set.
+func TestJavaScriptAliasesTypeScriptServer(t *testing.T) {
+	var commands []string
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{t.TempDir()},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			commands = append(commands, command)
+			s := startFakeServer(t, nil)
+			return s.proc, nil
+		},
+	}
+	t.Cleanup(m.Close)
+	if _, err := m.ClientFor(context.Background(), "javascript", m.roots[0]); err != nil {
+		t.Fatalf("ClientFor javascript: %v", err)
+	}
+	if len(commands) != 1 || commands[0] != "typescript-language-server" {
+		t.Fatalf("javascript command = %v, want typescript-language-server", commands)
+	}
+}
+
+// TestStartClientMissingRootKillsProcess pins that a root check failure
+// reaps the spawned process instead of leaking it.
+func TestStartClientMissingRootKillsProcess(t *testing.T) {
+	s := startFakeServer(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if _, err := StartClient(ctx, "fake-lsp", s.proc, missing, nil, time.Second); err == nil {
+		t.Fatal("StartClient with missing root succeeded")
+	}
+	if !s.proc.wasKilled() {
+		t.Fatal("process was not killed/reaped on root error")
+	}
+}
+
+// TestDiagnosticsSettleHonorsCancellation pins that the diagnostics settle
+// wait stops when the invocation context ends.
+func TestDiagnosticsSettleHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600)
+	m := newManagerForTools(t, dir)
+	t.Cleanup(m.Close)
+	if _, err := m.ClientFor(context.Background(), "go", dir); err != nil {
+		t.Fatalf("ClientFor: %v", err)
+	}
+	lt := &lspTools{m: m, sb: testSandbox(dir), base: dir}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := lt.diagnostics(testAgentContext{ctx: ctx}, DiagnosticsToolInput{Path: "main.go", SettleMS: 5000})
+	if err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("diagnostics error = %v, want cancellation", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("diagnostics settle took %v after cancellation", elapsed)
+	}
+}
+
+// TestToolRequestHonorsCancellation pins that a navigation tool request is
+// cancelled by the invocation context rather than its own timeout.
+func TestToolRequestHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600)
+	release := make(chan struct{})
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{dir},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			s := startFakeServer(t, nil)
+			s.mu.Lock()
+			s.handlers[methodHover] = func(id int64, params json.RawMessage) (any, *responseError) {
+				<-release
+				return hoverResult{Contents: "late"}, nil
+			}
+			s.mu.Unlock()
+			return s.proc, nil
+		},
+	}
+	m.cfg.TimeoutSeconds = 1
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		m.Close()
+	})
+	lt := &lspTools{m: m, sb: testSandbox(dir), base: dir}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := lt.hover(testAgentContext{ctx: ctx}, PositionToolInput{Path: "main.go", Line: 1, Character: 1}); err == nil {
+		t.Fatal("hover succeeded after context cancellation")
+	}
+	if elapsed := time.Since(start); elapsed > 750*time.Millisecond {
+		t.Fatalf("hover took %v; invocation cancellation not propagated", elapsed)
+	}
+}
+
+// TestWorkspaceSymbolsHonorsCancellation pins that an already-cancelled
+// invocation returns the context error instead of an empty result list.
+func TestWorkspaceSymbolsHonorsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600)
+	m := newManagerForTools(t, dir)
+	t.Cleanup(m.Close)
+	if _, err := m.ClientFor(context.Background(), "go", dir); err != nil {
+		t.Fatalf("ClientFor: %v", err)
+	}
+	lt := &lspTools{m: m, sb: testSandbox(dir), base: dir}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := lt.workspaceSymbols(ctx, "x", 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("workspaceSymbols error = %v, want context.Canceled", err)
+	}
+}
+
+// TestReturnedPathsConfined pins that every server-returned path is
+// confinement-checked before snippet/column reads: outside, symlink-escape,
+// and traversal paths must not be read and keep the server's column.
+func TestReturnedPathsConfined(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.go")
+	os.WriteFile(outsideFile, []byte("const 中 = 0;\n"), 0o600)
+	const serverChar = 9 // byte offset after "const 中" (rune index 7 if read)
+
+	outsideURI := pathToURI(outsideFile)
+	uris := []string{outsideURI}
+	if err := os.Symlink(outsideFile, filepath.Join(dir, "escape.go")); err == nil {
+		uris = append(uris, pathToURI(filepath.Join(dir, "escape.go")))
+	}
+	// Traversal through .. must also fail closed (cleaned outside the root).
+	traversal := pathToURI(dir) + "/../" + filepath.Base(outsideDir) + "/outside.go"
+	uris = append(uris, traversal)
+
+	locs := make([]location, 0, len(uris))
+	for _, uri := range uris {
+		locs = append(locs, location{URI: uri, Range: rangeSpan{Start: position{Line: 0, Character: serverChar}, End: position{Line: 0, Character: serverChar + 1}}})
+	}
+
+	m := &Manager{
+		cfg:     configLSPEnabled(),
+		roots:   []string{dir},
+		clients: make(map[string]*Client),
+		startProc: func(ctx context.Context, command string, args []string, opts ...SpawnOption) (Process, error) {
+			s := startFakeServer(t, nil)
+			s.mu.Lock()
+			s.handlers[methodDidOpen] = func(id int64, params json.RawMessage) (any, *responseError) {
+				go s.notify(methodPublishDiagnostics, publishDiagnosticsParams{
+					URI: outsideURI,
+					Diagnostics: []diagnostic{{
+						Range:    rangeSpan{Start: position{Line: 0, Character: serverChar}, End: position{Line: 0, Character: serverChar + 1}},
+						Severity: severityError, Message: "outside",
+					}},
+				})
+				return nil, nil
+			}
+			s.handlers[methodDefinition] = func(id int64, params json.RawMessage) (any, *responseError) {
+				return locs, nil
+			}
+			s.handlers[methodWorkspaceSymbol] = func(id int64, params json.RawMessage) (any, *responseError) {
+				return []symbolInformation{{Name: "outside", Kind: 12, Location: locs[0]}}, nil
+			}
+			s.mu.Unlock()
+			return s.proc, nil
+		},
+	}
+	t.Cleanup(m.Close)
+	lt := &lspTools{m: m, sb: testSandbox(dir), base: dir}
+
+	defOut, err := lt.definition(nil, DefinitionToolInput{Path: "main.go", Line: 1, Character: 1})
+	if err != nil {
+		t.Fatalf("definition: %v", err)
+	}
+	if len(defOut.Locations) != len(locs) {
+		t.Fatalf("definition locations = %d, want %d", len(defOut.Locations), len(locs))
+	}
+	for _, loc := range defOut.Locations {
+		if loc.Snippet != "" {
+			t.Fatalf("outside path %q snippet leaked: %q", loc.Path, loc.Snippet)
+		}
+		if loc.Column != serverChar+1 {
+			t.Fatalf("outside path %q column = %d, want server fallback %d", loc.Path, loc.Column, serverChar+1)
+		}
+	}
+
+	symOut, err := lt.symbols(nil, SymbolsToolInput{Query: "outside"})
+	if err != nil {
+		t.Fatalf("workspace symbols: %v", err)
+	}
+	if len(symOut.Symbols) != 1 {
+		t.Fatalf("workspace symbols = %+v", symOut.Symbols)
+	}
+	if symOut.Symbols[0].Column != serverChar+1 {
+		t.Fatalf("workspace symbol column = %d, want server fallback %d", symOut.Symbols[0].Column, serverChar+1)
+	}
+
+	client := m.clientForPath(filepath.Join(dir, "main.go"))
+	if client == nil {
+		t.Fatal("expected running go client")
+	}
+	waitDiagnostics(t, client, outsideURI)
+	diagOut, err := lt.diagnostics(nil, DiagnosticsToolInput{})
+	if err != nil {
+		t.Fatalf("all diagnostics: %v", err)
+	}
+	if len(diagOut.Files) != 1 || len(diagOut.Files[0].Diagnostics) != 1 {
+		t.Fatalf("all diagnostics = %+v", diagOut)
+	}
+	if got := diagOut.Files[0].Diagnostics[0].Column; got != serverChar+1 {
+		t.Fatalf("workspace diagnostic column = %d, want server fallback %d", got, serverChar+1)
 	}
 }

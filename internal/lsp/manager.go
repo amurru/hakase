@@ -79,6 +79,12 @@ func (m *Manager) ClientFor(ctx context.Context, language, dir string) (*Client,
 		m.mu.Unlock()
 	}
 	sc, ok := m.cfg.Servers[language]
+	if !ok && language == "javascript" {
+		// typescript-language-server serves JavaScript too; alias the
+		// javascript language id to the typescript server config unless a
+		// dedicated javascript entry is configured.
+		sc, ok = m.cfg.Servers["typescript"]
+	}
 	if !ok || sc.Command == "" {
 		return nil, fmt.Errorf("lsp: no language server configured for %q; set lsp.servers.%s in config.json", language, language)
 	}
@@ -97,7 +103,7 @@ func (m *Manager) ClientFor(ctx context.Context, language, dir string) (*Client,
 	}
 	cl, err = StartClient(startCtx, sc.Command, proc, root, sc.InitializationOptions, timeout)
 	if err != nil {
-		_ = proc.Kill()
+		// StartClient owns process cleanup on every failure path.
 		return nil, err
 	}
 	m.mu.Lock()
