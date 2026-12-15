@@ -797,3 +797,35 @@ func TestSymbolDecodeVariants(t *testing.T) {
 		t.Fatalf("flat = %+v", flat.Symbols)
 	}
 }
+
+// TestWorkspaceRootMarkerDiscovery pins that marker search starts at the
+// requested directory, finds its nearest marker, and never escapes the
+// approved root.
+func TestWorkspaceRootMarkerDiscovery(t *testing.T) {
+	root := t.TempDir()
+	project := filepath.Join(root, "project")
+	sub := filepath.Join(project, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(project, "go.mod"), filepath.Join(sub, "go.mod")} {
+		if err := os.WriteFile(f, []byte("module x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &Manager{roots: []string{root}}
+	if got := m.workspaceRoot(sub, []string{"go.mod"}); got != sub {
+		t.Errorf("workspaceRoot(sub) = %q, want %q (nearest marker)", got, sub)
+	}
+	if got := m.workspaceRoot(project, []string{"go.mod"}); got != project {
+		t.Errorf("workspaceRoot(project) = %q, want %q", got, project)
+	}
+	// A marker above the approved root must not pull the workspace out.
+	outside := filepath.Dir(root)
+	if err := os.WriteFile(filepath.Join(outside, "go.work"), []byte("go 1.26\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.workspaceRoot(sub, []string{"go.work"}); got != root {
+		t.Errorf("workspaceRoot with outside marker = %q, want clamped %q", got, root)
+	}
+}

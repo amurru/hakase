@@ -231,17 +231,16 @@ func (t *lspTools) diagnostics(ctx adkagent.Context, in DiagnosticsToolInput) (D
 	if err != nil {
 		return DiagnosticsToolOutput{}, err
 	}
-	// Push diagnostics arrive asynchronously: open, settle (cancellable),
+	// Push diagnostics arrive asynchronously: open, settle (each wait is
+	// bounded by settle itself; only invocation cancellation interrupts),
 	// drain.
-	settleCtx, cancel := context.WithTimeout(cctx, 2*time.Duration(settle)*time.Millisecond)
-	defer cancel()
-	if !sleepContext(settleCtx, time.Duration(settle)*time.Millisecond) {
+	if !sleepContext(cctx, time.Duration(settle)*time.Millisecond) {
 		return DiagnosticsToolOutput{}, fmt.Errorf("lsp: cancelled while waiting for diagnostics")
 	}
 	diags := client.Diagnostics(uri)
 	if len(diags) == 0 {
 		// Give slow servers one extra bounded beat before concluding clean.
-		if !sleepContext(settleCtx, time.Duration(settle)*time.Millisecond) {
+		if !sleepContext(cctx, time.Duration(settle)*time.Millisecond) {
 			return DiagnosticsToolOutput{}, fmt.Errorf("lsp: cancelled while waiting for diagnostics")
 		}
 		diags = client.Diagnostics(uri)
@@ -476,11 +475,20 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string) (SymbolsT
 	}
 	out := SymbolsToolOutput{}
 	cap0 := t.m.MaxResults()
+	succeeded := 0
+	var firstErr error
 	for _, client := range clients {
 		var result []symbolInformation
 		if err := client.Request(ctx, methodWorkspaceSymbol, workspaceSymbolParams{Query: query}, &result); err != nil {
+			if ctx.Err() != nil {
+				return SymbolsToolOutput{}, ctx.Err()
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
+		succeeded++
 		for _, si := range result {
 			if len(out.Symbols) >= cap0 {
 				out.Truncated = true
@@ -502,6 +510,9 @@ func (t *lspTools) workspaceSymbols(ctx context.Context, query string) (SymbolsT
 		if out.Truncated {
 			break
 		}
+	}
+	if succeeded == 0 && firstErr != nil {
+		return SymbolsToolOutput{}, fmt.Errorf("lsp: workspace/symbol failed on every running server: %w", firstErr)
 	}
 	return out, nil
 }

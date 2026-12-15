@@ -161,7 +161,7 @@ func (m *Manager) workspaceRoot(dir string, markers []string) string {
 	if len(markers) == 0 {
 		return boundary
 	}
-	cur := boundary
+	cur := abs
 	for {
 		for _, marker := range markers {
 			if fi, err := os.Stat(filepath.Join(cur, marker)); err == nil && !fi.IsDir() {
