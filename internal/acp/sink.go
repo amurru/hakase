@@ -40,21 +40,38 @@ const (
 // turnSink adapts agentrun.EventSink to session/update notifications on one
 // ACP connection. It is created per prompt turn: stream deltas become
 // agent_message_chunk / agent_thought_chunk, graph events become tool_call /
-// tool_call_update, and the driver's "Error: " line is captured so the prompt
-// handler can fail the request. OnUsage and OnDone have no ACP equivalent and
-// are accepted as no-ops.
+// tool_call_update, and terminal failures ("Error: " lines and failed root
+// agent_end events, including pre-turn budget blocks) are captured so the
+// prompt handler can fail the request. OnUsage and OnDone have no ACP
+// equivalent and are accepted as no-ops.
+//
+// The driver persists a turn's streamed answer (and its thinking) as one
+// message each, so every chunk of a turn shares one stable messageId: ACP
+// treats a changed id as the start of a new message, and per-chunk ids would
+// split one answer into many on the client.
 type turnSink struct {
 	conn      *Conn
 	sessionID string
 	log       LogFunc
+	answerID  string
+	thoughtID string
 
-	mu     sync.Mutex
-	msgSeq int
-	err    string
+	mu  sync.Mutex
+	err string
 }
 
 func newTurnSink(c *Conn, sessionID string, log LogFunc) *turnSink {
-	return &turnSink{conn: c, sessionID: sessionID, log: log}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "session"
+	}
+	return &turnSink{
+		conn:      c,
+		sessionID: sessionID,
+		log:       log,
+		answerID:  "msg_answer_" + sid + "_turn",
+		thoughtID: "msg_thought_" + sid + "_turn",
+	}
 }
 
 // errLine returns the captured driver error line, if any.
@@ -64,41 +81,30 @@ func (s *turnSink) errLine() string {
 	return s.err
 }
 
-// nextMessageID mints a per-turn message id: a changed id starts a new
-// message on the client side.
-func (s *turnSink) nextMessageID(kind string) string {
+// captureError records the first terminal failure of the turn.
+func (s *turnSink) captureError(msg string) {
+	if msg == "" {
+		return
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.msgSeq++
-	return "msg_" + kind + "_" + strings.TrimSpace(s.sessionID) + "_" + itoa(s.msgSeq)
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+	if s.err == "" {
+		s.err = msg
 	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+	s.mu.Unlock()
 }
 
 func (s *turnSink) OnStream(sessionID, content, thinking string) {
 	if content != "" {
 		s.emit(sessionUpdate{
 			SessionUpdate: "agent_message_chunk",
-			MessageID:     s.nextMessageID("answer"),
+			MessageID:     s.answerID,
 			Content:       &contentBlock{Type: "text", Text: content},
 		})
 	}
 	if thinking != "" {
 		s.emit(sessionUpdate{
 			SessionUpdate: "agent_thought_chunk",
-			MessageID:     s.nextMessageID("thought"),
+			MessageID:     s.thoughtID,
 			Content:       &contentBlock{Type: "text", Text: thinking},
 		})
 	}
@@ -106,15 +112,16 @@ func (s *turnSink) OnStream(sessionID, content, thinking string) {
 
 func (s *turnSink) OnLog(sessionID, line string) {
 	// The driver marks failures with an "Error: " line (keep in step with
-	// agentrun.go and run.go's runErrorPrefix); the prompt handler maps it
-	// to the request's JSON-RPC error. Other activity lines are already
-	// represented as tool_call updates.
-	if strings.HasPrefix(line, "Error: ") {
-		s.mu.Lock()
-		if s.err == "" {
-			s.err = strings.TrimPrefix(line, "Error: ")
-		}
-		s.mu.Unlock()
+	// agentrun.go and run.go's runErrorPrefix), and a blocking FinOps
+	// budget with its "budget block: " denial (finops.BudgetStatus.Denial).
+	// The prompt handler maps a captured failure to the request's JSON-RPC
+	// error. Other activity lines are already represented as tool_call
+	// updates.
+	switch {
+	case strings.HasPrefix(line, "Error: "):
+		s.captureError(strings.TrimPrefix(line, "Error: "))
+	case strings.HasPrefix(line, "budget block: "):
+		s.captureError(line)
 	}
 }
 
@@ -155,6 +162,13 @@ func (s *turnSink) OnGraphEvent(sessionID string, ev interfaces.GraphEvent) {
 			}
 		}
 		s.emit(upd)
+	case interfaces.GraphAgentEnd:
+		// A failed root agent_end (e.g. a mid-run budget block) is the
+		// turn's terminal state; without capturing it the prompt would
+		// answer end_turn with no content and no explanation.
+		if ev.Status != interfaces.GraphStatusCompleted && ev.Error != "" {
+			s.captureError(ev.Error)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -73,6 +74,44 @@ func TestAskApprovalAllowAndReject(t *testing.T) {
 		approved, err := gates.AskApproval(ctx, approvalRequest())
 		if err != nil || approved {
 			t.Fatalf("AskApproval = %v, %v; want rejected without error", approved, err)
+		}
+	})
+
+	t.Run("unknown risk under allow mode still asks", func(t *testing.T) {
+		// ApproveExec reaches the gate in mode=allow exactly for unknown
+		// risk, flow asks and disable_bypass: none may auto-approve here.
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+		gates.approvalC.Mode = "allow"
+
+		asked := make(chan string, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		go client.respondTo(ctx, func(method string, params map[string]any) (any, *RPCError) {
+			if method != "session/request_permission" {
+				t.Fatalf("unexpected client request %q", method)
+			}
+			opts, _ := params["options"].([]any)
+			asked <- fmt.Sprintf("%d options", len(opts))
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "selected", "optionId": "allow"},
+			}, nil
+		})
+
+		req := approvalRequest()
+		req.Risk = "unknown"
+		approved, err := gates.AskApproval(ctx, req)
+		if err != nil || !approved {
+			t.Fatalf("unknown-risk ask under allow mode = %v, %v; want asked and approved", approved, err)
+		}
+		select {
+		case got := <-asked:
+			if got != "2 options" {
+				t.Fatalf("permission options = %q, want 2 options", got)
+			}
+		case <-ctx.Done():
+			t.Fatal("permission request never reached the client")
 		}
 	})
 
@@ -160,6 +199,9 @@ func TestAskClarifyFormMode(t *testing.T) {
 		}
 		if params["mode"] != "form" {
 			t.Fatalf("elicitation mode = %v, want form", params["mode"])
+		}
+		if params["message"] != "Proceed?" {
+			t.Fatalf("elicitation message = %v, want the question", params["message"])
 		}
 		return map[string]any{
 			"action":  "accept",

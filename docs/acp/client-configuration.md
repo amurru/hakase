@@ -8,17 +8,16 @@ appear as the client's permission dialogs.
 ## Zed
 
 Zed ships an ACP client. Add hakase as a custom agent in `settings.json`
-(`agent` → `profiles`/`custom_servers`, see Zed's ACP docs for the exact key
-layout of your version):
+under the top-level `agent_servers` key (see Zed's *External Agents → Custom
+Agents* documentation for the exact layout of your version):
 
 ```json
 {
-  "agent": {
-    "custom_servers": {
-      "hakase": {
-        "command": "/usr/local/bin/hakase",
-        "args": ["acp"]
-      }
+  "agent_servers": {
+    "hakase": {
+      "type": "custom",
+      "command": "/usr/local/bin/hakase",
+      "args": ["acp"]
     }
   }
 }

@@ -2,12 +2,14 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"amurru/hakase/internal/registry"
 	hakasesession "amurru/hakase/internal/session"
 )
 
@@ -27,6 +29,68 @@ func TestInitializeNegotiatesV1(t *testing.T) {
 		"elicitation": map[string]any{"form": map[string]any{}},
 	})
 	// setupServer already asserted protocolVersion == 1 on the response.
+}
+
+// TestInitializeCapabilitiesShape pins the wire shape of the capability
+// objects: schema-validating clients reject a boolean sessionCapabilities.
+func TestInitializeCapabilitiesShape(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("USERPROFILE", home)
+	store, err := hakasesession.NewSessionStore(filepath.Join(t.TempDir(), "sessions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := hakasesession.NewSessionService(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logFn := func(string, ...any) {}
+	srv := NewServer(Deps{Sessions: svc, Log: logFn, Name: "hakase", Version: "test"})
+	result, rpcErr := srv.HandleRequest(context.Background(), nil, "initialize", NumberID(1),
+		[]byte(`{"protocolVersion":1,"clientCapabilities":{}}`))
+	if rpcErr != nil {
+		t.Fatalf("initialize: %v", rpcErr)
+	}
+	b, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		AgentCapabilities struct {
+			SessionCaps struct {
+				Title any `json:"title"`
+			} `json:"sessionCapabilities"`
+		} `json:"agentCapabilities"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := wire.AgentCapabilities.SessionCaps.Title.(map[string]any); !ok {
+		t.Fatalf("sessionCapabilities.title = %s, want an object", string(b))
+	}
+}
+
+// TestExplicitNullIDIsARequest pins the JSON-RPC rule that only an absent id
+// makes a notification: an explicit null id still gets a response.
+func TestExplicitNullIDIsARequest(t *testing.T) {
+	_, client := setupServer(t, &fakeRunner{answer: "ok"}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client.send(map[string]any{"jsonrpc": "2.0", "id": nil, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	resp := client.recvUntil(ctx, func(m map[string]any) bool {
+		_, hasResult := m["result"]
+		_, hasError := m["error"]
+		return hasResult || hasError
+	})
+	if _, ok := resp["result"]; !ok {
+		t.Fatalf("null-id initialize got no response: %v", resp)
+	}
+	if id, ok := resp["id"]; !ok || id != nil {
+		t.Fatalf("response id = %v, want null echoed", resp["id"])
+	}
 }
 
 func TestSessionMethodsRequireInitialize(t *testing.T) {
@@ -225,6 +289,55 @@ func TestSessionLoadReplaysHistory(t *testing.T) {
 		if variants[i] != v {
 			t.Fatalf("replay variants = %v, want %v", variants, want)
 		}
+	}
+}
+
+// TestSessionLoadRejectsConflictingProjectCWD pins the project-binding
+// reconciliation: a session bound to a registered checkout refuses a load
+// whose cwd points somewhere else (the driver would run against the checkout,
+// not the editor directory).
+func TestSessionLoadRejectsConflictingProjectCWD(t *testing.T) {
+	cwd := t.TempDir()
+	srv, client := setupServer(t, &fakeRunner{answer: "ok"}, nil)
+
+	// Register a project and bind the session to it.
+	st, err := registry.NewStore(filepath.Join(t.TempDir(), "registry.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := st.Create("proj", "https://github.com/example/example.git", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Current = registry.NewService(st, func(string) {})
+	t.Cleanup(func() { registry.Current = nil })
+
+	// Create the ACP session, then bind it to the registered project the
+	// way a web-created session can be bound.
+	sid := newSession(t, client, 39, cwd)
+	if err := srv.deps.Sessions.BindProject(sid, proj.ID, proj.Name); err != nil {
+		t.Fatal(err)
+	}
+	checkout := st.CheckoutDir(proj)
+	if err := os.MkdirAll(checkout, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// A conflicting cwd is rejected.
+	client.request(40, "session/load", map[string]any{"sessionId": sid, "cwd": cwd})
+	resp := client.recvUntil(ctx, func(m map[string]any) bool { _, ok := m["error"]; return ok })
+	if e := rpcErrorOf(t, resp); e.Code != CodeInvalidParams {
+		t.Fatalf("conflicting cwd: got code %d, want %d (%v)", e.Code, CodeInvalidParams, e.Message)
+	}
+
+	// The checkout itself loads fine.
+	client.request(41, "session/load", map[string]any{"sessionId": sid, "cwd": checkout})
+	resp = client.recvUntil(ctx, func(m map[string]any) bool { _, ok := m["result"]; return ok })
+	if resp == nil {
+		t.Fatal("loading the bound checkout failed")
 	}
 }
 

@@ -60,21 +60,42 @@ func NewConn(r io.Reader, w io.Writer, h Handler, log LogFunc) *Conn {
 // Serve runs the read loop until the peer closes the stream, the context is
 // cancelled, or a fatal write error occurs. Malformed input is answered with
 // JSON-RPC errors and never panics the loop; each message is handled on its
-// own goroutine so a slow handler cannot block the wire.
+// own goroutine so a slow handler cannot block the wire. The read itself runs
+// on a helper goroutine so context cancellation interrupts an idle stream
+// (a closed-but-silent stdin must not keep the process alive past SIGINT).
 func (c *Conn) Serve(ctx context.Context) {
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	reads := make(chan readResult)
+	go func() {
+		for {
+			line, err := c.readLine()
+			select {
+			case reads <- readResult{line, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return
-		}
-		line, err := c.readLine()
-		if err != nil {
-			return
-		}
-		if len(line) == 0 {
-			continue
-		}
-		if !c.dispatch(ctx, line) {
-			return
+		case r := <-reads:
+			if r.err != nil {
+				return
+			}
+			if len(r.line) == 0 {
+				continue
+			}
+			if !c.dispatch(ctx, r.line) {
+				return
+			}
 		}
 	}
 }
@@ -175,9 +196,13 @@ func (c *Conn) Notify(method string, params any) error {
 }
 
 // Call sends an outbound request and waits for the client's response, bounded
-// by ctx. Outbound requests must never block the read loop: Serve handles
-// each inbound message on its own goroutine, so the agent can call the client
-// from inside a request handler (gates ride exactly that).
+// by ctx — including the send phase: a client that stopped draining its read
+// side must not wedge a gate past its expiry or past session/cancel. Outbound
+// requests must never block the read loop: Serve handles each inbound message
+// on its own goroutine, so the agent can call the client from inside a
+// request handler (gates ride exactly that). A request whose send is
+// abandoned by cancellation may still reach the client later; its response is
+// then discarded because the pending entry is gone.
 func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMessage, *RPCError) {
 	rawParams, err := json.Marshal(params)
 	if err != nil {
@@ -191,9 +216,18 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	c.pending[id] = ch
 	c.mu.Unlock()
 
-	if !c.write(Message{JSONRPC: "2.0", ID: NumberID(id), Method: method, Params: rawParams}) {
+	sent := make(chan bool, 1)
+	go func() { sent <- c.write(Message{JSONRPC: "2.0", ID: NumberID(id), Method: method, Params: rawParams}) }()
+
+	select {
+	case ok := <-sent:
+		if !ok {
+			c.dropPending(id)
+			return nil, rpcErrorf(CodeInternalError, "write request %s failed", method)
+		}
+	case <-ctx.Done():
 		c.dropPending(id)
-		return nil, rpcErrorf(CodeInternalError, "write request %s failed", method)
+		return nil, rpcErrorf(CodeInternalError, "%s cancelled: %v", method, ctx.Err())
 	}
 
 	select {
@@ -217,7 +251,7 @@ func (c *Conn) dropPending(id int64) {
 
 // resolve routes a client response to the waiting Call.
 func (c *Conn) resolve(msg Message) {
-	if msg.ID == nil {
+	if msg.ID == nil || msg.ID.null {
 		return
 	}
 	var id int64

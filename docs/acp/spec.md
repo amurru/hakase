@@ -48,6 +48,14 @@ Governing issue: amurru/hakase#216.
   path, mirroring `mcpserver.go`: same config/sandbox/session/registry/runner
   wiring, gates installed on `agent.Runtime` before `SetupRunner`.
 
+## Known v1 limitations
+
+- **Client-supplied MCP servers are not connected.** `session/new`/`session/load` accept the
+  `mcpServers` parameter but v1 ignores it: the agent's tool set comes from hakase's own
+  `config.json` MCP manager, built at boot. Wiring session-scoped stdio servers (the ACP
+  baseline transport) needs session-scoped toolsets in the runner and is tracked as follow-up
+  work; servers configured in hakase's config work as on every other surface.
+
 ## Non-goals
 
 - No editor extension, no ACP client mode, no `fs/*`/`terminal/*` calls, no

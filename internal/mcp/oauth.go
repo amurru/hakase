@@ -486,7 +486,10 @@ func localhostAuthorizationFlow(ctx context.Context, args *auth.AuthorizationArg
 	go func() { _ = srv.Serve(ln) }()
 	defer func() { _ = srv.Close() }()
 
-	fmt.Printf("mcp oauth: open this URL to authorize:\n%s\n", args.URL)
+	// Stderr, never stdout: this runs inside stdio transports (the `hakase
+	// acp` JSON-RPC stream, the MCP agent server) where stdout carries the
+	// protocol and foreign output would corrupt the stream.
+	fmt.Fprintf(os.Stderr, "mcp oauth: open this URL to authorize:\n%s\n", args.URL)
 	openBrowser(args.URL)
 
 	const timeout = 5 * time.Minute

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"amurru/hakase/internal/interfaces"
+	"amurru/hakase/internal/permissions"
 )
 
 // Gates implements interfaces.ApprovalGate + interfaces.ClarifyGate for ACP
@@ -107,13 +108,22 @@ const (
 	outcomeCancelled  = "cancelled"
 )
 
+// approvalRiskUnknown mirrors internal/agent/approval.go's approvalRiskUnknown:
+// the risk label for a call the gate could not classify. The gate is reached
+// in mode=allow exactly when ApproveExec refuses its own automatic path
+// (unknown risk, a Flow Guard ask, or enterprise disable_bypass), so the same
+// three conditions gate the short-circuit here.
+const approvalRiskUnknown = "unknown"
+
 // AskApproval resolves one approval request through session/request_permission.
-// Mode allow/deny short-circuit exactly like the MCP gates; a Flow Guard ask
-// is never auto-approved by mode=allow. Every failure path is fail-closed.
+// Mode allow/deny short-circuit under the same restrictions ApproveExec
+// applies before consulting the gate: a Flow Guard ask, an unknown-risk call
+// and an active enterprise disable_bypass always reach the client. Every
+// failure path is fail-closed.
 func (g *Gates) AskApproval(ctx context.Context, req interfaces.ApprovalRequest) (bool, error) {
 	switch g.approvalC.Mode {
 	case "allow":
-		if req.FlowReason == "" {
+		if req.Risk != approvalRiskUnknown && req.FlowReason == "" && !permissions.BypassDisabled() {
 			return true, nil
 		}
 	case "deny":
@@ -210,6 +220,7 @@ func (g *Gates) AskClarify(ctx context.Context, req interfaces.ClarifyRequest) (
 	raw, rpcErr := c.Call(ctx, "elicitation/create", map[string]any{
 		"sessionId": req.SessionID,
 		"mode":      "form",
+		"message":   req.Question,
 		"requestedSchema": map[string]any{
 			"type":       "object",
 			"properties": props,
@@ -235,12 +246,15 @@ func (g *Gates) AskClarify(ctx context.Context, req interfaces.ClarifyRequest) (
 		Answers []string `json:"answers"`
 		Answer  string   `json:"answer"`
 	}
-	if err := json.Unmarshal(res.Content, &content); err == nil {
-		if len(content.Answers) > 0 {
-			answer.Answer = content.Answers
-		} else if content.Answer != "" {
-			answer.Answer = []string{content.Answer}
-		}
+	if err := json.Unmarshal(res.Content, &content); err != nil {
+		// An accepted elicitation whose content cannot be read would hand
+		// the model an empty answer as if the user had spoken; fail instead.
+		return interfaces.ClarifyResponse{}, fmt.Errorf("clarify failed: malformed accepted content: %w", err)
+	}
+	if len(content.Answers) > 0 {
+		answer.Answer = content.Answers
+	} else if content.Answer != "" {
+		answer.Answer = []string{content.Answer}
 	}
 	return answer, nil
 }

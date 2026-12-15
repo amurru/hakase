@@ -11,6 +11,7 @@ import (
 
 	"amurru/hakase/internal/agentrun"
 	"amurru/hakase/internal/project"
+	"amurru/hakase/internal/registry"
 	hakasesession "amurru/hakase/internal/session"
 
 	"google.golang.org/genai"
@@ -149,9 +150,11 @@ type mcpCapabilities struct {
 }
 
 // sessionCaps advertises optional session methods. title rides the hakase
-// session store's RenameSession; everything else stays off for v1.
+// session store's RenameSession (an object-shaped capability per the ACP
+// schema: support is advertised with {}, never a bare boolean); everything
+// else stays off for v1.
 type sessionCaps struct {
-	Title bool `json:"title"`
+	Title *struct{} `json:"title,omitempty"`
 }
 
 type initializeParams struct {
@@ -285,7 +288,7 @@ func (s *Server) handleInitialize(params json.RawMessage) (any, *RPCError) {
 		ProtocolVersion: acpProtocolVersion,
 		AgentCapabilities: agentCapabilities{
 			LoadSession: true,
-			SessionCaps: sessionCaps{Title: true},
+			SessionCaps: sessionCaps{Title: &struct{}{}},
 		},
 		AgentInfo:   &agentInfo{Name: s.deps.Name, Version: s.deps.Version},
 		AuthMethods: []any{},
@@ -340,12 +343,17 @@ func (s *Server) handleSessionLoad(params json.RawMessage) (any, *RPCError) {
 	if err != nil {
 		return nil, rpcErrorf(CodeSessionNotFound, "session %q not found", p.SessionID)
 	}
+	if err := s.reconcileCWD(sess, p.CWD); err != nil {
+		return nil, err
+	}
 
 	c := s.connLocked()
 	if c == nil {
 		return nil, rpcErrorf(CodeInternalError, "connection not attached")
 	}
 	// Replay stored history before responding, per the ACP load contract.
+	// A failed notification means the client received an incomplete
+	// history: fail the load instead of committing the session state.
 	for _, m := range sess.Messages {
 		if strings.TrimSpace(m.Content) == "" {
 			continue
@@ -361,8 +369,8 @@ func (s *Server) handleSessionLoad(params json.RawMessage) (any, *RPCError) {
 				Content:       &contentBlock{Type: "text", Text: m.Content},
 			},
 		}); err != nil {
-			s.log("acp: history replay aborted for session %s: %v", p.SessionID, err)
-			break
+			s.log("acp: history replay failed for session %s: %v", p.SessionID, err)
+			return nil, rpcErrorf(CodeInternalError, "session/load: replaying history failed: %v", err)
 		}
 	}
 
@@ -371,6 +379,44 @@ func (s *Server) handleSessionLoad(params json.RawMessage) (any, *RPCError) {
 	s.mu.Unlock()
 	s.log("acp: session %s loaded for %s (%d messages)", p.SessionID, p.CWD, len(sess.Messages))
 	return struct{}{}, nil
+}
+
+// reconcileCWD refuses to load a session whose stored project binding points
+// at a different checkout than the client's cwd: RunTurn re-anchors
+// project-bound runs to the registered checkout, so silently accepting a
+// conflicting directory would run git tools somewhere the editor is not
+// looking. Unbound sessions and a missing registry accept any absolute cwd.
+func (s *Server) reconcileCWD(sess *hakasesession.Session, cwd string) *RPCError {
+	if strings.TrimSpace(sess.ProjectID) == "" || registry.Current == nil {
+		return nil
+	}
+	p, err := registry.Current.Store().Get(sess.ProjectID)
+	if err != nil {
+		return nil // unknown binding: fail-soft, like boundProject in agentrun
+	}
+	checkout := registry.Current.Store().CheckoutDir(p)
+	if sameDir(checkout, cwd) {
+		return nil
+	}
+	return rpcErrorf(CodeInvalidParams,
+		"session/load: session %q is bound to registered project %q (checkout %s); the requested cwd %q does not match",
+		sess.ID, p.Name, checkout, cwd)
+}
+
+// sameDir compares two paths after cleaning and symlink resolution.
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil {
+		ra = filepath.Clean(a)
+	}
+	if errB != nil {
+		rb = filepath.Clean(b)
+	}
+	return ra == rb
 }
 
 func (s *Server) handleSetTitle(params json.RawMessage) (any, *RPCError) {
@@ -382,6 +428,27 @@ func (s *Server) handleSetTitle(params json.RawMessage) (any, *RPCError) {
 	if title == "" {
 		return nil, rpcErrorf(CodeInvalidParams, "session/set_title: title must not be empty")
 	}
+	// RenameSession is a whole-session Load-modify-Save. Holding the same
+	// per-session slot a prompt run holds keeps a rename from saving its
+	// copy of the session over a turn the prompt persisted mid-run. A
+	// session that is not bound to this connection has no slot to hold:
+	// cross-surface rename/prompt overlap is the store-level Load/modify/
+	// Save pattern every transport shares, not something this one can
+	// serialize.
+	s.mu.Lock()
+	busy := s.busy[p.SessionID]
+	if !busy {
+		s.busy[p.SessionID] = true
+	}
+	s.mu.Unlock()
+	if busy {
+		return nil, rpcErrorf(CodeInternalError, "session %q is running a prompt; retry the rename once it completes", p.SessionID)
+	}
+	defer func() {
+		s.mu.Lock()
+		delete(s.busy, p.SessionID)
+		s.mu.Unlock()
+	}()
 	if err := s.deps.Sessions.RenameSession(p.SessionID, title); err != nil {
 		return nil, rpcErrorf(CodeSessionNotFound, "session %q not found", p.SessionID)
 	}
@@ -421,13 +488,9 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (any,
 		return nil, rpcErrorf(CodeInvalidParams, "session/prompt: prompt carries no usable text content")
 	}
 
-	// Persist the user turn first (same contract as the web chat handler),
-	// then drive the turn. A persistence failure logs but does not stop
-	// the run: the answer would still be lost only if the run also failed.
-	if err := s.deps.Sessions.RecordUsageInSession(p.SessionID, "user", text, "", 0, nil); err != nil {
-		s.log("acp: warning: failed to save user message for session %s: %v", p.SessionID, err)
-	}
-
+	// Register the run's cancellable context atomically with admission, so
+	// a session/cancel arriving during user-turn persistence (or before
+	// the run starts) cancels this prompt instead of being discarded.
 	runCtx, cancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	s.runs[p.SessionID] = cancel
@@ -438,6 +501,13 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (any,
 		s.mu.Unlock()
 		cancel()
 	}()
+
+	// Persist the user turn first (same contract as the web chat handler),
+	// then drive the turn. A persistence failure logs but does not stop
+	// the run: the answer would still be lost only if the run also failed.
+	if err := s.deps.Sessions.RecordUsageInSession(p.SessionID, "user", text, "", 0, nil); err != nil {
+		s.log("acp: warning: failed to save user message for session %s: %v", p.SessionID, err)
+	}
 
 	// Anchor the run to the editor's cwd (git tools default there) and pin
 	// the host sandbox to it when active — the same anchoring RunTurn

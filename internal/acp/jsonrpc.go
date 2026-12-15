@@ -116,16 +116,43 @@ type Message struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *RPCError       `json:"error,omitempty"`
+
+	// idPresent distinguishes an explicit "id": null from an absent id
+	// field: only an absent id makes a notification (JSON-RPC 2.0 §4.1
+	// and its null-id note). Set by UnmarshalJSON on inbound messages.
+	idPresent bool
+}
+
+// UnmarshalJSON decodes the envelope and records whether the id field was
+// present, so `"id": null` and a missing id are distinguishable.
+func (m *Message) UnmarshalJSON(b []byte) error {
+	type alias Message
+	aux := struct {
+		ID json.RawMessage `json:"id,omitempty"`
+		*alias
+	}{alias: (*alias)(m)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if aux.ID != nil {
+		var id RPCID
+		if err := json.Unmarshal(aux.ID, &id); err != nil {
+			return err
+		}
+		m.ID = &id
+		m.idPresent = true
+	}
+	return nil
 }
 
 // kind classifies an inbound message.
 func (m *Message) kind() string {
 	switch {
-	case m.Method != "" && m.ID != nil:
+	case m.Method != "" && m.idPresent:
 		return "request"
 	case m.Method != "":
 		return "notification"
-	case m.ID != nil:
+	case m.idPresent:
 		return "response"
 	default:
 		return "invalid"

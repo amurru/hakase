@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -68,6 +69,54 @@ func TestTurnSinkStreamsAnswerAndThinking(t *testing.T) {
 		if !strings.Contains(combined, want) {
 			t.Fatalf("wire output %q missing %q", combined, want)
 		}
+	}
+}
+
+// TestTurnSinkKeepsOneMessageIDPerStream pins the stable message ids: the
+// driver streams one persisted answer as many OnStream deltas, and ACP reads
+// a changed id as the start of a new message.
+func TestTurnSinkKeepsOneMessageIDPerStream(t *testing.T) {
+	sink, wire := newWiredSink(t, "sess_4")
+
+	sink.OnStream("sess_4", "Hel", "")
+	sink.OnStream("sess_4", "lo", "")
+	sink.OnStream("sess_4", "", "thinking")
+
+	idOf := func(line string) string {
+		var env struct {
+			Params sessionUpdateParams `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatalf("unmarshal %q: %v", line, err)
+		}
+		return env.Params.Update.SessionUpdate + "|" + env.Params.Update.MessageID
+	}
+	// The empty thinking half of the first two deltas emits nothing, so the
+	// wire carries two answer lines followed by the thought line.
+	const answers, thoughts = "agent_message_chunk|msg_answer_sess_4_turn", "agent_thought_chunk|msg_thought_sess_4_turn"
+	for i := 0; i < 2; i++ {
+		if got := idOf(wire.next(t)); got != answers {
+			t.Fatalf("answer line %d id = %q, want %q", i, got, answers)
+		}
+	}
+	if got := idOf(wire.next(t)); got != thoughts {
+		t.Fatalf("thought line id = %q, want %q", got, thoughts)
+	}
+}
+
+// TestTurnSinkCapturesBudgetBlock pins the terminal-failure capture: a
+// pre-turn budget block arrives as a "budget block: " log line and a failed
+// root agent_end, not an "Error: " line.
+func TestTurnSinkCapturesBudgetBlock(t *testing.T) {
+	sink, _ := newWiredSink(t, "sess_5")
+
+	sink.OnLog("sess_5", "budget block: turn stopped pre-turn (monthly 120%)")
+	sink.OnGraphEvent("sess_5", interfaces.GraphEvent{
+		Type: interfaces.GraphAgentEnd, Status: interfaces.GraphStatusFailed,
+		Error: "budget block: turn stopped pre-turn (monthly 120%)",
+	})
+	if err := sink.errLine(); err == "" {
+		t.Fatal("budget block was not captured as a turn failure")
 	}
 }
 
