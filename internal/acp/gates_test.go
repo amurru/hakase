@@ -1,0 +1,256 @@
+package acp
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"amurru/hakase/internal/interfaces"
+)
+
+// approveClientCaps are the capabilities a gate-capable client advertises.
+func gateClientCaps() map[string]any {
+	return map[string]any{
+		"elicitation": map[string]any{"form": map[string]any{}},
+	}
+}
+
+func TestAskApprovalAllowAndReject(t *testing.T) {
+	t.Run("allow", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go client.respondTo(ctx, func(method string, params map[string]any) (any, *RPCError) {
+			if method != "session/request_permission" {
+				t.Fatalf("unexpected client request %q", method)
+			}
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "selected", "optionId": "allow"},
+			}, nil
+		})
+
+		approved, err := gates.AskApproval(ctx, approvalRequest())
+		if err != nil || !approved {
+			t.Fatalf("AskApproval = %v, %v; want approved", approved, err)
+		}
+	})
+
+	t.Run("reject", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "selected", "optionId": "reject"},
+			}, nil
+		})
+
+		approved, err := gates.AskApproval(ctx, approvalRequest())
+		if err != nil || approved {
+			t.Fatalf("AskApproval = %v, %v; want rejected without error", approved, err)
+		}
+	})
+
+	t.Run("cancelled outcome", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "cancelled"},
+			}, nil
+		})
+
+		approved, err := gates.AskApproval(ctx, approvalRequest())
+		if err != nil || approved {
+			t.Fatalf("AskApproval = %v, %v; want rejected without error", approved, err)
+		}
+	})
+
+	t.Run("unrecognized option is a rejection", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+			return map[string]any{
+				"outcome": map[string]any{"outcome": "selected", "optionId": "surprise"},
+			}, nil
+		})
+
+		approved, _ := gates.AskApproval(ctx, approvalRequest())
+		if approved {
+			t.Fatal("unrecognized optionId must not approve")
+		}
+	})
+}
+
+func TestAskApprovalFailClosed(t *testing.T) {
+	t.Run("deny mode short-circuits", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, _ := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+		gates.approvalC.Mode = "deny"
+
+		approved, err := gates.AskApproval(context.Background(), approvalRequest())
+		if err != nil || approved {
+			t.Fatalf("deny mode = %v, %v; want denied without error", approved, err)
+		}
+	})
+
+	t.Run("no connection refuses", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, _ := setupServer(t, runner, gateClientCaps())
+		gates := NewGates(srv,
+			interfaces.ApprovalConfig{Mode: "interactive", ExpirySeconds: 5},
+			interfaces.ClarifyConfig{ExpirySeconds: 5},
+			func(string, ...any) {},
+		)
+
+		_, err := gates.AskApproval(context.Background(), approvalRequest())
+		if err == nil {
+			t.Fatal("missing connection must fail closed")
+		}
+	})
+}
+
+func TestAskApprovalFlowAskNeverAutoAllows(t *testing.T) {
+	runner := &fakeRunner{answer: "ok", block: true}
+	srv, client := setupServer(t, runner, gateClientCaps())
+	gates := newTestGates(t, srv)
+	gates.approvalC.Mode = "allow"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+		return map[string]any{
+			"outcome": map[string]any{"outcome": "selected", "optionId": "reject"},
+		}, nil
+	})
+
+	req := approvalRequest()
+	req.FlowReason = "flow-guard ask"
+	approved, err := gates.AskApproval(ctx, req)
+	if err != nil || approved {
+		t.Fatalf("flow ask under allow mode = %v, %v; want asked and rejected", approved, err)
+	}
+}
+
+func TestAskClarifyFormMode(t *testing.T) {
+	runner := &fakeRunner{answer: "ok", block: true}
+	srv, client := setupServer(t, runner, gateClientCaps())
+	gates := newTestGates(t, srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go client.respondTo(ctx, func(method string, params map[string]any) (any, *RPCError) {
+		if method != "elicitation/create" {
+			t.Fatalf("unexpected client request %q", method)
+		}
+		if params["mode"] != "form" {
+			t.Fatalf("elicitation mode = %v, want form", params["mode"])
+		}
+		return map[string]any{
+			"action":  "accept",
+			"content": map[string]any{"answer": "go ahead"},
+		}, nil
+	})
+
+	res, err := gates.AskClarify(ctx, interfaces.ClarifyRequest{Question: "Proceed?", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("AskClarify: %v", err)
+	}
+	if len(res.Answer) != 1 || res.Answer[0] != "go ahead" {
+		t.Fatalf("clarify answer = %v, want [go ahead]", res.Answer)
+	}
+}
+
+func TestAskClarifyUnsupportedFailsClosed(t *testing.T) {
+	runner := &fakeRunner{answer: "ok", block: true}
+	srv, _ := setupServer(t, runner, nil) // no elicitation capability
+	gates := newTestGates(t, srv)
+
+	_, err := gates.AskClarify(context.Background(), interfaces.ClarifyRequest{Question: "Proceed?"})
+	if err == nil {
+		t.Fatal("clarify without elicitation support must fail closed")
+	}
+}
+
+func TestAskClarifyDeclineAndTimeout(t *testing.T) {
+	t.Run("decline", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+			return map[string]any{"action": "decline"}, nil
+		})
+
+		res, err := gates.AskClarify(ctx, interfaces.ClarifyRequest{Question: "Proceed?"})
+		if err != nil || !res.Canceled {
+			t.Fatalf("decline = %+v, %v; want Canceled", res, err)
+		}
+	})
+
+	t.Run("no answer times out", func(t *testing.T) {
+		runner := &fakeRunner{answer: "ok", block: true}
+		srv, client := setupServer(t, runner, gateClientCaps())
+		gates := newTestGates(t, srv)
+		gates.clarifyC.ExpirySeconds = 1
+
+		// A real client keeps reading the wire even when it never answers;
+		// drain so the gate's request write completes, but answer nothing.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go client.drain(ctx)
+
+		res, err := gates.AskClarify(context.Background(), interfaces.ClarifyRequest{Question: "Proceed?"})
+		if err != nil {
+			t.Fatalf("timeout clarify returned error: %v", err)
+		}
+		if !res.TimedOut {
+			t.Fatalf("clarify result = %+v, want TimedOut", res)
+		}
+	})
+}
+
+// approvalRequest is a representative tool approval ask.
+func approvalRequest() interfaces.ApprovalRequest {
+	return interfaces.ApprovalRequest{
+		Tool:      "system_exec",
+		Command:   "rm -rf build/",
+		Risk:      "medium",
+		Reason:    "clean build output",
+		SessionID: "sess_test",
+	}
+}
+
+// newTestGates builds gates sharing the server's already-attached connection.
+// The gates need their own SetConn because Conn is created inside setupServer;
+// grab it from the server.
+func newTestGates(t *testing.T, srv *Server) *Gates {
+	t.Helper()
+	gates := NewGates(srv,
+		interfaces.ApprovalConfig{Mode: "interactive", ExpirySeconds: 5},
+		interfaces.ClarifyConfig{ExpirySeconds: 5},
+		func(string, ...any) {},
+	)
+	if srv.conn == nil {
+		t.Fatal("server has no connection")
+	}
+	gates.SetConn(srv.conn)
+	return gates
+}
