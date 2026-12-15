@@ -2739,6 +2739,12 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 	// Load currently saved skills from disk
 	installedSkills := getSkillsPrompt(mdSkills, log, cfg)
 
+	// LSP-backed code intelligence tools (docs/lsp-tools/spec.md, issue
+	// #217): attached to code_interpreter only, the agent that owns
+	// edit-fix loops. Off unless lsp.enabled=true; disabled means no
+	// language-server process is ever started.
+	lspAgentTools := buildLSPTools(cfg, deps.SandboxConfig, log)
+
 	codeInterpreterAgent, err := llmagent.New(llmagent.Config{
 		Name:        "code_interpreter",
 		Description: "Specialist agent for executing Python code, data analysis, parsing JSON/CSV, and managing learned skills.",
@@ -2758,6 +2764,7 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 		Model: model,
 		Tools: func() []tool.Tool {
 			tools := []tool.Tool{pythonTool, saveSkillTool, searchSkillsTool, visionTool}
+			tools = append(tools, lspAgentTools...)
 			if skillsToolset != nil {
 				// ADK's list/load/load_skill_resource tools come from the
 				// toolset (below), which also injects the catalog.

@@ -268,5 +268,15 @@
     "endpoint": "http://localhost:4318",
     "headers": {},
     "sample_ratio": 1.0
+  },
+  "lsp": {
+    "enabled": false,
+    "servers": {
+      "go": { "command": "gopls" },
+      "typescript": { "command": "typescript-language-server", "args": ["--stdio"] },
+      "python": { "command": "pyright-langserver", "args": ["--stdio"] }
+    },
+    "timeout_seconds": 30,
+    "max_results": 100
   }
 }
