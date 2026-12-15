@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -424,12 +425,20 @@ func TestConfinementRejectsOutsidePaths(t *testing.T) {
 	}
 }
 
-// TestURIRoundTrip pins file URI conversion with spaces and unicode.
+// TestURIRoundTrip pins file URI conversion with spaces and unicode, on
+// the running platform's path shape (drive paths on Windows).
 func TestURIRoundTrip(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "with space"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "é中文"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cases := []string{
-		"/tmp/simple.go",
-		"/tmp/with space/file name.py",
-		"/tmp/\u00e9\u4e2d\u6587/cjk.rs",
+		filepath.Join(base, "simple.go"),
+		filepath.Join(base, "with space", "file name.py"),
+		filepath.Join(base, "é中文", "cjk.rs"),
 	}
 	for _, p := range cases {
 		uri := pathToURI(p)

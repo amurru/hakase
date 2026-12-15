@@ -14,13 +14,21 @@ import (
 	"amurru/hakase/internal/sandbox"
 )
 
-// pathToURI converts an absolute filesystem path to a file:// URI.
+// pathToURI converts an absolute filesystem path to a file:// URI. The
+// path component always starts with "/" (a Windows drive path "C:\foo"
+// becomes "file:///C:/foo"; without the added slash url.URL would parse
+// the drive letter as the host).
 func pathToURI(path string) string {
-	return "file://" + (&url.URL{Path: filepath.ToSlash(path)}).String()
+	slash := filepath.ToSlash(path)
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	return "file://" + (&url.URL{Path: slash}).String()
 }
 
 // uriToPath converts a file:// URI back to a filesystem path. Non-file
-// schemes return "" (the caller skips them).
+// schemes return "" (the caller skips them). Windows drive URIs carry the
+// path as "/C:/...", so the leading slash is dropped for drive paths.
 func uriToPath(uri string) string {
 	u, err := url.Parse(uri)
 	if err != nil || u.Scheme != "file" {
@@ -29,7 +37,11 @@ func uriToPath(uri string) string {
 	if u.Host != "" && u.Host != "localhost" {
 		return ""
 	}
-	return filepath.FromSlash(u.Path)
+	p := filepath.FromSlash(u.Path)
+	if len(p) >= 2 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return p
 }
 
 // resolveInRoots resolves a user-supplied path (absolute or relative to
