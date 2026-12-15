@@ -380,6 +380,47 @@ func TestSetTitleAndSetMode(t *testing.T) {
 	}
 }
 
+// TestSetTitleRejectedWhilePromptBusy pins the per-session serialization
+// between session/set_title (a whole-session Load-modify-Save) and a running
+// prompt's persistence: a rename during the turn is refused, then succeeds
+// once the prompt completes.
+func TestSetTitleRejectedWhilePromptBusy(t *testing.T) {
+	cwd := t.TempDir()
+	runner := &fakeRunner{answer: "ok", block: true, ran: make(chan string, 1)}
+	_, client := setupServer(t, runner, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sid := newSession(t, client, 30, cwd)
+	client.request(31, "session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]any{{"type": "text", "text": "long work"}},
+	})
+	select {
+	case <-runner.ran:
+	case <-ctx.Done():
+		t.Fatal("prompt never started")
+	}
+
+	client.request(32, "session/set_title", map[string]any{"sessionId": sid, "title": "while busy"})
+	resp := client.recvUntil(ctx, func(m map[string]any) bool { _, ok := m["error"]; return ok })
+	if e := rpcErrorOf(t, resp); e.Code != CodeInternalError {
+		t.Fatalf("set_title while busy: got code %d, want %d", e.Code, CodeInternalError)
+	}
+
+	client.notify("session/cancel", map[string]any{"sessionId": sid})
+	resp = client.recvUntil(ctx, func(m map[string]any) bool { _, ok := m["result"]; return ok })
+	if stop, _ := resp["result"].(map[string]any)["stopReason"].(string); stop != "cancelled" {
+		t.Fatalf("prompt stopReason = %q, want cancelled", stop)
+	}
+
+	client.request(33, "session/set_title", map[string]any{"sessionId": sid, "title": "after cancel"})
+	resp = client.recvUntil(ctx, func(m map[string]any) bool { _, ok := m["result"]; return ok })
+	if title, _ := resp["result"].(map[string]any)["title"].(string); title != "after cancel" {
+		t.Fatalf("set_title after cancel = %q, want %q", title, "after cancel")
+	}
+}
+
 func TestPromptFlattensContentBlocks(t *testing.T) {
 	cwd := t.TempDir()
 	runner := &fakeRunner{answer: "ok", ran: make(chan string, 1)}

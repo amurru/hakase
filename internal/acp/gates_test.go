@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -215,6 +216,80 @@ func TestAskClarifyFormMode(t *testing.T) {
 	}
 	if len(res.Answer) != 1 || res.Answer[0] != "go ahead" {
 		t.Fatalf("clarify answer = %v, want [go ahead]", res.Answer)
+	}
+}
+
+func TestAskClarifyMalformedAcceptedContent(t *testing.T) {
+	multiReq := interfaces.ClarifyRequest{
+		Question:    "Pick a branch",
+		SessionID:   "s1",
+		Choices:     []string{"main", "dev"},
+		MultiSelect: true,
+	}
+	cases := []struct {
+		name       string
+		req        interfaces.ClarifyRequest
+		content    any
+		wantErr    bool
+		wantAnswer []string
+	}{
+		{
+			name:    "wrong answer type",
+			req:     interfaces.ClarifyRequest{Question: "Proceed?", SessionID: "s1"},
+			content: map[string]any{"answer": 42},
+			wantErr: true,
+		},
+		{
+			name:    "missing answer field",
+			req:     interfaces.ClarifyRequest{Question: "Proceed?", SessionID: "s1"},
+			content: map[string]any{},
+			wantErr: true,
+		},
+		{
+			name:       "valid string answer",
+			req:        interfaces.ClarifyRequest{Question: "Proceed?", SessionID: "s1"},
+			content:    map[string]any{"answer": "go ahead"},
+			wantAnswer: []string{"go ahead"},
+		},
+		{
+			name:    "missing answers field",
+			req:     multiReq,
+			content: map[string]any{},
+			wantErr: true,
+		},
+		{
+			name:       "valid multiselect answers",
+			req:        multiReq,
+			content:    map[string]any{"answers": []string{"main", "dev"}},
+			wantAnswer: []string{"main", "dev"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{answer: "ok", block: true}
+			srv, client := setupServer(t, runner, gateClientCaps())
+			gates := newTestGates(t, srv)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			go client.respondTo(ctx, func(string, map[string]any) (any, *RPCError) {
+				return map[string]any{"action": "accept", "content": tc.content}, nil
+			})
+
+			res, err := gates.AskClarify(ctx, tc.req)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("AskClarify = %+v, nil; want malformed-response error", res)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("AskClarify: %v", err)
+			}
+			if !slices.Equal(res.Answer, tc.wantAnswer) {
+				t.Fatalf("clarify answer = %v, want %v", res.Answer, tc.wantAnswer)
+			}
+		})
 	}
 }
 

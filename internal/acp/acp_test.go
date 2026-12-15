@@ -236,6 +236,30 @@ func setupServer(t *testing.T, runner TurnRunner, clientCaps map[string]any) (*S
 	return srv, client
 }
 
+// TestServeReturnsWhenContextCancelled pins that an idle stdin does not
+// keep Serve running past context cancellation (SIGINT/SIGTERM in `hakase acp`).
+func TestServeReturnsWhenContextCancelled(t *testing.T) {
+	r, w := io.Pipe()
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	conn := NewConn(r, io.Discard, &Server{}, func(string, ...any) {})
+	done := make(chan struct{})
+	go func() {
+		conn.Serve(ctx)
+		close(done)
+	}()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after context cancellation")
+	}
+}
+
 // newSession drives session/new and returns the hakase session id.
 func newSession(t *testing.T, client *testClient, id int64, cwd string) string {
 	t.Helper()

@@ -463,40 +463,35 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (any,
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, rpcErrorf(CodeInvalidParams, "invalid session/prompt params: %v", err)
 	}
+	text := promptText(p.Prompt)
+
+	// Admit the prompt and install its cancel function in one critical
+	// section, before user-turn persistence: a session/cancel arriving
+	// during persistence must find this run's cancel function instead of
+	// being discarded. The same lock serializes prompt runs against
+	// session/set_title's busy slot.
 	s.mu.Lock()
 	sess, ok := s.sessions[p.SessionID]
-	busy := s.busy[p.SessionID]
-	if ok && !busy {
-		s.busy[p.SessionID] = true
-	}
-	c := s.conn
-	s.mu.Unlock()
 	if !ok {
+		s.mu.Unlock()
 		return nil, rpcErrorf(CodeSessionNotFound, "session %q not found (create or load it first)", p.SessionID)
 	}
-	if busy {
+	if s.busy[p.SessionID] {
+		s.mu.Unlock()
 		return nil, rpcErrorf(CodeInternalError, "session %q already has a run in flight", p.SessionID)
 	}
+	if strings.TrimSpace(text) == "" {
+		s.mu.Unlock()
+		return nil, rpcErrorf(CodeInvalidParams, "session/prompt: prompt carries no usable text content")
+	}
+	s.busy[p.SessionID] = true
+	runCtx, cancel := context.WithCancel(ctx)
+	s.runs[p.SessionID] = cancel
+	c := s.conn
+	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.busy, p.SessionID)
-		s.mu.Unlock()
-	}()
-
-	text := promptText(p.Prompt)
-	if strings.TrimSpace(text) == "" {
-		return nil, rpcErrorf(CodeInvalidParams, "session/prompt: prompt carries no usable text content")
-	}
-
-	// Register the run's cancellable context atomically with admission, so
-	// a session/cancel arriving during user-turn persistence (or before
-	// the run starts) cancels this prompt instead of being discarded.
-	runCtx, cancel := context.WithCancel(ctx)
-	s.mu.Lock()
-	s.runs[p.SessionID] = cancel
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
 		delete(s.runs, p.SessionID)
 		s.mu.Unlock()
 		cancel()
@@ -514,6 +509,12 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (any,
 	// applies for registry-bound projects.
 	runCtx = project.WithRoot(runCtx, sess.cwd)
 	runCtx = agentrun.WithBoundSandbox(runCtx, sess.cwd)
+
+	// A cancellation that arrived while the user turn was being persisted
+	// must not start an uncancelled run.
+	if runCtx.Err() != nil {
+		return promptResult{StopReason: "cancelled"}, nil
+	}
 
 	sink := newTurnSink(c, p.SessionID, s.log)
 	s.deps.Runner.RunTurn(runCtx, p.SessionID, genai.NewContentFromText(text, genai.RoleUser), sink)

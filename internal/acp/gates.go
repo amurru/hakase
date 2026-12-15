@@ -241,20 +241,28 @@ func (g *Gates) AskClarify(ctx context.Context, req interfaces.ClarifyRequest) (
 		return interfaces.ClarifyResponse{Canceled: true}, nil
 	}
 
-	answer := interfaces.ClarifyResponse{}
+	// The requested schema requires "answers" for multi-select and "answer"
+	// otherwise. Decode with a pointer so an absent field fails closed
+	// instead of handing the model an empty answer as if the user had
+	// spoken.
 	var content struct {
 		Answers []string `json:"answers"`
-		Answer  string   `json:"answer"`
+		Answer  *string  `json:"answer"`
 	}
 	if err := json.Unmarshal(res.Content, &content); err != nil {
-		// An accepted elicitation whose content cannot be read would hand
-		// the model an empty answer as if the user had spoken; fail instead.
 		return interfaces.ClarifyResponse{}, fmt.Errorf("clarify failed: malformed accepted content: %w", err)
 	}
-	if len(content.Answers) > 0 {
+	answer := interfaces.ClarifyResponse{}
+	if len(req.Choices) > 0 && req.MultiSelect {
+		if content.Answers == nil {
+			return interfaces.ClarifyResponse{}, errors.New(`clarify failed: accepted content is missing required "answers" field`)
+		}
 		answer.Answer = content.Answers
-	} else if content.Answer != "" {
-		answer.Answer = []string{content.Answer}
+		return answer, nil
 	}
+	if content.Answer == nil {
+		return interfaces.ClarifyResponse{}, errors.New(`clarify failed: accepted content is missing required "answer" field`)
+	}
+	answer.Answer = []string{*content.Answer}
 	return answer, nil
 }
