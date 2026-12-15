@@ -37,11 +37,11 @@ func uriToPath(uri string) string {
 	if u.Host != "" && u.Host != "localhost" {
 		return ""
 	}
-	p := filepath.FromSlash(u.Path)
-	if len(p) >= 2 && p[0] == '/' && p[2] == ':' {
+	p := u.Path
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 		p = p[1:]
 	}
-	return p
+	return filepath.FromSlash(p)
 }
 
 // resolveInRoots resolves a user-supplied path (absolute or relative to
