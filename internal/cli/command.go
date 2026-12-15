@@ -231,6 +231,11 @@ func init() {
 		Handler:     unregisteredExternal("web"),
 	})
 	registerCommand(Command{
+		Name:        "acp",
+		Description: "serve the Agent Client Protocol over stdio",
+		Handler:     unregisteredExternal("acp"),
+	})
+	registerCommand(Command{
 		Name:        "serve",
 		Description: "run the API-only server",
 		Handler:     unregisteredExternal("serve"),
