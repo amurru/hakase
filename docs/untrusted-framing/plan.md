@@ -58,5 +58,13 @@ rule, each with a justification and a stronger replacement.
 
 ## Rollback
 
-Revert the Phase 1 commit restores per-string framing. Phases 2 and 3 are additive
-and compatible with either granularity. No session schema migration is involved.
+Do not revert the Phase 1 commit wholesale: e16b6b9 also introduced
+`WrapUntrustedDataAnnotateOnly`, which later code still uses (the replay path
+in `internal/context/context.go` and the block-framed skill index in
+`internal/agent/agent.go`). A rollback should be selective: restore only the
+guard's per-string framing behavior and its own R30 assertions while keeping
+the annotate-only helper and Phases 2-3 in place. If that rollback is ever
+exercised, update the pinned corpus expectations in
+`internal/agent/framing_measure_test.go` (which currently reject per-string
+framing) and re-record `docs/untrusted-framing/report.md`. No session schema
+migration is involved.

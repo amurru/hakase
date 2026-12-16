@@ -57,18 +57,24 @@ the entire index. Annotate-only still neutralizes framing tags across the
 block, preserving the per-entry marker's security control
 (`TestGetSkillsPromptBlockNeutralizesTags`).
 
-`TestSkillsIndexFormatOverheadIsBounded` does not rely on an absolute
+`TestSkillsIndexFormatOverheadIsBounded` isolates `$HOME` (so user-level
+skills cannot change the discovered set) and does not rely on an absolute
 bytes/skill ceiling (which can pass trivially when clamped descriptions make
-the raw-length delta negative). It computes the per-entry alternative in the
-test by summing `WrapUntrustedData(clampDescription(desc))` cost over the
-discovered skills and requires the block form to save at least 20 bytes per
-additional entry. On this worktree (63 discovered skills) the index is 18112
-bytes versus a 20406-byte per-entry alternative: 2294 bytes saved against a
-1240-byte minimum. The savings margin pins cost discipline against the
-computed per-entry alternative; granularity regression itself is caught by an
-explicit assertion that the block carries exactly one `<UNTRUSTED_DATA>` and
-one `</UNTRUSTED_DATA>` (`strings.Count == 1` each). The every-skill-listed
-assertion is kept.
+the raw-length delta negative). It rebuilds the plain index independently
+from the block, measures each rendered description as
+`WrapUntrustedDataAnnotateOnly(SanitizeContextContent(clampDescription(desc)))`
+(the rendered placeholder for an injection match is measured as its rendered
+cost, not the raw description), and requires the block form to save at least
+20 bytes per additional entry. On the repo skill set (23 discovered skills
+with `$HOME` isolated) the index is 7240 bytes versus an 8054-byte per-entry
+alternative: 814 bytes saved against a 440-byte minimum. The savings margin
+pins cost discipline against the independently built per-entry alternative
+and catches repeated per-skill guidance bloat; granularity regression itself
+is caught by an explicit assertion that the block carries exactly one
+`<UNTRUSTED_DATA>` and one `</UNTRUSTED_DATA>` (`strings.Count == 1` each).
+The focused `TestSkillsIndexPerEntryBaselineUsesRenderedPlaceholder` proves an
+injection-matched description is measured via its rendered placeholder, and
+the every-skill-listed assertion is kept.
 
 ## Test-integrity changes
 
