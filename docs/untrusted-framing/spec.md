@@ -77,8 +77,10 @@ No marker mechanism is needed under depth-1 framing. Empty string handling as ab
   `DiscoveredInstructionFiles`, `SubdirContextHint`, skill bodies rendered into
   instructions.
 - Source-level pre-wrapping call sites (knowledge tool outputs, delegation context)
-  are unchanged in this change; their sanitization policy is a separate follow-up
-  decision. This spec only changes the guard layer and the tool-result replay path.
+  are unchanged in this change, except the `load_markdown_skill` description site
+  (`internal/agent/agent.go:1568`), which moves to guard framing per D6; their
+  sanitization policy is a separate follow-up decision. This spec changes the guard
+  layer, the tool-result replay path, and that skill-description site.
 
 ### D5: measurement (approved, advisory)
 
