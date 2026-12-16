@@ -1754,6 +1754,9 @@ func isValidTransition(from, to TaskStatus) bool {
 // non-existent task is an error. On success the task is persisted and returned
 // with a generated ULID ID.
 func CreateTask(input CreateTaskInput) (TaskMeta, error) {
+	if input.Priority != "" && !IsValidTaskPriority(input.Priority) {
+		return TaskMeta{}, fmt.Errorf("invalid priority %q: allowed values are %s", input.Priority, strings.Join(TaskPriorityValues(), ", "))
+	}
 	taskRegistryMu.Lock()
 	defer taskRegistryMu.Unlock()
 	lf, err := acquireTaskFileLock()
@@ -1823,6 +1826,9 @@ func CreateTask(input CreateTaskInput) (TaskMeta, error) {
 // must be valid per ValidTransitions; a completed task unblocks its dependent
 // tasks. The updated task is persisted and returned.
 func UpdateTask(input UpdateTaskInput) (TaskMeta, error) {
+	if input.Priority != "" && !IsValidTaskPriority(input.Priority) {
+		return TaskMeta{}, fmt.Errorf("invalid priority %q: allowed values are %s", input.Priority, strings.Join(TaskPriorityValues(), ", "))
+	}
 	taskRegistryMu.Lock()
 	defer taskRegistryMu.Unlock()
 	lf, err := acquireTaskFileLock()
@@ -1896,6 +1902,11 @@ func UpdateTask(input UpdateTaskInput) (TaskMeta, error) {
 // Tasks are returned in registry order with no filtering applied when every
 // field is empty.
 func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
+	for _, status := range input.Status {
+		if !IsValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status filter %q: allowed values are %s", status, strings.Join(TaskStatusValues(), ", "))
+		}
+	}
 	registry, err := LoadTaskRegistry()
 	if err != nil {
 		return nil, err

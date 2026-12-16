@@ -31,6 +31,39 @@ var ValidTransitions = map[TaskStatus][]TaskStatus{
 	TaskStatusArchived:   {},
 }
 
+// taskStatusOrder is the canonical list of allowed task statuses, used for
+// validation and documented in the task tool schemas.
+var taskStatusOrder = []TaskStatus{
+	TaskStatusPending,
+	TaskStatusInProgress,
+	TaskStatusCompleted,
+	TaskStatusFailed,
+	TaskStatusCancelled,
+	TaskStatusSkipped,
+	TaskStatusBlocked,
+	TaskStatusArchived,
+}
+
+// TaskStatusValues returns every allowed task status as a string, in canonical
+// order.
+func TaskStatusValues() []string {
+	out := make([]string, len(taskStatusOrder))
+	for i, s := range taskStatusOrder {
+		out[i] = string(s)
+	}
+	return out
+}
+
+// IsValidTaskStatus reports whether s is one of the defined TaskStatus values.
+func IsValidTaskStatus(s TaskStatus) bool {
+	for _, allowed := range taskStatusOrder {
+		if s == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 type TaskPriority string
 
 const (
@@ -39,6 +72,36 @@ const (
 	TaskPriorityMedium   TaskPriority = "medium"
 	TaskPriorityLow      TaskPriority = "low"
 )
+
+// taskPriorityOrder is the canonical list of allowed task priorities, used for
+// validation and documented in the task tool schemas.
+var taskPriorityOrder = []TaskPriority{
+	TaskPriorityCritical,
+	TaskPriorityHigh,
+	TaskPriorityMedium,
+	TaskPriorityLow,
+}
+
+// TaskPriorityValues returns every allowed task priority as a string, in
+// canonical order.
+func TaskPriorityValues() []string {
+	out := make([]string, len(taskPriorityOrder))
+	for i, p := range taskPriorityOrder {
+		out[i] = string(p)
+	}
+	return out
+}
+
+// IsValidTaskPriority reports whether p is one of the defined TaskPriority
+// values.
+func IsValidTaskPriority(p TaskPriority) bool {
+	for _, allowed := range taskPriorityOrder {
+		if p == allowed {
+			return true
+		}
+	}
+	return false
+}
 
 type TaskMeta struct {
 	ID           string         `json:"id"`
