@@ -226,6 +226,22 @@ func boardSummary(m *tui.AppModel) tea.Cmd {
 	return nil
 }
 
+// parseBoardStatusFilter parses a comma-separated /board list --status value
+// into lowercase task status values accepted by agent.ListTasks.
+func parseBoardStatusFilter(raw string) util.StrictStringSlice {
+	if raw == "" {
+		return nil
+	}
+	var statuses util.StrictStringSlice
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			statuses = append(statuses, s)
+		}
+	}
+	return statuses
+}
+
 func boardList(m *tui.AppModel, args string) tea.Cmd {
 	fs := flag.NewFlagSet("board list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -241,15 +257,7 @@ func boardList(m *tui.AppModel, args string) tea.Cmd {
 		return nil
 	}
 
-	var statuses util.StrictStringSlice
-	if statusFlag != "" {
-		for _, s := range strings.Split(statusFlag, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				statuses = append(statuses, s)
-			}
-		}
-	}
+	statuses := parseBoardStatusFilter(statusFlag)
 	var tagList util.StrictStringSlice
 	if tagsFlag != "" {
 		for _, t := range strings.Split(tagsFlag, ",") {

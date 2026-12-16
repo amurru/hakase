@@ -232,6 +232,22 @@ func runTaskCreate(args []string) int {
 	return 0
 }
 
+// parseTaskListStatuses parses a comma-separated --status flag into the
+// lowercase task status values accepted by agent.ListTasks.
+func parseTaskListStatuses(raw string) util.StrictStringSlice {
+	if raw == "" {
+		return nil
+	}
+	var statuses util.StrictStringSlice
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			statuses = append(statuses, s)
+		}
+	}
+	return statuses
+}
+
 func runTaskList(args []string) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -253,15 +269,7 @@ func runTaskList(args []string) int {
 		return 2
 	}
 
-	var statuses util.StrictStringSlice
-	if statusFlag != "" {
-		for _, s := range strings.Split(statusFlag, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				statuses = append(statuses, s)
-			}
-		}
-	}
+	statuses := parseTaskListStatuses(statusFlag)
 
 	var tagList util.StrictStringSlice
 	if tagsFlag != "" {

@@ -1934,15 +1934,16 @@ func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
 		}
 
 		if match && len(input.Tags) > 0 {
-			match = false
 			for _, tag := range input.Tags {
+				found := false
 				for _, ttag := range task.Tags {
 					if tag == ttag {
-						match = true
+						found = true
 						break
 					}
 				}
-				if !match {
+				if !found {
+					match = false
 					break
 				}
 			}

@@ -122,6 +122,36 @@ func TestListTasksStatusValidation(t *testing.T) {
 	}
 }
 
+// TestListTasksTagsRequireAllMatch pins the documented ALL-match tag filter:
+// filtering by [A, B] must only return tasks carrying both tags, regardless
+// of tag order in the task or filter.
+func TestListTasksTagsRequireAllMatch(t *testing.T) {
+	chdirTempTask(t)
+
+	for _, tc := range []struct {
+		title string
+		tags  []string
+	}{
+		{"only-a", []string{"A"}},
+		{"a-and-b", []string{"A", "B"}},
+		{"only-b", []string{"B"}},
+	} {
+		if _, err := CreateTask(CreateTaskInput{Title: tc.title, Tags: util.StrictStringSlice(tc.tags)}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", tc.title, err)
+		}
+	}
+
+	for _, filter := range [][]string{{"A", "B"}, {"B", "A"}} {
+		tasks, err := ListTasks(ListTasksInput{Tags: util.StrictStringSlice(filter)})
+		if err != nil {
+			t.Fatalf("ListTasks(%v): %v", filter, err)
+		}
+		if len(tasks) != 1 || tasks[0].Title != "a-and-b" {
+			t.Fatalf("ListTasks(%v) = %+v, want only a-and-b", filter, tasks)
+		}
+	}
+}
+
 // TestCreateTaskToolTolerantArrays proves the model-facing create_task tool
 // accepts a stringified JSON array for tags and rejects bracket-garbage
 // instead of silently persisting it.

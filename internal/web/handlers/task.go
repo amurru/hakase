@@ -64,6 +64,12 @@ func taskID(r *http.Request) string {
 	return chi.URLParam(r, "id")
 }
 
+// isTaskValidationError reports whether an agent task error is a caller input
+// validation failure (bad priority/status) that maps to HTTP 400.
+func isTaskValidationError(errMsg string) bool {
+	return strings.Contains(errMsg, "invalid priority") || strings.Contains(errMsg, "invalid status")
+}
+
 // ListTasks handles GET /tasks - returns all tasks.
 func (api *TaskAPI) ListTasks(w http.ResponseWriter, r *http.Request) {
 	tasks, err := hakaseagent.ListTasks(hakaseagent.ListTasksInput{})
@@ -119,6 +125,10 @@ func (api *TaskAPI) CreateTask(w http.ResponseWriter, r *http.Request) {
 
 	task, err := hakaseagent.CreateTask(input)
 	if err != nil {
+		if isTaskValidationError(err.Error()) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -175,7 +185,7 @@ func (api *TaskAPI) UpdateTask(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
 			return
 		}
-		if strings.Contains(errMsg, "invalid transition") {
+		if strings.Contains(errMsg, "invalid transition") || isTaskValidationError(errMsg) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 			return
 		}
