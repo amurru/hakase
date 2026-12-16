@@ -64,8 +64,11 @@ test by summing `WrapUntrustedData(clampDescription(desc))` cost over the
 discovered skills and requires the block form to save at least 20 bytes per
 additional entry. On this worktree (63 discovered skills) the index is 18112
 bytes versus a 20406-byte per-entry alternative: 2294 bytes saved against a
-1240-byte minimum. If per-entry framing returns, savings drop to roughly zero
-and the test fails. The every-skill-listed assertion is kept.
+1240-byte minimum. The savings margin pins cost discipline against the
+computed per-entry alternative; granularity regression itself is caught by an
+explicit assertion that the block carries exactly one `<UNTRUSTED_DATA>` and
+one `</UNTRUSTED_DATA>` (`strings.Count == 1` each). The every-skill-listed
+assertion is kept.
 
 ## Test-integrity changes
 

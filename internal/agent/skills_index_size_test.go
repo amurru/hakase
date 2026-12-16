@@ -16,12 +16,13 @@ import (
 //
 // An absolute bytes/skill ceiling can pass trivially because clamped
 // descriptions can make the raw-length delta negative, and a per-entry
-// framing regression could slip under a loose bound. Instead compute the
+// framing regression could slip under a loose bound. This test does two
+// things: (1) asserts the real output carries exactly one block-level frame
+// pair, so a return to per-entry framing fails directly; (2) computes the
 // per-entry alternative in the test itself (each clamped description wrapped
-// individually with <UNTRUSTED_DATA>) and require the block form to be
-// cheaper by a margin that scales with the number of entries. Every entry a
-// per-entry format adds costs one full frame pair (~37 bytes); the block form
-// pays that frame once, saving (N-1) frames.
+// individually with <UNTRUSTED_DATA>) and requires the block form to be
+// cheaper by a margin that scales with the number of entries, pinning cost
+// discipline against that alternative.
 func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	md := skill.DiscoverMarkdownSkills(".", nil, func(string) {})
 	if len(md) == 0 {
@@ -30,6 +31,16 @@ func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	// Force eager mode to test per-skill overhead regardless of skill count.
 	cfg := &config.Config{SkillsIndexMode: "eager"}
 	block := getSkillsPrompt(md, func(string) {}, cfg)
+
+	// Regression detector: the block must carry exactly one frame pair. A
+	// per-entry format emits N pairs (or zero if it drops framing), both of
+	// which fail these exact-count assertions.
+	if got := strings.Count(block, "<UNTRUSTED_DATA>"); got != 1 {
+		t.Errorf("skills index open frame count = %d, want 1 - block framing regressed", got)
+	}
+	if got := strings.Count(block, "</UNTRUSTED_DATA>"); got != 1 {
+		t.Errorf("skills index close frame count = %d, want 1 - block framing regressed", got)
+	}
 
 	// Compute the old per-entry framing cost over the discovered skills:
 	// every entry description wrapped individually instead of one block frame.
@@ -42,14 +53,16 @@ func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	// plain body against the per-entry alternative.
 	plainBlockLen := len(block) - len("\n<UNTRUSTED_DATA>\n") - len("\n</UNTRUSTED_DATA>\n")
 	perEntryAlternativeLen := plainBlockLen + perEntryExtra
-	// Each extra entry should save roughly one frame pair; use a conservative
-	// 20-byte margin per additional entry so any skill mix tolerates content
-	// byte differences while still failing if per-entry framing returns.
+	// The savings margin pins cost discipline against the computed per-entry
+	// alternative (granularity regression is caught by the one-pair assertion
+	// above). Use a conservative 20-byte margin per additional entry so any
+	// skill mix tolerates content byte differences while still catching
+	// duplicated marker/framing cost.
 	if len(md) > 1 {
 		minSavings := 20 * (len(md) - 1)
 		savings := perEntryAlternativeLen - len(block)
 		if savings < minSavings {
-			t.Errorf("block framing saves only %d bytes over per-entry framing for %d skills (index %d bytes, per-entry alternative %d bytes), want at least %d - per-entry UNTRUSTED_DATA markers are probably back",
+			t.Errorf("block framing saves only %d bytes over per-entry framing for %d skills (index %d bytes, per-entry alternative %d bytes), want at least %d - extra framing cost is probably back",
 				savings, len(md), len(block), perEntryAlternativeLen, minSavings)
 		}
 		t.Logf("%d skills: index %d bytes, per-entry alternative %d bytes, savings %d bytes (min %d)",
@@ -89,10 +102,11 @@ func TestSkillsIndexStatesTheLoadInstructionOnce(t *testing.T) {
 // the installed skill set, which differs between a developer working tree
 // and a CI checkout.
 //
-// The remaining bulk is the skill descriptions themselves plus the per-entry
-// <UNTRUSTED_DATA> marker, which is a security control and stays. Going lower
-// means truncating descriptions, which trades skill-selection quality for
-// tokens and should be validated against real sessions rather than guessed at.
+// The remaining bulk is the skill descriptions themselves plus the single
+// block-level <UNTRUSTED_DATA> frame, which is a security control and stays.
+// Going lower means truncating descriptions, which trades skill-selection
+// quality for tokens and should be validated against real sessions rather
+// than guessed at.
 func TestOrchestratorInstructionBudgetWithRealSkills(t *testing.T) {
 	md := skill.DiscoverMarkdownSkills(".", nil, func(string) {})
 	if len(md) == 0 {
