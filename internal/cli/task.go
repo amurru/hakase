@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"amurru/hakase/internal/agent"
+	"amurru/hakase/internal/util"
 )
 
 // TaskDescriptionPlaceholder is the default description for newly created tasks.
@@ -195,17 +196,17 @@ func runTaskCreate(args []string) int {
 		priority = "medium"
 	}
 
-	var depIDs []string
+	var depIDs util.StrictStringSlice
 	if deps != "" {
-		depIDs = strings.Split(deps, ",")
+		depIDs = util.StrictStringSlice(strings.Split(deps, ","))
 		for i := range depIDs {
 			depIDs[i] = strings.TrimSpace(depIDs[i])
 		}
 	}
 
-	var tagList []string
+	var tagList util.StrictStringSlice
 	if tags != "" {
-		tagList = strings.Split(tags, ",")
+		tagList = util.StrictStringSlice(strings.Split(tags, ","))
 		for i := range tagList {
 			tagList[i] = strings.TrimSpace(tagList[i])
 		}
@@ -252,19 +253,19 @@ func runTaskList(args []string) int {
 		return 2
 	}
 
-	var statuses []agent.TaskStatus
+	var statuses util.StrictStringSlice
 	if statusFlag != "" {
 		for _, s := range strings.Split(statusFlag, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
-				statuses = append(statuses, agent.TaskStatus(s))
+				statuses = append(statuses, s)
 			}
 		}
 	}
 
-	var tagList []string
+	var tagList util.StrictStringSlice
 	if tagsFlag != "" {
-		tagList = strings.Split(tagsFlag, ",")
+		tagList = util.StrictStringSlice(strings.Split(tagsFlag, ","))
 		for i := range tagList {
 			tagList[i] = strings.TrimSpace(tagList[i])
 		}

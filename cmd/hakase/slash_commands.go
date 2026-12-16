@@ -16,6 +16,7 @@ import (
 	mcp "amurru/hakase/internal/mcp"
 	"amurru/hakase/internal/sidekick"
 	"amurru/hakase/internal/tui"
+	"amurru/hakase/internal/util"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -240,16 +241,16 @@ func boardList(m *tui.AppModel, args string) tea.Cmd {
 		return nil
 	}
 
-	var statuses []agent.TaskStatus
+	var statuses util.StrictStringSlice
 	if statusFlag != "" {
 		for _, s := range strings.Split(statusFlag, ",") {
 			s = strings.TrimSpace(s)
 			if s != "" {
-				statuses = append(statuses, agent.TaskStatus(s))
+				statuses = append(statuses, s)
 			}
 		}
 	}
-	var tagList []string
+	var tagList util.StrictStringSlice
 	if tagsFlag != "" {
 		for _, t := range strings.Split(tagsFlag, ",") {
 			t = strings.TrimSpace(t)
@@ -380,7 +381,7 @@ func boardNew(m *tui.AppModel, args string) tea.Cmd {
 		priority = "medium"
 	}
 
-	var tagList []string
+	var tagList util.StrictStringSlice
 	if tags != "" {
 		for _, t := range strings.Split(tags, ",") {
 			t = strings.TrimSpace(t)

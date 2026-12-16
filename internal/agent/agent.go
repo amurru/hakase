@@ -1797,14 +1797,14 @@ func CreateTask(input CreateTaskInput) (TaskMeta, error) {
 		Priority:     input.Priority,
 		Owner:        "",
 		Assignee:     input.Assignee,
-		Dependencies: input.Dependencies,
+		Dependencies: []string(input.Dependencies),
 		BlockedBy:    blockedBy,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		Attempts:     0,
 		MaxAttempts:  3,
 		ParentID:     input.ParentID,
-		Tags:         input.Tags,
+		Tags:         []string(input.Tags),
 		Metadata:     make(map[string]interface{}),
 	}
 
@@ -1902,10 +1902,13 @@ func UpdateTask(input UpdateTaskInput) (TaskMeta, error) {
 // Tasks are returned in registry order with no filtering applied when every
 // field is empty.
 func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
-	for _, status := range input.Status {
+	var statuses []TaskStatus
+	for _, raw := range input.Status {
+		status := TaskStatus(raw)
 		if !IsValidTaskStatus(status) {
-			return nil, fmt.Errorf("invalid status filter %q: allowed values are %s", status, strings.Join(TaskStatusValues(), ", "))
+			return nil, fmt.Errorf("invalid status filter %q: allowed values are %s", raw, strings.Join(TaskStatusValues(), ", "))
 		}
+		statuses = append(statuses, status)
 	}
 	registry, err := LoadTaskRegistry()
 	if err != nil {
@@ -1916,9 +1919,9 @@ func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
 	for _, task := range registry.Tasks {
 		match := true
 
-		if len(input.Status) > 0 {
+		if len(statuses) > 0 {
 			match = false
-			for _, s := range input.Status {
+			for _, s := range statuses {
 				if task.Status == s {
 					match = true
 					break

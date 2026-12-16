@@ -2,6 +2,8 @@ package agent
 
 import (
 	"time"
+
+	"amurru/hakase/internal/util"
 )
 
 // Task management types - extracted from agent.go so both the TUI task pane
@@ -135,13 +137,13 @@ type TaskRegistry struct {
 // Task tool input/output types
 
 type CreateTaskInput struct {
-	Title        string       `json:"title" doc:"Required. Task title."`
-	Description  string       `json:"description,omitempty" doc:"Optional. Task description."`
-	Priority     TaskPriority `json:"priority,omitempty" doc:"Optional. Task priority. Allowed values: critical, high, medium, low."`
-	Dependencies []string     `json:"dependencies,omitempty" doc:"Optional. JSON array of strings: task IDs that must complete first. Must be a real JSON array, never a stringified array."`
-	Assignee     string       `json:"assignee,omitempty" doc:"Optional. Agent to assign."`
-	ParentID     string       `json:"parent_id,omitempty" doc:"Optional. Parent task ID for hierarchy."`
-	Tags         []string     `json:"tags,omitempty" doc:"Optional. JSON array of strings of task tags. Must be a real JSON array, never a stringified array."`
+	Title        string                 `json:"title" doc:"Required. Task title."`
+	Description  string                 `json:"description,omitempty" doc:"Optional. Task description."`
+	Priority     TaskPriority           `json:"priority,omitempty" doc:"Optional. Task priority. Allowed values: critical, high, medium, low."`
+	Dependencies util.StrictStringSlice `json:"dependencies,omitempty" doc:"Optional. JSON array of strings: task IDs that must complete first. Must be a real JSON array, never a stringified array."`
+	Assignee     string                 `json:"assignee,omitempty" doc:"Optional. Agent to assign."`
+	ParentID     string                 `json:"parent_id,omitempty" doc:"Optional. Parent task ID for hierarchy."`
+	Tags         util.StrictStringSlice `json:"tags,omitempty" doc:"Optional. JSON array of strings of task tags. Must be a real JSON array, never a stringified array."`
 }
 
 type CreateTaskOutput struct {
@@ -164,10 +166,10 @@ type UpdateTaskOutput struct {
 }
 
 type ListTasksInput struct {
-	Status   []TaskStatus `json:"status,omitempty" doc:"Optional. JSON array of strings of statuses to filter by (matches any listed status). Allowed values: pending, in_progress, completed, failed, cancelled, skipped, blocked, archived. Must be a real JSON array, never a stringified array."`
-	Assignee string       `json:"assignee,omitempty" doc:"Optional. Filter by assignee."`
-	Tags     []string     `json:"tags,omitempty" doc:"Optional. JSON array of strings of tags to filter by; a task must have ALL listed tags to match. Must be a real JSON array, never a stringified array."`
-	ParentID string       `json:"parent_id,omitempty" doc:"Optional. Filter by parent task ID."`
+	Status   util.StrictStringSlice `json:"status,omitempty" doc:"Optional. JSON array of strings of statuses to filter by (matches any listed status). Allowed values: pending, in_progress, completed, failed, cancelled, skipped, blocked, archived. Must be a real JSON array, never a stringified array."`
+	Assignee string                 `json:"assignee,omitempty" doc:"Optional. Filter by assignee."`
+	Tags     util.StrictStringSlice `json:"tags,omitempty" doc:"Optional. JSON array of strings of tags to filter by; a task must have ALL listed tags to match. Must be a real JSON array, never a stringified array."`
+	ParentID string                 `json:"parent_id,omitempty" doc:"Optional. Filter by parent task ID."`
 }
 
 type ListTasksOutput struct {

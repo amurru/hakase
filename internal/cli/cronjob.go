@@ -392,13 +392,13 @@ func getCronJob(reg CronRegistry, idOrName string) (*CronJob, error) {
 
 // CronjobInput is the model-facing argument schema for the cronjob tool.
 type CronjobInput struct {
-	Action   string   `json:"action" doc:"One of: create, list, update, pause, resume, run, remove"`
-	JobID    string   `json:"job_id,omitempty" doc:"Job ID or name (required for update/pause/resume/run/remove)"`
-	Name     string   `json:"name,omitempty" doc:"Human-friendly job name (optional)"`
-	Prompt   string   `json:"prompt,omitempty" doc:"Self-contained task prompt; required for create (not needed for native jobs)"`
-	Schedule string   `json:"schedule,omitempty" doc:"Schedule: '30m', 'every 2h', '0 9 * * *', or ISO timestamp; required for create"`
-	Skills   []string `json:"skills,omitempty" doc:"Optional markdown skill names whose content is injected before the prompt"`
-	Repeat   int      `json:"repeat,omitempty" doc:"Total number of runs; 0 = unlimited (default)"`
+	Action   string                 `json:"action" doc:"One of: create, list, update, pause, resume, run, remove"`
+	JobID    string                 `json:"job_id,omitempty" doc:"Job ID or name (required for update/pause/resume/run/remove)"`
+	Name     string                 `json:"name,omitempty" doc:"Human-friendly job name (optional)"`
+	Prompt   string                 `json:"prompt,omitempty" doc:"Self-contained task prompt; required for create (not needed for native jobs)"`
+	Schedule string                 `json:"schedule,omitempty" doc:"Schedule: '30m', 'every 2h', '0 9 * * *', or ISO timestamp; required for create"`
+	Skills   util.StrictStringSlice `json:"skills,omitempty" doc:"Optional JSON array of strings of markdown skill names whose content is injected before the prompt. Must be a real JSON array, never a stringified array."`
+	Repeat   int                    `json:"repeat,omitempty" doc:"Total number of runs; 0 = unlimited (default)"`
 	// Native selects a built-in task type that runs without an LLM session:
 	// "evolve" runs one skill-evolution pass (evaluate + optional mutate)
 	// and writes the report to outputs/cron/. Mutations are applied only
@@ -522,8 +522,9 @@ func handleCronCreate(input CronjobInput, log hakaseagent.LogFunc) (CronjobOutpu
 		return CronjobOutput{Success: false, Message: err.Error()}, nil
 	}
 
-	if len(input.Skills) > 0 {
-		_, missing, err := resolveCronSkills(input.Skills, log)
+	skills := []string(input.Skills)
+	if len(skills) > 0 {
+		_, missing, err := resolveCronSkills(skills, log)
 		if err != nil {
 			return CronjobOutput{Success: false, Message: err.Error()}, nil
 		}
@@ -554,7 +555,7 @@ func handleCronCreate(input CronjobInput, log hakaseagent.LogFunc) (CronjobOutpu
 		Name:      input.Name,
 		Prompt:    input.Prompt,
 		Schedule:  input.Schedule,
-		Skills:    input.Skills,
+		Skills:    skills,
 		Repeat:    input.Repeat,
 		Native:    native,
 		State:     CronStateScheduled,
@@ -636,8 +637,9 @@ func handleCronUpdate(input CronjobInput, log hakaseagent.LogFunc) (CronjobOutpu
 		job.Name = input.Name
 		changed = true
 	}
-	if len(input.Skills) > 0 {
-		_, missing, err := resolveCronSkills(input.Skills, log)
+	skills := []string(input.Skills)
+	if len(skills) > 0 {
+		_, missing, err := resolveCronSkills(skills, log)
 		if err != nil {
 			return CronjobOutput{Success: false, Message: err.Error()}, nil
 		}
@@ -652,7 +654,7 @@ func handleCronUpdate(input CronjobInput, log hakaseagent.LogFunc) (CronjobOutpu
 				Message: fmt.Sprintf("skill(s) not found: %s", strings.Join(names, ", ")),
 			}, nil
 		}
-		job.Skills = input.Skills
+		job.Skills = skills
 		changed = true
 	}
 	if input.Repeat > 0 {

@@ -52,21 +52,25 @@ func NewDocTool[TArgs, TResults any](cfg functiontool.Config, handler functionto
 	return wrapToolErrors(t), nil
 }
 
-// stringSliceType marks tool-input fields that accept a JSON array or a
-// provider-serialized string (see StringSlice). Their inferred schema
-// must admit "string" or ADK rejects the string form before the
+// Tolerant string-slice input types (see StringSlice and StrictStringSlice)
+// accept either a JSON array or a provider-serialized string. Their inferred
+// schema must admit "string" or ADK rejects the string form before the
 // handler's coercion ever runs.
-var stringSliceType = reflect.TypeFor[StringSlice]()
+var (
+	stringSliceType       = reflect.TypeFor[StringSlice]()
+	strictStringSliceType = reflect.TypeFor[StrictStringSlice]()
+)
 
 // widenStringSliceTypes adds "string" to the allowed types of every
-// StringSlice property, preserving the inferred array/null entries.
+// StringSlice / StrictStringSlice property, preserving the inferred
+// array/null entries.
 func widenStringSliceTypes(schema *jsonschema.Schema, t reflect.Type) {
 	if t.Kind() != reflect.Struct || schema == nil || schema.Properties == nil {
 		return
 	}
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if !f.IsExported() || f.Type != stringSliceType {
+		if !f.IsExported() || (f.Type != stringSliceType && f.Type != strictStringSliceType) {
 			continue
 		}
 		name, ok := jsonPropertyName(f)

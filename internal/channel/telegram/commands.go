@@ -10,6 +10,7 @@ import (
 	hakaseagent "amurru/hakase/internal/agent"
 	"amurru/hakase/internal/channel"
 	"amurru/hakase/internal/channel/state"
+	"amurru/hakase/internal/util"
 
 	"github.com/go-telegram/bot/models"
 )
@@ -347,7 +348,7 @@ func (b *Bot) cmdStatus(ctx context.Context, c conv, m *models.Message) {
 	} else {
 		txt.WriteString("💬 No session bound yet (one is created on your first prompt).\n")
 	}
-	if tasks, err := hakaseagent.ListTasks(hakaseagent.ListTasksInput{Status: []hakaseagent.TaskStatus{hakaseagent.TaskStatusInProgress}}); err == nil && len(tasks) > 0 {
+	if tasks, err := hakaseagent.ListTasks(hakaseagent.ListTasksInput{Status: util.StrictStringSlice{string(hakaseagent.TaskStatusInProgress)}}); err == nil && len(tasks) > 0 {
 		txt.WriteString(fmt.Sprintf("📋 %d task(s) in progress.\n", len(tasks)))
 	}
 	notify := "off"

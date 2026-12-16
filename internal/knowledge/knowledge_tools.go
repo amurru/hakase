@@ -23,14 +23,14 @@ import (
 
 // SaveKnowledgeInput is the input for the save_knowledge tool.
 type SaveKnowledgeInput struct {
-	Title      string   `json:"title" doc:"Required. Display title for the note (slug is derived from it)."`
-	Content    string   `json:"content" doc:"Required. Markdown body content. [[wikilinks]] will be resolved and dangling targets reported."`
-	Summary    string   `json:"summary,omitempty" doc:"Optional one-line summary. When empty, a summary is derived automatically from the content and stored in frontmatter."`
-	Tags       []string `json:"tags,omitempty" doc:"Optional tags for search filtering."`
-	Sources    []string `json:"sources,omitempty" doc:"Optional source URLs or raw/ paths for provenance."`
-	Confidence string   `json:"confidence,omitempty" doc:"Optional confidence level: high, medium, or low."`
-	Aliases    []string `json:"aliases,omitempty" doc:"Optional alternative names for resolution."`
-	Status     string   `json:"status,omitempty" doc:"Optional status: draft (default), permanent, or archived."`
+	Title      string                 `json:"title" doc:"Required. Display title for the note (slug is derived from it)."`
+	Content    string                 `json:"content" doc:"Required. Markdown body content. [[wikilinks]] will be resolved and dangling targets reported."`
+	Summary    string                 `json:"summary,omitempty" doc:"Optional one-line summary. When empty, a summary is derived automatically from the content and stored in frontmatter."`
+	Tags       util.StrictStringSlice `json:"tags,omitempty" doc:"Optional JSON array of strings of tags for search filtering."`
+	Sources    util.StrictStringSlice `json:"sources,omitempty" doc:"Optional JSON array of strings: source URLs or raw/ paths for provenance."`
+	Confidence string                 `json:"confidence,omitempty" doc:"Optional confidence level: high, medium, or low."`
+	Aliases    util.StrictStringSlice `json:"aliases,omitempty" doc:"Optional JSON array of strings of alternative names for resolution."`
+	Status     string                 `json:"status,omitempty" doc:"Optional status: draft (default), permanent, or archived."`
 }
 
 // SaveKnowledgeOutput is the output for the save_knowledge tool.
@@ -68,9 +68,9 @@ type RecallKnowledgeOutput struct {
 
 // SearchKnowledgeInput is the input for the search_knowledge tool.
 type SearchKnowledgeInput struct {
-	Query           string   `json:"query" doc:"Required. Case-insensitive search term matched against title, aliases, tags, summary, and body."`
-	Tags            []string `json:"tags,omitempty" doc:"Optional tags filter; notes must have ALL listed tags."`
-	IncludeArchived bool     `json:"include_archived,omitempty" doc:"Include archived notes in results (default false)."`
+	Query           string                 `json:"query" doc:"Required. Case-insensitive search term matched against title, aliases, tags, summary, and body."`
+	Tags            util.StrictStringSlice `json:"tags,omitempty" doc:"Optional JSON array of strings of tags to filter by; notes must have ALL listed tags."`
+	IncludeArchived bool                   `json:"include_archived,omitempty" doc:"Include archived notes in results (default false)."`
 }
 
 // KnowledgeSearchResult is a single search result.
@@ -92,14 +92,14 @@ type SearchKnowledgeOutput struct {
 
 // UpdateKnowledgeInput is the input for the update_knowledge tool.
 type UpdateKnowledgeInput struct {
-	Name       string   `json:"name" doc:"Required. Note slug, basename, or alias to update."`
-	Content    string   `json:"content,omitempty" doc:"Replacement markdown body. If empty and append_text is set, append_text is appended instead."`
-	AppendText string   `json:"append_text,omitempty" doc:"Text to append to the existing body (used when content is empty)."`
-	Tags       []string `json:"tags,omitempty" doc:"Replacement tag list."`
-	Sources    []string `json:"sources,omitempty" doc:"Replacement source URLs."`
-	Confidence string   `json:"confidence,omitempty" doc:"New confidence level."`
-	Aliases    []string `json:"aliases,omitempty" doc:"Replacement alias list."`
-	Status     string   `json:"status,omitempty" doc:"New status."`
+	Name       string                 `json:"name" doc:"Required. Note slug, basename, or alias to update."`
+	Content    string                 `json:"content,omitempty" doc:"Replacement markdown body. If empty and append_text is set, append_text is appended instead."`
+	AppendText string                 `json:"append_text,omitempty" doc:"Text to append to the existing body (used when content is empty)."`
+	Tags       util.StrictStringSlice `json:"tags,omitempty" doc:"Replacement tag list as a JSON array of strings."`
+	Sources    util.StrictStringSlice `json:"sources,omitempty" doc:"Replacement source URLs as a JSON array of strings."`
+	Confidence string                 `json:"confidence,omitempty" doc:"New confidence level."`
+	Aliases    util.StrictStringSlice `json:"aliases,omitempty" doc:"Replacement alias list as a JSON array of strings."`
+	Status     string                 `json:"status,omitempty" doc:"New status."`
 }
 
 // UpdateKnowledgeOutput is the output for the update_knowledge tool.
@@ -407,8 +407,8 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 			Path: NotePath(dir, slug),
 			Frontmatter: KnowledgeFrontmatter{
 				Title:      input.Title,
-				Aliases:    input.Aliases,
-				Tags:       input.Tags,
+				Aliases:    []string(input.Aliases),
+				Tags:       []string(input.Tags),
 				Created:    today,
 				Updated:    today,
 				Status:     status,
@@ -433,7 +433,7 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 		excerpt := deriveExcerpt(input.Content)
 
 		var modelRelated []string
-		if enr := modelEnrichKnowledge(input.Title, input.Content, input.Tags, idx); enr != nil {
+		if enr := modelEnrichKnowledge(input.Title, input.Content, []string(input.Tags), idx); enr != nil {
 			if input.Summary == "" && enr.Summary != "" {
 				note.Frontmatter.Summary = enr.Summary
 			}
@@ -451,7 +451,7 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 		}
 
 		// GitHub API ground truth for repository metadata (best-effort).
-		if meta := enrichGitHubMetadata(input.Content, input.Sources); meta != nil {
+		if meta := enrichGitHubMetadata(input.Content, []string(input.Sources)); meta != nil {
 			if note.Frontmatter.Metadata == nil {
 				note.Frontmatter.Metadata = meta
 			} else {
@@ -595,7 +595,7 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 		// BM25-only per phase: expansion phrasings are not embedded.
 		var scored []ScoredKnowledgeNote
 		if opts.Hybrid {
-			scored = HybridSearch(ctx, log, dir, idx, input.Query, input.Tags, input.IncludeArchived, true, opts.EmbedModel)
+			scored = HybridSearch(ctx, log, dir, idx, input.Query, []string(input.Tags), input.IncludeArchived, true, opts.EmbedModel)
 			return buildSearchOutput(input.Query, scored, opts), nil
 		}
 
@@ -609,7 +609,7 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 			phrasings = ExpandSearchQuery(ctx, input.Query)
 		}
 		for _, phrasing := range phrasings {
-			set := SearchKnowledgeScored(idx, phrasing, input.Tags, input.IncludeArchived)
+			set := SearchKnowledgeScored(idx, phrasing, []string(input.Tags), input.IncludeArchived)
 			if len(set) > 0 {
 				sets = append(sets, set)
 			}
@@ -659,13 +659,13 @@ func CreateKnowledgeToolsWithOptions(log LogFunc, dir string, opts SearchOptions
 			note.Body += "\n" + input.AppendText
 		}
 		if input.Tags != nil {
-			note.Frontmatter.Tags = input.Tags
+			note.Frontmatter.Tags = []string(input.Tags)
 		}
 		if input.Confidence != "" {
 			note.Frontmatter.Confidence = input.Confidence
 		}
 		if input.Aliases != nil {
-			note.Frontmatter.Aliases = input.Aliases
+			note.Frontmatter.Aliases = []string(input.Aliases)
 		}
 		if input.Status != "" {
 			note.Frontmatter.Status = input.Status

@@ -1,10 +1,13 @@
 package agent
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
+	"amurru/hakase/internal/util"
 	"github.com/google/jsonschema-go/jsonschema"
+	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 )
 
@@ -104,7 +107,7 @@ func TestTaskPriorityValidation(t *testing.T) {
 }
 
 func TestListTasksStatusValidation(t *testing.T) {
-	if _, err := ListTasks(ListTasksInput{Status: []TaskStatus{"bogus"}}); err == nil {
+	if _, err := ListTasks(ListTasksInput{Status: util.StrictStringSlice{"bogus"}}); err == nil {
 		t.Fatal("ListTasks bogus status accepted, want error")
 	} else {
 		for _, allowed := range TaskStatusValues() {
@@ -114,7 +117,57 @@ func TestListTasksStatusValidation(t *testing.T) {
 		}
 	}
 	chdirTempTask(t)
-	if _, err := ListTasks(ListTasksInput{Status: []TaskStatus{TaskStatusPending, TaskStatusBlocked}}); err != nil {
+	if _, err := ListTasks(ListTasksInput{Status: util.StrictStringSlice{string(TaskStatusPending), string(TaskStatusBlocked)}}); err != nil {
 		t.Fatalf("ListTasks valid statuses: %v", err)
+	}
+}
+
+// TestCreateTaskToolTolerantArrays proves the model-facing create_task tool
+// accepts a stringified JSON array for tags and rejects bracket-garbage
+// instead of silently persisting it.
+func TestCreateTaskToolTolerantArrays(t *testing.T) {
+	chdirTempTask(t)
+	toolT, err := createTaskTool(nil)
+	if err != nil {
+		t.Fatalf("createTaskTool: %v", err)
+	}
+	rt := toolT.(runnableTool)
+	ctx := adkagent.NewContext(&adkagent.ContextMock{})
+
+	_, err = rt.Run(ctx, map[string]any{
+		"title": "stringified tags",
+		"tags":  `["fcsm", "testing", "completion"]`,
+	})
+	if err != nil {
+		t.Fatalf("create_task stringified array failed: %v", err)
+	}
+	reg, err := LoadTaskRegistry()
+	if err != nil {
+		t.Fatalf("LoadTaskRegistry: %v", err)
+	}
+	if len(reg.Tasks) != 1 {
+		t.Fatalf("tasks = %d, want 1", len(reg.Tasks))
+	}
+	wantTags := []string{"fcsm", "testing", "completion"}
+	if !reflect.DeepEqual(reg.Tasks[0].Tags, wantTags) {
+		t.Fatalf("persisted tags = %q, want %q", reg.Tasks[0].Tags, wantTags)
+	}
+
+	_, err = rt.Run(ctx, map[string]any{
+		"title": "bracket garbage",
+		"tags":  `[fcsm, testing, completion]`,
+	})
+	if err == nil {
+		t.Fatal("create_task bracket-garbage tags succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "JSON array of strings") {
+		t.Fatalf("error %q is not actionable", err)
+	}
+	reg, err = LoadTaskRegistry()
+	if err != nil {
+		t.Fatalf("LoadTaskRegistry after failure: %v", err)
+	}
+	if len(reg.Tasks) != 1 {
+		t.Fatalf("tasks after failed create = %d, want 1", len(reg.Tasks))
 	}
 }

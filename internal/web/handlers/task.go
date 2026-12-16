@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	hakaseagent "amurru/hakase/internal/agent"
+	"amurru/hakase/internal/util"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -111,8 +112,8 @@ func (api *TaskAPI) CreateTask(w http.ResponseWriter, r *http.Request) {
 		Description:  req.Description,
 		Priority:     priority,
 		Assignee:     req.Assignee,
-		Dependencies: req.Dependencies,
-		Tags:         req.Tags,
+		Dependencies: util.StrictStringSlice(req.Dependencies),
+		Tags:         util.StrictStringSlice(req.Tags),
 		ParentID:     req.ParentID,
 	}
 

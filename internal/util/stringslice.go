@@ -13,6 +13,12 @@
 // JSON array, an empty string (nil), or one bare choice. NewDocTool
 // widens the inferred schema of StringSlice fields to include "string"
 // so validation passes and this coercion runs.
+//
+// StrictStringSlice is the data-bearing variant: same accepted forms, but a
+// string that starts with '[' and is not a valid JSON array is rejected with
+// an actionable error instead of being kept verbatim. Clarify's choice list
+// keeps StringSlice's verbatim fallback; tags/dependencies/filters must never
+// persist bracket-garbage.
 package util
 
 import (
@@ -29,52 +35,77 @@ import (
 // Deliberately never comma-splits: legitimate choices contain commas.
 type StringSlice []string
 
+// StrictStringSlice is a []string tool-input field with the same tolerant
+// decoding as StringSlice (array, stringified array, or bare string), except
+// that a string starting with '[' that is not valid JSON is an error instead
+// of being kept verbatim as one element.
+type StrictStringSlice []string
+
 // UnmarshalJSON implements json.Unmarshaler.
 func (s *StringSlice) UnmarshalJSON(data []byte) error {
+	vals, err := decodeStringSlice(data, false)
+	if err != nil {
+		return err
+	}
+	*s = StringSlice(vals)
+	return nil
+}
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (s *StrictStringSlice) UnmarshalJSON(data []byte) error {
+	vals, err := decodeStringSlice(data, true)
+	if err != nil {
+		return err
+	}
+	*s = StrictStringSlice(vals)
+	return nil
+}
+
+// decodeStringSlice decodes the shared tolerant forms. When strictBracket is
+// true, a string starting with '[' that is not valid JSON is rejected.
+func decodeStringSlice(data []byte, strictBracket bool) (StringSlice, error) {
 	t := bytes.TrimSpace(data)
 	if len(t) == 0 || string(t) == "null" {
-		*s = nil
-		return nil
+		return nil, nil
 	}
 	switch t[0] {
 	case '[':
 		raw, err := decodeJSONArray(t)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		*s = stringifyElements(raw)
-		return nil
+		return stringifyElements(raw), nil
 	case '"':
 		var str string
 		if err := json.Unmarshal(t, &str); err != nil {
-			return err
+			return nil, err
 		}
 		if strings.TrimSpace(str) == "" {
-			*s = nil
-			return nil
+			return nil, nil
 		}
 		// Provider-serialized array: decode element-wise. When the
-		// string merely starts with '[' but is not valid JSON, keep
-		// it verbatim as one choice rather than failing the call.
+		// string merely starts with '[' but is not valid JSON, StringSlice
+		// keeps it verbatim as one choice; StrictStringSlice rejects it.
 		if inner := bytes.TrimSpace([]byte(str)); len(inner) > 0 && inner[0] == '[' {
 			if raw, err := decodeJSONArray(inner); err == nil {
-				*s = stringifyElements(raw)
-				return nil
+				return stringifyElements(raw), nil
+			} else if strictBracket {
+				return nil, fmt.Errorf(
+					"invalid stringified array %q: starts with '[' but is not valid JSON; send a JSON array of strings like [\"a\",\"b\"]",
+					str,
+				)
 			}
 		}
-		*s = StringSlice{str}
-		return nil
+		return StringSlice{str}, nil
 	default:
 		var v any
 		if err := json.Unmarshal(t, &v); err != nil {
-			return err
+			return nil, err
 		}
 		if v == nil {
-			*s = nil
-			return nil
+			return nil, nil
 		}
-		*s = StringSlice{jsonScalarToString(v)}
-		return nil
+		return StringSlice{jsonScalarToString(v)}, nil
 	}
 }
 

@@ -100,11 +100,11 @@ type PatchOutput struct {
 
 // SearchFilesInput is the input schema for the search_files tool.
 type SearchFilesInput struct {
-	Pattern    string   `json:"pattern"              doc:"Regular expression (RE2 syntax) to match against file contents"`
-	Path       string   `json:"path,omitempty"       doc:"Directory to search recursively (defaults to the working directory)"`
-	Include    []string `json:"include,omitempty"    doc:"Optional glob patterns (Go filepath.Match syntax, e.g. *.go) to filter file names; when empty, all files are searched"`
-	OutputMode string   `json:"output_mode,omitempty" doc:"'content' (default) shows matching lines, 'files_with_matches' lists unique file paths, 'count' shows the number of matches per file"`
-	HeadLimit  int      `json:"head_limit,omitempty" doc:"Maximum number of results to return (defaults to 100 when 0 or unset)"`
+	Pattern    string                 `json:"pattern"              doc:"Regular expression (RE2 syntax) to match against file contents"`
+	Path       string                 `json:"path,omitempty"       doc:"Directory to search recursively (defaults to the working directory)"`
+	Include    util.StrictStringSlice `json:"include,omitempty"    doc:"Optional glob patterns (Go filepath.Match syntax, e.g. *.go) to filter file names; when empty, all files are searched. JSON array of strings; must be a real JSON array, never a stringified array."`
+	OutputMode string                 `json:"output_mode,omitempty" doc:"'content' (default) shows matching lines, 'files_with_matches' lists unique file paths, 'count' shows the number of matches per file"`
+	HeadLimit  int                    `json:"head_limit,omitempty" doc:"Maximum number of results to return (defaults to 100 when 0 or unset)"`
 }
 
 // SearchMatch describes a single search result.
@@ -433,7 +433,7 @@ func CreateFileOpsTools(log interfaces.LogFunc, sessionManager ExecSessionProvid
 				}
 				return nil
 			}
-			if !includeFile(d.Name(), input.Include) {
+			if !includeFile(d.Name(), []string(input.Include)) {
 				return nil
 			}
 			fi, err := d.Info()
