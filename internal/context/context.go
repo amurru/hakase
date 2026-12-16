@@ -797,8 +797,11 @@ func CurrentUserMessageMatches(msg sesspkg.Message, currentText string) bool {
 // images as inline data parts (content re-read from Path).
 //
 // All text content (message body and text-file attachment contents) is framed
-// in <UNTRUSTED_DATA> tags via WrapUntrustedData to clearly delimit
-// externally-sourced data when it is re-injected into the model context.
+// in <UNTRUSTED_DATA> tags to clearly delimit externally-sourced data when it
+// is re-injected into the model context. Tool-result messages use the
+// annotate-only wrapper (D3: neutralize framing tags, keep content, never
+// [BLOCKED]) so a result visible live does not come back blocked on the next
+// turn; other message kinds keep the blocking WrapUntrustedData path.
 func MessageToContent(msg sesspkg.Message) *genai.Content {
 	role := genai.Role(msg.Role)
 	if msg.Role == "agent" {
@@ -810,12 +813,16 @@ func MessageToContent(msg sesspkg.Message) *genai.Content {
 		// primary assistant's own output.
 		role = genai.RoleUser
 	}
+	wrap := WrapUntrustedData
+	if msg.Kind == sesspkg.MessageKindToolResult {
+		wrap = WrapUntrustedDataAnnotateOnly
+	}
 	if len(msg.Attachments) == 0 {
-		return genai.NewContentFromText(WrapUntrustedData(msg.Content), role)
+		return genai.NewContentFromText(wrap(msg.Content), role)
 	}
 	var parts []*genai.Part
 	if strings.TrimSpace(msg.Content) != "" {
-		parts = append(parts, genai.NewPartFromText(WrapUntrustedData(msg.Content)))
+		parts = append(parts, genai.NewPartFromText(wrap(msg.Content)))
 	}
 	for _, att := range msg.Attachments {
 		if att.Path == "" {
@@ -830,11 +837,11 @@ func MessageToContent(msg sesspkg.Message) *genai.Content {
 		} else if !utf8.Valid(data) {
 			// The file on disk is not text (deleted/replaced/binary all
 			// along): summarize instead of injecting mangled bytes.
-			parts = append(parts, genai.NewPartFromText(WrapUntrustedData(
+			parts = append(parts, genai.NewPartFromText(wrap(
 				fmt.Sprintf("[binary file: %s, %d bytes - not readable as text]", att.MIME, len(data)),
 			)))
 		} else {
-			parts = append(parts, genai.NewPartFromText(WrapUntrustedData(string(data))))
+			parts = append(parts, genai.NewPartFromText(wrap(string(data))))
 		}
 	}
 	return genai.NewContentFromParts(parts, role)
