@@ -70,4 +70,24 @@ func TestTaskAPIValidationErrorsReturn400(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "invalid") {
 		t.Fatalf("update invalid status body = %q, want validation detail", rec.Body.String())
 	}
+
+	// An invalid priority whose value contains "not found" is still a
+	// validation error (400), not a task-lookup 404.
+	req = httptest.NewRequest(http.MethodPatch, "/tasks/"+created.ID, strings.NewReader(`{"priority":"not found"}`))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("update priority not found status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "allowed values") {
+		t.Fatalf("update priority not found body = %q, want allowed values", rec.Body.String())
+	}
+
+	// A genuine missing task still maps to 404.
+	req = httptest.NewRequest(http.MethodPatch, "/tasks/missing-task", strings.NewReader(`{"title":"new"}`))
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("update missing task status = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
 }

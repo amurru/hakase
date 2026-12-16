@@ -18,17 +18,19 @@ func TestStringSliceUnmarshal(t *testing.T) {
 		isNil bool
 	}{
 		{"array", `["a","b"]`, StringSlice{"a", "b"}, false},
-		{"empty array", `[]`, nil, true},
+		{"empty array", `[]`, StringSlice{}, false},
 		{"null", `null`, nil, true},
 		// The reported clarify failure: model serialized choices.
 		{"stringified array", `"[\"ODE (ordinary) — init\", \"PDE (partial)\"]"`,
 			StringSlice{"ODE (ordinary) — init", "PDE (partial)"}, false},
-		{"stringified empty array", `"[]"`, nil, true},
+		{"stringified empty array", `"[]"`, StringSlice{}, false},
 		{"plain string", `"just one"`, StringSlice{"just one"}, false},
 		{"blank string", `"  "`, nil, true},
 		// No comma-splitting: choices legitimately contain commas.
 		{"commas kept", `"a, b, c"`, StringSlice{"a, b, c"}, false},
 		{"bracket prefix kept verbatim", `"[not json"`, StringSlice{"[not json"}, false},
+		// Invalid inner content stays verbatim, including trailing garbage.
+		{"stringified array trailing garbage kept verbatim", `"[\"a\"]garbage"`, StringSlice{`["a"]garbage`}, false},
 		{"numbers", `[1, 2.5, true]`, StringSlice{"1", "2.5", "true"}, false},
 		{"nulls skipped", `["a", null, "b"]`, StringSlice{"a", "b"}, false},
 		{"top number", `5`, StringSlice{"5"}, false},
@@ -73,10 +75,10 @@ func TestStrictStringSliceUnmarshal(t *testing.T) {
 		isNil bool
 	}{
 		{"array", `["a","b"]`, StrictStringSlice{"a", "b"}, false},
-		{"empty array", `[]`, nil, true},
+		{"empty array", `[]`, StrictStringSlice{}, false},
 		{"null", `null`, nil, true},
 		{"stringified array", `"[\"a\", \"b\"]"`, StrictStringSlice{"a", "b"}, false},
-		{"stringified empty array", `"[]"`, nil, true},
+		{"stringified empty array", `"[]"`, StrictStringSlice{}, false},
 		{"plain string", `"just one"`, StrictStringSlice{"just one"}, false},
 		{"blank string", `"  "`, nil, true},
 		{"commas kept", `"a, b, c"`, StrictStringSlice{"a, b, c"}, false},
@@ -110,6 +112,8 @@ func TestStrictStringSliceRejectsBracketGarbage(t *testing.T) {
 		`"[fcsm, testing, completion]"`,
 		`"[not json"`,
 		`"[\"a\",]"`,
+		`"[\"a\"]garbage"`,
+		`"[\"a\"] [\"b\"]"`,
 	} {
 		t.Run(raw, func(t *testing.T) {
 			var got StrictStringSlice

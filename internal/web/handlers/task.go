@@ -181,12 +181,12 @@ func (api *TaskAPI) UpdateTask(w http.ResponseWriter, r *http.Request) {
 	task, err := hakaseagent.UpdateTask(input)
 	if err != nil {
 		errMsg := err.Error()
-		if strings.Contains(errMsg, "not found") {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
-			return
-		}
 		if strings.Contains(errMsg, "invalid transition") || isTaskValidationError(errMsg) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+			return
+		}
+		if strings.Contains(errMsg, "not found") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": errMsg})

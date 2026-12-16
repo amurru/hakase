@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
@@ -109,7 +110,8 @@ func decodeStringSlice(data []byte, strictBracket bool) (StringSlice, error) {
 	}
 }
 
-// decodeJSONArray decodes a JSON array preserving number literals.
+// decodeJSONArray decodes a JSON array preserving number literals and
+// rejects any trailing content after the array.
 func decodeJSONArray(data []byte) ([]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -117,11 +119,20 @@ func decodeJSONArray(data []byte) ([]any, error) {
 	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("stringslice: invalid array: %w", err)
 	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("stringslice: invalid array: unexpected trailing JSON value")
+		}
+		return nil, fmt.Errorf("stringslice: invalid array: trailing data: %w", err)
+	}
 	return raw, nil
 }
 
 // stringifyElements converts decoded array elements to strings,
-// skipping nulls (a null choice carries no information).
+// skipping nulls (a null choice carries no information). An explicit JSON
+// array always yields a non-nil slice so callers can distinguish [] from an
+// omitted or null field.
 func stringifyElements(raw []any) StringSlice {
 	out := make([]string, 0, len(raw))
 	for _, v := range raw {
@@ -129,9 +140,6 @@ func stringifyElements(raw []any) StringSlice {
 			continue
 		}
 		out = append(out, jsonScalarToString(v))
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }

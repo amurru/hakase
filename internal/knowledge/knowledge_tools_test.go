@@ -343,6 +343,59 @@ func TestSaveKnowledgeFallsBackWhenModelFails(t *testing.T) {
 	}
 }
 
+// TestUpdateKnowledgeClearsExplicitEmptyArrays verifies that explicit empty
+// arrays for tags, aliases, and sources clear those frontmatter fields rather
+// than being treated as omitted.
+func TestUpdateKnowledgeClearsExplicitEmptyArrays(t *testing.T) {
+	dir := t.TempDir()
+	writeNoteFile(t, dir, "clear-me",
+		"---\n"+
+			"title: \"Clear Me\"\n"+
+			"aliases:\n"+
+			"  - \"Old Alias\"\n"+
+			"tags:\n"+
+			"  - \"old-tag\"\n"+
+			"created: \"2024-01-01\"\n"+
+			"updated: \"2024-01-01\"\n"+
+			"sources:\n"+
+			"  - url: \"https://example.com/old\"\n"+
+			"---\n\nBody.\n")
+
+	tools, err := CreateKnowledgeTools(func(string) {}, dir, false)
+	if err != nil {
+		t.Fatalf("CreateKnowledgeTools: %v", err)
+	}
+
+	// tools[3] is update_knowledge.
+	if _, err := runTool(t, tools[3], map[string]any{
+		"name":    "clear-me",
+		"tags":    []any{},
+		"aliases": []any{},
+		"sources": []any{},
+	}); err != nil {
+		t.Fatalf("update_knowledge: %v", err)
+	}
+
+	path := filepath.Join(dir, "clear-me.md")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read updated note: %v", err)
+	}
+	note, err := ParseKnowledgeNote(path, data)
+	if err != nil {
+		t.Fatalf("ParseKnowledgeNote: %v", err)
+	}
+	if len(note.Frontmatter.Tags) != 0 {
+		t.Errorf("tags = %v, want cleared", note.Frontmatter.Tags)
+	}
+	if len(note.Frontmatter.Aliases) != 0 {
+		t.Errorf("aliases = %v, want cleared", note.Frontmatter.Aliases)
+	}
+	if len(note.Frontmatter.Sources) != 0 {
+		t.Errorf("sources = %v, want cleared", note.Frontmatter.Sources)
+	}
+}
+
 func TestKnowledgeSearchCapsAndMarker(t *testing.T) {
 	dir := t.TempDir()
 	for i := 1; i <= 15; i++ {
