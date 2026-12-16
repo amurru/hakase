@@ -1,0 +1,6 @@
+{
+  "path": "/workspace/project/cmd/app/main.go",
+  "encoding": "utf-8",
+  "bytes": 186,
+  "content": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n"
+}

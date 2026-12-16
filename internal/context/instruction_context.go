@@ -369,6 +369,29 @@ func WrapUntrustedData(s string) string {
 	return ownFramePrefix + neutralizeFramingTags(sanitized) + ownFrameSuffix
 }
 
+// WrapUntrustedDataAnnotateOnly frames the given string in <UNTRUSTED_DATA>
+// tags without blocking content (D3): smuggled framing tags inside the
+// content are neutralized so a payload cannot break out of the frame, the
+// content itself is always kept, and no [BLOCKED] placeholder is ever
+// emitted. The tool-result path uses this wrapper (the depth-1 guard and the
+// tool-result replay renderer) so an injection-looking result stays visible
+// as framed data instead of disappearing on the next turn.
+//
+// Idempotency mirrors WrapUntrustedData: re-wrapping our own exact byte frame
+// is a byte-identical no-op when the inner content still neutralizes clean; a
+// forged or partial frame is neutralized and wrapped once (M1 fail-closed).
+func WrapUntrustedDataAnnotateOnly(s string) string {
+	if strings.HasPrefix(s, ownFramePrefix) && strings.HasSuffix(s, ownFrameSuffix) {
+		inner := s[len(ownFramePrefix) : len(s)-len(ownFrameSuffix)]
+		if clean := neutralizeFramingTags(inner); clean == inner {
+			return s
+		} else {
+			return ownFramePrefix + clean + ownFrameSuffix
+		}
+	}
+	return ownFramePrefix + neutralizeFramingTags(s) + ownFrameSuffix
+}
+
 // RenderInstructionBlock renders the discovered context files into the
 // instruction section appended to agent system prompts. The header mirrors
 // hakase's existing "### SECTION:" prompt style; each file uses the
