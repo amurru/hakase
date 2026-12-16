@@ -1,0 +1,6 @@
+{
+  "command": "git status --short",
+  "exit_code": 0,
+  "stdout": " M internal/agent/agent.go\n?? docs/untrusted-framing/\n",
+  "stderr": ""
+}

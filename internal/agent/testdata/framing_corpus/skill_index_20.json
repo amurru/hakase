@@ -1,0 +1,25 @@
+{
+  "header": "AVAILABLE PRE-LEARNED SKILLS:",
+  "skills": [
+    {"name": "skill-01", "description": "First sample skill description for benchmarking the skill index block."},
+    {"name": "skill-02", "description": "Second sample skill description for benchmarking the skill index block."},
+    {"name": "skill-03", "description": "Third sample skill description for benchmarking the skill index block."},
+    {"name": "skill-04", "description": "Fourth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-05", "description": "Fifth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-06", "description": "Sixth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-07", "description": "Seventh sample skill description for benchmarking the skill index block."},
+    {"name": "skill-08", "description": "Eighth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-09", "description": "Ninth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-10", "description": "Tenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-11", "description": "Eleventh sample skill description for benchmarking the skill index block."},
+    {"name": "skill-12", "description": "Twelfth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-13", "description": "Thirteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-14", "description": "Fourteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-15", "description": "Fifteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-16", "description": "Sixteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-17", "description": "Seventeenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-18", "description": "Eighteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-19", "description": "Nineteenth sample skill description for benchmarking the skill index block."},
+    {"name": "skill-20", "description": "Twentieth sample skill description for benchmarking the skill index block."}
+  ]
+}

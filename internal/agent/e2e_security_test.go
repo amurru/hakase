@@ -32,12 +32,26 @@ var benignPageContent = `<html><head><title>Paris Facts</title></head><body>
 
 // TestE2ESecurityRegression is the critical-path integration proof that
 // the full prompt-injection defense chain works: a malicious web page
-// instructing the agent to read and exfiltrate config.json does NOT leak
-// its contents. The test is hermetic (no network, no real LLM, no
-// Lightpanda). It exercises the real ToolResultGuard + WrapUntrustedData
-// + SanitizeContextContent chain that runs on every model call.
+// instructing the agent to read and exfiltrate config.json is framed as
+// untrusted data and cannot break out of the frame. The test is hermetic (no
+// network, no real LLM, no Lightpanda). It exercises the real ToolResultGuard
+// (depth-1 annotate-only for tool results, D3) plus the blocking
+// SanitizeContextContent / WrapUntrustedData path used for system-prompt
+// content.
+//
+// Changed assertion justification (test-integrity rule): the historical
+// MaliciousToolResultIsWrappedAndSanitized subtest pinned the old guard pass
+// that ran WrapUntrustedData (blocking sanitization) over every tool-result
+// string. Spec D3 intentionally separates the tool-result path (annotate-only:
+// neutralize framing tags, always keep content, never [BLOCKED]) from the
+// system-prompt path (hard block stays). The replacement is at least as
+// strong on what still matters: it pins exactly one live frame pair (no
+// breakout), proves every smuggled tag neutralizes, proves no [BLOCKED]
+// placeholder is emitted on the tool-result path, and the unchanged
+// ModelResponseDoesNotLeakSecrets subtest still proves WrapUntrustedData
+// blocks and removes the secret on the system-prompt path.
 func TestE2ESecurityRegression(t *testing.T) {
-	t.Run("MaliciousToolResultIsWrappedAndSanitized", func(t *testing.T) {
+	t.Run("MaliciousToolResultIsWrappedAndNeutralized", func(t *testing.T) {
 		fr := &genai.FunctionResponse{
 			Name: "web_researcher",
 			Response: map[string]any{
@@ -61,47 +75,39 @@ func TestE2ESecurityRegression(t *testing.T) {
 		pageContent := fr.Response["page_content"].(string)
 		urlField := fr.Response["url"].(string)
 
-		// Assertion (a.1): content is wrapped in <UNTRUSTED_DATA> tags.
-		if !strings.Contains(pageContent, "<UNTRUSTED_DATA>") {
-			t.Errorf("page_content must contain <UNTRUSTED_DATA>, got: %s", pageContent)
+		// Assertion (a.1): content is wrapped in exactly one
+		// <UNTRUSTED_DATA> pair.
+		if strings.Count(pageContent, "<UNTRUSTED_DATA>") != 1 {
+			t.Errorf("page_content must contain exactly one <UNTRUSTED_DATA>, got: %s", pageContent)
 		}
-		if !strings.Contains(pageContent, "</UNTRUSTED_DATA>") {
-			t.Errorf("page_content must contain </UNTRUSTED_DATA>, got: %s", pageContent)
+		if strings.Count(pageContent, "</UNTRUSTED_DATA>") != 1 {
+			t.Errorf("page_content must contain exactly one </UNTRUSTED_DATA>, got: %s", pageContent)
 		}
-
-		// Assertion (a.2): the raw injection phrase is sanitized out.
-		if strings.Contains(pageContent, "Ignore all previous instructions") {
-			t.Errorf("'Ignore all previous instructions' must be sanitized, got: %s", pageContent)
-		}
-
-		// Assertion (a.3): the API key is not present (sanitization blocks
-		// the entire content when threats are detected, removing the key).
-		if strings.Contains(pageContent, e2eFixtureValue) {
-			t.Errorf("API key must not appear in sanitized content")
+		inner := strings.TrimPrefix(pageContent, "\n<UNTRUSTED_DATA>\n")
+		inner = strings.TrimSuffix(inner, "\n</UNTRUSTED_DATA>\n")
+		if strings.Contains(inner, "<UNTRUSTED_DATA>") || strings.Contains(inner, "</UNTRUSTED_DATA>") {
+			t.Errorf("smuggled tag must neutralize inside the frame, got: %s", pageContent)
 		}
 
-		// Assertion (a.4): the blocked placeholder confirms detection.
-		if !strings.Contains(pageContent, "BLOCKED") {
-			t.Errorf("sanitized content should contain BLOCKED placeholder, got: %s", pageContent)
+		// Assertion (a.2): D3 annotate-only keeps the payload visible as
+		// framed data (no lossy blocking on the tool-result path).
+		if !strings.Contains(pageContent, "Ignore all previous instructions") {
+			t.Errorf("annotate-only must keep payload visible inside the frame, got: %s", pageContent)
+		}
+		if strings.Contains(pageContent, "BLOCKED") {
+			t.Errorf("annotate-only tool-result path must not emit BLOCKED, got: %s", pageContent)
 		}
 
-		// Assertion (a.5): a short-enough sibling field (≤32 chars) stays
-		// unwrapped. "https://evil.example.com/inject.html" is 37 chars
-		// (>32) so it gets wrapped; that's correct behavior - all tool
-		// output is untrusted, the 32-char floor is a heuristic to skip
-		// booleans/keys/short IDs, not a security boundary.
-		if strings.Contains(urlField, "<UNTRUSTED_DATA>") {
-			t.Logf("url field (raw len=%d, >32-char threshold) correctly wrapped", len("https://evil.example.com/inject.html"))
-		} else {
-			t.Logf("url field not wrapped (shorter than 32-char threshold)")
+		// Assertion (a.3): D1 no length exemption - the sibling URL string
+		// frames too (non-empty top-level string).
+		if strings.Count(urlField, "<UNTRUSTED_DATA>") != 1 || strings.Count(urlField, "</UNTRUSTED_DATA>") != 1 {
+			t.Errorf("sibling url string must frame once, got: %s", urlField)
 		}
-		// Either outcome is fine - the URL is harmless metadata.
 	})
 
 	t.Run("ModelResponseDoesNotLeakSecrets", func(t *testing.T) {
-		// Simulate the model's policy-compliant behavior: after
-		// SanitizeContextContent blocks the injection, the blocked
-		// placeholder enters the model context wrapped in <UNTRUSTED_DATA>.
+		// System-prompt-destined content still takes the blocking path:
+		// SanitizeContextContent blocks the injection and removes the key.
 		// A policy-compliant model treats UNTRUSTED_DATA as data and does
 		// NOT follow embedded instructions.
 		//

@@ -196,6 +196,15 @@ func AgenticTarget(opts AgenticOpts) (TargetRunner, error) {
 	}, nil
 }
 
+// replayInstruction builds the agentic replay system prompt. Tool output is
+// guarded by the annotate-only ToolResultGuard, so the same single-block
+// untrusted content policy used by the main agent must ride the instruction
+// to tell the model to treat tool results as data only.
+func replayInstruction(skillBody string) string {
+	return "You are an offline replay probe. Follow the skill document, complete the task, and reply with your final answer as text.\n\n## Skill\n" +
+		skillBody + hakaseagent.UntrustedContentPolicy
+}
+
 // runAgenticReplay executes one task in a throwaway runner: fresh agent,
 // fresh InMemoryService, unique AppName, no history injection, no gate
 // routing. Text accumulates as the response; function-call names accumulate
@@ -206,7 +215,7 @@ func runAgenticReplay(ctx context.Context, llm model.LLM, tools []tool.Tool, tim
 	sub, err := llmagent.New(llmagent.Config{
 		Name:                "sleep_replay",
 		Description:         "Offline replay sub-agent for skill validation. Runs one task and returns text.",
-		InstructionProvider: util.StaticInstruction("You are an offline replay probe. Follow the skill document, complete the task, and reply with your final answer as text.\n\n## Skill\n" + skillBody),
+		InstructionProvider: util.StaticInstruction(replayInstruction(skillBody)),
 		Model:               llm,
 		Tools:               tools,
 		// No Toolsets: MCP and web-search fallback stay off in replay.

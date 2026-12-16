@@ -2,8 +2,10 @@ package agent
 
 import (
 	hctx "amurru/hakase/internal/context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -39,18 +41,26 @@ func TestToolResultGuardWrapsStrings(t *testing.T) {
 	}
 }
 
+// TestToolResultGuardHandlesNested was changed for D1 depth-1 framing:
+// previously it asserted every nested field was individually wrapped by a
+// recursive walk. Depth-1 replaces that with one deterministic JSON frame per
+// top-level container. Replacement is at least as strong: it pins exactly one
+// live frame pair for the whole container (no per-field cost, no double
+// nesting) and parses the framed JSON back to prove every nested field is
+// preserved verbatim.
 func TestToolResultGuardHandlesNested(t *testing.T) {
+	original := []any{
+		map[string]any{
+			"title": "Normal Title",
+			"snippet": map[string]any{
+				"text": "A very long string that exceeds 32 characters for testing nested walk behavior.",
+			},
+		},
+	}
 	fr := &genai.FunctionResponse{
 		Name: "browse",
 		Response: map[string]any{
-			"results": []any{
-				map[string]any{
-					"title": "Normal Title",
-					"snippet": map[string]any{
-						"text": "A very long string that exceeds 32 characters for testing nested walk behavior.",
-					},
-				},
-			},
+			"results": original,
 		},
 	}
 	part := &genai.Part{FunctionResponse: fr}
@@ -66,22 +76,29 @@ func TestToolResultGuardHandlesNested(t *testing.T) {
 		t.Error("callback should return nil response")
 	}
 
-	// Access the nested value through the slice/map chain.
-	results := fr.Response["results"].([]any)
-	first := results[0].(map[string]any)
+	framed, ok := fr.Response["results"].(string)
+	if !ok {
+		t.Fatalf("D1: top-level slice must become a framed JSON string, got %T", fr.Response["results"])
+	}
+	if strings.Count(framed, "<UNTRUSTED_DATA>") != 1 || strings.Count(framed, "</UNTRUSTED_DATA>") != 1 {
+		t.Fatalf("D1: container must carry exactly one frame pair, got %q", framed)
+	}
+	inner := strings.TrimPrefix(framed, "\n<UNTRUSTED_DATA>\n")
+	inner = strings.TrimSuffix(inner, "\n</UNTRUSTED_DATA>\n")
+	var parsed []any
+	if err := json.Unmarshal([]byte(inner), &parsed); err != nil {
+		t.Fatalf("D1: framed container must parse back as JSON: %v (payload %q)", err, inner)
+	}
+	first := parsed[0].(map[string]any)
 	snippet := first["snippet"].(map[string]any)
-	text := snippet["text"].(string)
-
-	if !strings.Contains(text, "<UNTRUSTED_DATA>") {
-		t.Errorf("nested string should be wrapped, got: %s", text)
+	if got := snippet["text"].(string); got != original[0].(map[string]any)["snippet"].(map[string]any)["text"].(string) {
+		t.Errorf("nested text lost in serialization: %q", got)
 	}
-
-	title := first["title"].(string)
-	if !strings.Contains(title, "<UNTRUSTED_DATA>") {
-		t.Errorf("R30: no length exemption - short strings frame too, got: %s", title)
+	if title := first["title"].(string); title != "Normal Title" {
+		t.Errorf("short nested title must survive verbatim inside the framed JSON, got %q", title)
 	}
-	if !strings.Contains(title, "</UNTRUSTED_DATA>") {
-		t.Errorf("R30: framing requires both tags, got: %s", title)
+	if strings.Contains(snippet["text"].(string), "<UNTRUSTED_DATA>") {
+		t.Errorf("D1: nested field must not be framed individually, got %q", snippet["text"].(string))
 	}
 }
 
@@ -188,14 +205,21 @@ func TestToolResultGuardIgnoresFunctionCalls(t *testing.T) {
 	}
 }
 
+// TestToolResultGuardHandleStringSlice was changed for D1 depth-1 framing:
+// previously it asserted each slice item was individually wrapped. Depth-1
+// serializes the slice and frames it once. Replacement is at least as strong:
+// it pins exactly one frame pair for the container and parses the JSON back to
+// prove both short and long items survive verbatim (no length exemption still
+// holds because the whole container is framed regardless of payload length).
 func TestToolResultGuardHandleStringSlice(t *testing.T) {
+	original := []any{
+		"short item",
+		"A very long string that exceeds 32 characters in a slice for testing walk behavior.",
+	}
 	fr := &genai.FunctionResponse{
 		Name: "list_results",
 		Response: map[string]any{
-			"items": []any{
-				"short item",
-				"A very long string that exceeds 32 characters in a slice for testing walk behavior.",
-			},
+			"items": original,
 		},
 	}
 	part := &genai.Part{FunctionResponse: fr}
@@ -205,12 +229,78 @@ func TestToolResultGuardHandleStringSlice(t *testing.T) {
 	ctx := agent.NewContext(&agent.ContextMock{})
 	_, _ = ToolResultGuard(ctx, req)
 
-	items := fr.Response["items"].([]any)
-	// R30: no length exemption - every non-empty string frames.
-	for i, item := range items {
-		if s, ok := item.(string); !ok || !strings.Contains(s, "<UNTRUSTED_DATA>") {
-			t.Errorf("slice item %d must frame, got: %v", i, item)
+	framed, ok := fr.Response["items"].(string)
+	if !ok {
+		t.Fatalf("D1: top-level slice must become a framed JSON string, got %T", fr.Response["items"])
+	}
+	if strings.Count(framed, "<UNTRUSTED_DATA>") != 1 || strings.Count(framed, "</UNTRUSTED_DATA>") != 1 {
+		t.Fatalf("D1: slice container must carry exactly one frame pair, got %q", framed)
+	}
+	inner := strings.TrimPrefix(framed, "\n<UNTRUSTED_DATA>\n")
+	inner = strings.TrimSuffix(inner, "\n</UNTRUSTED_DATA>\n")
+	var parsed []any
+	if err := json.Unmarshal([]byte(inner), &parsed); err != nil {
+		t.Fatalf("D1: framed slice must parse back as JSON: %v", err)
+	}
+	if len(parsed) != len(original) {
+		t.Fatalf("D1: parsed slice len = %d, want %d", len(parsed), len(original))
+	}
+	for i, item := range parsed {
+		if got, want := item.(string), original[i].(string); got != want {
+			t.Errorf("slice item %d = %q, want %q", i, got, want)
 		}
+	}
+}
+
+// TestToolResultGuardFramesNonScalarDefault pins the fail-closed default:
+// structs, time.Time, and any other non-scalar value serialize and frame
+// instead of passing through; numbers, bools, and typed-nil values stay
+// untouched.
+func TestToolResultGuardFramesNonScalarDefault(t *testing.T) {
+	type sample struct {
+		Label string `json:"label"`
+		Count int    `json:"count"`
+	}
+	when := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
+	got := driveGuard(t, map[string]any{
+		"struct": sample{Label: "hello", Count: 2},
+		"time":   when,
+		"n":      42,
+		"b":      true,
+		"nilPtr": (*sample)(nil),
+		"nilMap": map[string]any(nil),
+	})
+
+	structFramed, ok := got["struct"].(string)
+	if !ok {
+		t.Fatalf("struct must be serialized and framed, got %T", got["struct"])
+	}
+	assertSingleFrame(t, "struct", structFramed)
+	structPayload := mustParseJSON(t, structFramed).(map[string]any)
+	if structPayload["label"] != "hello" || structPayload["count"] != float64(2) {
+		t.Errorf("struct parse-back = %#v, want label=hello count=2", structPayload)
+	}
+
+	timeFramed, ok := got["time"].(string)
+	if !ok {
+		t.Fatalf("time.Time must be serialized and framed, got %T", got["time"])
+	}
+	assertSingleFrame(t, "time", timeFramed)
+	if timePayload := mustParseJSON(t, timeFramed).(string); timePayload != when.Format(time.RFC3339Nano) {
+		t.Errorf("time parse-back = %q, want %q", timePayload, when.Format(time.RFC3339Nano))
+	}
+
+	if n, ok := got["n"].(int); !ok || n != 42 {
+		t.Errorf("number must stay untouched, got %#v", got["n"])
+	}
+	if b, ok := got["b"].(bool); !ok || !b {
+		t.Errorf("bool must stay untouched, got %#v", got["b"])
+	}
+	if p, ok := got["nilPtr"].(*sample); !ok || p != nil {
+		t.Errorf("typed-nil pointer must stay untouched, got %#v", got["nilPtr"])
+	}
+	if m, ok := got["nilMap"].(map[string]any); !ok || m != nil {
+		t.Errorf("typed-nil map must stay untouched, got %#v", got["nilMap"])
 	}
 }
 

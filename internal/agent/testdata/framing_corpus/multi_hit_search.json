@@ -1,0 +1,46 @@
+{
+  "query": "golang context cancellation",
+  "total": 8,
+  "hits": [
+    {
+      "title": "Context package - Go documentation",
+      "url": "https://pkg.go.dev/context",
+      "snippet": "Package context defines the Context type, which carries deadlines, cancellation signals, and request-scoped values across API boundaries."
+    },
+    {
+      "title": "How to cancel goroutines correctly",
+      "url": "https://example.com/articles/cancel-goroutines",
+      "snippet": "Use context.WithCancel and always defer the cancel function so resources are released when the work finishes."
+    },
+    {
+      "title": "Go concurrency patterns: pipelines",
+      "url": "https://example.com/articles/pipelines",
+      "snippet": "Pipelines combine channels and goroutines, and cancellation propagates through a shared context."
+    },
+    {
+      "title": "Handling timeouts in HTTP clients",
+      "url": "https://example.com/articles/http-timeouts",
+      "snippet": "Set a deadline on the request context instead of relying on a client-wide timeout for every call."
+    },
+    {
+      "title": "Structured concurrency and errgroup",
+      "url": "https://example.com/articles/errgroup",
+      "snippet": "errgroup.WithContext cancels sibling tasks when the first one returns an error."
+    },
+    {
+      "title": "Context values and request metadata",
+      "url": "https://example.com/articles/context-values",
+      "snippet": "Store request-scoped metadata in context values, but keep business arguments explicit in function signatures."
+    },
+    {
+      "title": "Testing cancellation paths",
+      "url": "https://example.com/articles/testing-cancel",
+      "snippet": "Use a blocking channel and a short context deadline to make cancellation tests deterministic."
+    },
+    {
+      "title": "Common context leaks in servers",
+      "url": "https://example.com/articles/context-leaks",
+      "snippet": "Not cancelling a derived context keeps timers and goroutines alive until the deadline expires."
+    }
+  ]
+}
