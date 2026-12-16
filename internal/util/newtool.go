@@ -45,7 +45,11 @@ func NewDocTool[TArgs, TResults any](cfg functiontool.Config, handler functionto
 		}
 		cfg.InputSchema = schema
 	}
-	return functiontool.New(cfg, handler)
+	t, err := functiontool.New(cfg, handler)
+	if err != nil {
+		return nil, err
+	}
+	return wrapToolErrors(t), nil
 }
 
 // stringSliceType marks tool-input fields that accept a JSON array or a

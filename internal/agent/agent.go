@@ -2112,8 +2112,10 @@ func writeTaskCheckpoint(registry *TaskRegistry) error {
 
 func createTaskTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "create_task",
-		Description: "Create a new task in the task board",
+		Name: "create_task",
+		Description: "Create a new task in the task board. There is NO status field: new tasks start as 'pending', " +
+			"or 'blocked' when a dependency is incomplete; use update_task to change status afterwards. " +
+			"Array fields (tags, dependencies) must be real JSON arrays of strings, never a stringified array.",
 	}, func(ctx agent.Context, input CreateTaskInput) (CreateTaskOutput, error) {
 		task, err := CreateTask(input)
 		if err != nil {
@@ -2129,8 +2131,12 @@ func createTaskTool(log LogFunc) (tool.Tool, error) {
 
 func updateTaskTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "update_task",
-		Description: "Update task status, assignee, or result. Status is transition-validated; a newly created (pending) task may be marked completed or failed directly, or moved to in_progress first.",
+		Name: "update_task",
+		Description: "Update an existing task's title, description, status, priority, assignee, or result. " +
+			"Use this (not create_task) to change a task's status. Status is transition-validated; a newly created " +
+			"(pending) task may be marked completed or failed directly, or moved to in_progress first. " +
+			"Allowed status values: pending, in_progress, completed, failed, cancelled, skipped, blocked, archived. " +
+			"Allowed priority values: critical, high, medium, low.",
 	}, func(ctx agent.Context, input UpdateTaskInput) (UpdateTaskOutput, error) {
 		task, err := UpdateTask(input)
 		if err != nil {
@@ -2153,8 +2159,9 @@ func updateTaskTool(log LogFunc) (tool.Tool, error) {
 
 func listTasksTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "list_tasks",
-		Description: "List tasks with optional filters",
+		Name: "list_tasks",
+		Description: "List tasks with optional filters: status (match any listed), assignee, tags (must match ALL listed tags), " +
+			"and parent_id. status and tags must be real JSON arrays of strings, never a stringified array.",
 	}, func(ctx agent.Context, input ListTasksInput) (ListTasksOutput, error) {
 		tasks, err := ListTasks(input)
 		return ListTasksOutput{Tasks: tasks}, err
