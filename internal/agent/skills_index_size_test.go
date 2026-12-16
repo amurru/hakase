@@ -19,17 +19,19 @@ import (
 // across this repo's own 23. The first version of this test used a flat
 // budget and failed in CI for exactly that reason.
 //
-// What the format adds on top of the name and description is the
-// "<UNTRUSTED_DATA>" marker plus separators - about 43 bytes. Before this
-// change the per-entry overhead was roughly 210 bytes (a repeated load
-// sentence plus an absolute Location path), so this bound separates the two
-// formats cleanly while tolerating any skill mix.
+// What the format adds on top of the name and description is the block-level
+// "<UNTRUSTED_DATA>" frame (one pair for the whole block, D6) plus separators.
+// Before D6 the per-entry marker cost about 43 bytes/skill; with block-level
+// framing the overhead is one pair amortized over the block (clamped
+// descriptions can even make the raw-length delta negative), so a pinned
+// budget of 20 bytes/skill separates the two formats cleanly (a return of
+// per-entry marking adds ~37 bytes/skill) while tolerating any skill mix.
 func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	md := skill.DiscoverMarkdownSkills(".", nil, func(string) {})
 	if len(md) == 0 {
 		t.Skip("no markdown skills discovered")
 	}
-	// Force eager mode to test per-entry overhead regardless of skill count.
+	// Force eager mode to test per-skill overhead regardless of skill count.
 	cfg := &config.Config{SkillsIndexMode: "eager"}
 	block := getSkillsPrompt(md, func(string) {}, cfg)
 
@@ -39,9 +41,9 @@ func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	}
 	overheadPerSkill := float64(len(block)-content) / float64(len(md))
 
-	const maxOverhead = 64.0
+	const maxOverhead = 20.0
 	if overheadPerSkill > maxOverhead {
-		t.Errorf("skills index adds %.0f bytes/skill of formatting overhead for %d skills (index %d bytes, name+description %d), want <= %.0f - the per-entry load sentence or Location path is probably back",
+		t.Errorf("skills index adds %.0f bytes/skill of formatting overhead for %d skills (index %d bytes, name+description %d), want <= %.0f - a per-entry marker, load sentence, or Location path is probably back",
 			overheadPerSkill, len(md), len(block), content, maxOverhead)
 	}
 	t.Logf("%d skills: index %d bytes, %.0f bytes/skill overhead", len(md), len(block), overheadPerSkill)

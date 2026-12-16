@@ -106,7 +106,7 @@ func TestPseudoToolCallRepairMessage(t *testing.T) {
 			}
 		}
 		got := text.String()
-		for _, want := range []string{"no tool was executed", "native function", "UNTRUSTED_DATA"} {
+		for _, want := range []string{"no tool was executed", "native function", "single UNTRUSTED_DATA block", "never copy it into your call"} {
 			if !strings.Contains(got, want) {
 				t.Errorf("attempt %d message %q does not mention %q", attempt, got, want)
 			}
