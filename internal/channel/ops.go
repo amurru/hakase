@@ -8,6 +8,7 @@ import (
 
 	hakaseagent "amurru/hakase/internal/agent"
 	"amurru/hakase/internal/cli"
+	"amurru/hakase/internal/util"
 )
 
 // TasksText renders the task board for a chat message. statusFilter is a
@@ -62,23 +63,23 @@ func taskPriorityRank(p hakaseagent.TaskPriority) int {
 
 // parseStatusFilter maps "open" to the actionable statuses; any other tokens
 // are taken as literal status names.
-func parseStatusFilter(raw string) []hakaseagent.TaskStatus {
+func parseStatusFilter(raw string) util.StrictStringSlice {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
 	}
-	var out []hakaseagent.TaskStatus
+	var out util.StrictStringSlice
 	for _, part := range strings.Split(raw, ",") {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "open":
 			out = append(out,
-				hakaseagent.TaskStatusPending,
-				hakaseagent.TaskStatusInProgress,
-				hakaseagent.TaskStatusBlocked,
+				string(hakaseagent.TaskStatusPending),
+				string(hakaseagent.TaskStatusInProgress),
+				string(hakaseagent.TaskStatusBlocked),
 			)
 		case "":
 		default:
-			out = append(out, hakaseagent.TaskStatus(strings.ToLower(strings.TrimSpace(part))))
+			out = append(out, strings.ToLower(strings.TrimSpace(part)))
 		}
 	}
 	return out

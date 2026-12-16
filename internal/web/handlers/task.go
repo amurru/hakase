@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	hakaseagent "amurru/hakase/internal/agent"
+	"amurru/hakase/internal/util"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -63,6 +64,12 @@ func taskID(r *http.Request) string {
 	return chi.URLParam(r, "id")
 }
 
+// isTaskValidationError reports whether an agent task error is a caller input
+// validation failure (bad priority/status) that maps to HTTP 400.
+func isTaskValidationError(errMsg string) bool {
+	return strings.Contains(errMsg, "invalid priority") || strings.Contains(errMsg, "invalid status")
+}
+
 // ListTasks handles GET /tasks - returns all tasks.
 func (api *TaskAPI) ListTasks(w http.ResponseWriter, r *http.Request) {
 	tasks, err := hakaseagent.ListTasks(hakaseagent.ListTasksInput{})
@@ -111,13 +118,17 @@ func (api *TaskAPI) CreateTask(w http.ResponseWriter, r *http.Request) {
 		Description:  req.Description,
 		Priority:     priority,
 		Assignee:     req.Assignee,
-		Dependencies: req.Dependencies,
-		Tags:         req.Tags,
+		Dependencies: util.StrictStringSlice(req.Dependencies),
+		Tags:         util.StrictStringSlice(req.Tags),
 		ParentID:     req.ParentID,
 	}
 
 	task, err := hakaseagent.CreateTask(input)
 	if err != nil {
+		if isTaskValidationError(err.Error()) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -170,12 +181,12 @@ func (api *TaskAPI) UpdateTask(w http.ResponseWriter, r *http.Request) {
 	task, err := hakaseagent.UpdateTask(input)
 	if err != nil {
 		errMsg := err.Error()
-		if strings.Contains(errMsg, "not found") {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
+		if strings.Contains(errMsg, "invalid transition") || isTaskValidationError(errMsg) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 			return
 		}
-		if strings.Contains(errMsg, "invalid transition") {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+		if strings.Contains(errMsg, "not found") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "task not found"})
 			return
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": errMsg})

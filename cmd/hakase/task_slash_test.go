@@ -9,6 +9,22 @@ import (
 	"testing"
 )
 
+func TestParseBoardStatusFilterLowercases(t *testing.T) {
+	got := parseBoardStatusFilter(" Pending, IN_PROGRESS , ,Blocked ")
+	want := []string{"pending", "in_progress", "blocked"}
+	if len(got) != len(want) {
+		t.Fatalf("parseBoardStatusFilter = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("parseBoardStatusFilter = %v, want %v", got, want)
+		}
+	}
+	if got := parseBoardStatusFilter(""); got != nil {
+		t.Fatalf("parseBoardStatusFilter(empty) = %v, want nil", got)
+	}
+}
+
 func TestFindSlashCommandBoard(t *testing.T) {
 	if cmd := tui.FindSlashCommand("board"); cmd == nil || cmd.Name != "board" {
 		t.Fatalf("FindSlashCommand(board) = %v", cmd)

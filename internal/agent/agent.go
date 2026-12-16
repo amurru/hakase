@@ -1766,6 +1766,9 @@ func isValidTransition(from, to TaskStatus) bool {
 // non-existent task is an error. On success the task is persisted and returned
 // with a generated ULID ID.
 func CreateTask(input CreateTaskInput) (TaskMeta, error) {
+	if input.Priority != "" && !IsValidTaskPriority(input.Priority) {
+		return TaskMeta{}, fmt.Errorf("invalid priority %q: allowed values are %s", input.Priority, strings.Join(TaskPriorityValues(), ", "))
+	}
 	taskRegistryMu.Lock()
 	defer taskRegistryMu.Unlock()
 	lf, err := acquireTaskFileLock()
@@ -1806,14 +1809,14 @@ func CreateTask(input CreateTaskInput) (TaskMeta, error) {
 		Priority:     input.Priority,
 		Owner:        "",
 		Assignee:     input.Assignee,
-		Dependencies: input.Dependencies,
+		Dependencies: []string(input.Dependencies),
 		BlockedBy:    blockedBy,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 		Attempts:     0,
 		MaxAttempts:  3,
 		ParentID:     input.ParentID,
-		Tags:         input.Tags,
+		Tags:         []string(input.Tags),
 		Metadata:     make(map[string]interface{}),
 	}
 
@@ -1835,6 +1838,9 @@ func CreateTask(input CreateTaskInput) (TaskMeta, error) {
 // must be valid per ValidTransitions; a completed task unblocks its dependent
 // tasks. The updated task is persisted and returned.
 func UpdateTask(input UpdateTaskInput) (TaskMeta, error) {
+	if input.Priority != "" && !IsValidTaskPriority(input.Priority) {
+		return TaskMeta{}, fmt.Errorf("invalid priority %q: allowed values are %s", input.Priority, strings.Join(TaskPriorityValues(), ", "))
+	}
 	taskRegistryMu.Lock()
 	defer taskRegistryMu.Unlock()
 	lf, err := acquireTaskFileLock()
@@ -1908,6 +1914,14 @@ func UpdateTask(input UpdateTaskInput) (TaskMeta, error) {
 // Tasks are returned in registry order with no filtering applied when every
 // field is empty.
 func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
+	var statuses []TaskStatus
+	for _, raw := range input.Status {
+		status := TaskStatus(raw)
+		if !IsValidTaskStatus(status) {
+			return nil, fmt.Errorf("invalid status filter %q: allowed values are %s", raw, strings.Join(TaskStatusValues(), ", "))
+		}
+		statuses = append(statuses, status)
+	}
 	registry, err := LoadTaskRegistry()
 	if err != nil {
 		return nil, err
@@ -1917,9 +1931,9 @@ func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
 	for _, task := range registry.Tasks {
 		match := true
 
-		if len(input.Status) > 0 {
+		if len(statuses) > 0 {
 			match = false
-			for _, s := range input.Status {
+			for _, s := range statuses {
 				if task.Status == s {
 					match = true
 					break
@@ -1932,15 +1946,16 @@ func ListTasks(input ListTasksInput) ([]TaskMeta, error) {
 		}
 
 		if match && len(input.Tags) > 0 {
-			match = false
 			for _, tag := range input.Tags {
+				found := false
 				for _, ttag := range task.Tags {
 					if tag == ttag {
-						match = true
+						found = true
 						break
 					}
 				}
-				if !match {
+				if !found {
+					match = false
 					break
 				}
 			}
@@ -2124,8 +2139,10 @@ func writeTaskCheckpoint(registry *TaskRegistry) error {
 
 func createTaskTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "create_task",
-		Description: "Create a new task in the task board",
+		Name: "create_task",
+		Description: "Create a new task in the task board. There is NO status field: new tasks start as 'pending', " +
+			"or 'blocked' when a dependency is incomplete; use update_task to change status afterwards. " +
+			"Array fields (tags, dependencies) must be real JSON arrays of strings, never a stringified array.",
 	}, func(ctx agent.Context, input CreateTaskInput) (CreateTaskOutput, error) {
 		task, err := CreateTask(input)
 		if err != nil {
@@ -2141,8 +2158,12 @@ func createTaskTool(log LogFunc) (tool.Tool, error) {
 
 func updateTaskTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "update_task",
-		Description: "Update task status, assignee, or result. Status is transition-validated; a newly created (pending) task may be marked completed or failed directly, or moved to in_progress first.",
+		Name: "update_task",
+		Description: "Update an existing task's title, description, status, priority, assignee, or result. " +
+			"Use this (not create_task) to change a task's status. Status is transition-validated; a newly created " +
+			"(pending) task may be marked completed or failed directly, or moved to in_progress first. " +
+			"Allowed status values: pending, in_progress, completed, failed, cancelled, skipped, blocked, archived. " +
+			"Allowed priority values: critical, high, medium, low.",
 	}, func(ctx agent.Context, input UpdateTaskInput) (UpdateTaskOutput, error) {
 		task, err := UpdateTask(input)
 		if err != nil {
@@ -2165,8 +2186,9 @@ func updateTaskTool(log LogFunc) (tool.Tool, error) {
 
 func listTasksTool(log LogFunc) (tool.Tool, error) {
 	return util.NewDocTool(functiontool.Config{
-		Name:        "list_tasks",
-		Description: "List tasks with optional filters",
+		Name: "list_tasks",
+		Description: "List tasks with optional filters: status (match any listed), assignee, tags (must match ALL listed tags), " +
+			"and parent_id. status and tags must be real JSON arrays of strings, never a stringified array.",
 	}, func(ctx agent.Context, input ListTasksInput) (ListTasksOutput, error) {
 		tasks, err := ListTasks(input)
 		return ListTasksOutput{Tasks: tasks}, err

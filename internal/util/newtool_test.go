@@ -8,8 +8,9 @@ import (
 // stubStringSliceArgs mirrors a tool input with an optional string
 // slice, exercising the StringSlice widening path.
 type stubStringSliceArgs struct {
-	Choices StringSlice `json:"choices,omitempty" doc:"answer options"`
-	Limit   int         `json:"limit,omitempty" doc:"max results"`
+	Choices StringSlice       `json:"choices,omitempty" doc:"answer options"`
+	Tags    StrictStringSlice `json:"tags,omitempty" doc:"task tags"`
+	Limit   int               `json:"limit,omitempty" doc:"max results"`
 }
 
 // TestInferInputSchemaWidensStringSlice pins the schema half of the
@@ -39,6 +40,23 @@ func TestInferInputSchemaWidensStringSlice(t *testing.T) {
 	if prop.Description == "" {
 		t.Error("choices description lost during widening")
 	}
+	// StrictStringSlice fields are widened the same way.
+	tags := schema.Properties["tags"]
+	if tags == nil {
+		t.Fatal("schema has no tags property")
+	}
+	tagTypes := tags.Types
+	if tags.Type != "" {
+		tagTypes = append([]string{tags.Type}, tagTypes...)
+	}
+	for _, want := range []string{"array", "string"} {
+		if !slices.Contains(tagTypes, want) {
+			t.Errorf("tags types = %v, want it to contain %q", tagTypes, want)
+		}
+	}
+	if tags.Description == "" {
+		t.Error("tags description lost during widening")
+	}
 	// Non-StringSlice fields stay untouched.
 	if lp := schema.Properties["limit"]; lp == nil {
 		t.Fatal("schema has no limit property")
@@ -56,6 +74,7 @@ func TestInferInputSchemaWidensStringSlice(t *testing.T) {
 	valid := []map[string]any{
 		{"choices": []any{"a", "b"}},
 		{"choices": `["a", "b"]`},
+		{"tags": `["x", "y"]`},
 		{},
 	}
 	for i, args := range valid {

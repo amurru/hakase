@@ -16,6 +16,7 @@ import (
 	mcp "amurru/hakase/internal/mcp"
 	"amurru/hakase/internal/sidekick"
 	"amurru/hakase/internal/tui"
+	"amurru/hakase/internal/util"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -225,6 +226,22 @@ func boardSummary(m *tui.AppModel) tea.Cmd {
 	return nil
 }
 
+// parseBoardStatusFilter parses a comma-separated /board list --status value
+// into lowercase task status values accepted by agent.ListTasks.
+func parseBoardStatusFilter(raw string) util.StrictStringSlice {
+	if raw == "" {
+		return nil
+	}
+	var statuses util.StrictStringSlice
+	for _, s := range strings.Split(raw, ",") {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			statuses = append(statuses, s)
+		}
+	}
+	return statuses
+}
+
 func boardList(m *tui.AppModel, args string) tea.Cmd {
 	fs := flag.NewFlagSet("board list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -240,16 +257,8 @@ func boardList(m *tui.AppModel, args string) tea.Cmd {
 		return nil
 	}
 
-	var statuses []agent.TaskStatus
-	if statusFlag != "" {
-		for _, s := range strings.Split(statusFlag, ",") {
-			s = strings.TrimSpace(s)
-			if s != "" {
-				statuses = append(statuses, agent.TaskStatus(s))
-			}
-		}
-	}
-	var tagList []string
+	statuses := parseBoardStatusFilter(statusFlag)
+	var tagList util.StrictStringSlice
 	if tagsFlag != "" {
 		for _, t := range strings.Split(tagsFlag, ",") {
 			t = strings.TrimSpace(t)
@@ -380,7 +389,7 @@ func boardNew(m *tui.AppModel, args string) tea.Cmd {
 		priority = "medium"
 	}
 
-	var tagList []string
+	var tagList util.StrictStringSlice
 	if tags != "" {
 		for _, t := range strings.Split(tags, ",") {
 			t = strings.TrimSpace(t)
