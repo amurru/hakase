@@ -1319,7 +1319,7 @@ func getSkillsPrompt(mdSkills []skill.MarkdownSkill, log LogFunc, cfg ...*config
 			fmt.Sprintf(
 				"- %s (python): %s  Import: `from skills.%s import ...`\n",
 				s.Name,
-				clampDescription(s.Description, 300),
+				hctx.SanitizeContextContent(clampDescription(s.Description, 300)),
 				s.Name,
 			),
 		)
@@ -1329,15 +1329,18 @@ func getSkillsPrompt(mdSkills []skill.MarkdownSkill, log LogFunc, cfg ...*config
 			fmt.Sprintf(
 				"- %s: %s\n",
 				s.Frontmatter.Name,
-				clampDescription(s.Frontmatter.Description, 300),
+				hctx.SanitizeContextContent(clampDescription(s.Frontmatter.Description, 300)),
 			),
 		)
 	}
 	// D6: frame the whole skill index block once instead of wrapping every
-	// entry description. The per-entry marker was a security control
-	// (CHANGELOG.md:117); block-level framing keeps that control (sanitize +
-	// neutralize framing tags) at block granularity and avoids N marker pairs.
-	return hctx.WrapUntrustedData(sb.String())
+	// entry description. Descriptions are sanitized per entry above so one
+	// injection-matching description blocks only itself instead of replacing
+	// the whole index (SanitizeContextContent's placeholder embeds the matched
+	// threat phrase, so the block wrapper must not re-run the blocking scan).
+	// The annotate-only block wrapper still neutralizes framing tags across
+	// the whole block, preserving the per-entry marker's security control.
+	return hctx.WrapUntrustedDataAnnotateOnly(sb.String())
 }
 
 // SearchSkillsInput is the input for search_skills.

@@ -19,10 +19,13 @@ import (
 //     neutralized, content kept, never [BLOCKED]); no length exemption - short
 //     payloads frame too. The empty string stays unwrapped because it carries
 //     no content.
-//   - maps and slices serialize deterministically (encoding/json, sorted map
-//     keys), neutralize framing tags in the serialized form, and frame once.
-//     The guard never descends into the serialized payload.
-//   - numbers, bools, and nil stay untouched (they cannot carry instructions).
+//   - maps, slices, structs, pointers, and any other non-scalar value
+//     serialize deterministically (encoding/json, sorted map keys), neutralize
+//     framing tags in the serialized form, and frame once. The guard never
+//     descends into the serialized payload; fail closed by default so no
+//     unrecognized value passes through unframed.
+//   - numbers, bools, and nil-like values (nil, typed-nil maps/slices/pointers
+//     that encode to null) stay untouched (they cannot carry instructions).
 //
 // Idempotency: a top-level string that already carries our exact frame is
 // byte-stable (the wrapper owns the own-frame rule); a container becomes a
@@ -52,8 +55,8 @@ func ToolResultGuard(ctx agent.Context, req *model.LLMRequest) (*model.LLMRespon
 }
 
 // frameTopLevelResponse frames each top-level entry of a FunctionResponse
-// map according to D1. It never recurses into maps or slices: a container is
-// serialized as one JSON string and framed once.
+// map according to D1. It never recurses into maps or slices: any non-scalar
+// value is serialized as one JSON string and framed once (fail closed).
 func frameTopLevelResponse(resp map[string]any) {
 	for k, v := range resp {
 		if v == nil {
@@ -65,25 +68,34 @@ func frameTopLevelResponse(resp map[string]any) {
 			}
 			continue
 		}
-		if isJSONContainer(v) {
-			resp[k] = frameSerializedValue(v)
+		if isPassthroughScalar(v) {
+			continue
 		}
-		// Numbers, bools, and other scalars cannot carry instructions and
-		// stay untouched.
+		resp[k] = frameSerializedValue(v)
 	}
 }
 
-// isJSONContainer reports whether v is a map, slice, or array that should be
-// serialized as one framed payload. Typed nil containers JSON-encode to null
-// and are treated like the nil scalar (untouched).
-func isJSONContainer(v any) bool {
+// isPassthroughScalar reports whether v cannot carry instructions and must
+// stay untouched: numbers, bools, and nil-like values (nil, typed-nil
+// containers/pointers that JSON-encode to null). Every other value, including
+// structs, time.Time, non-nil pointers, and unknown kinds, is framed fail
+// closed by the caller.
+func isPassthroughScalar(v any) bool {
+	if v == nil {
+		return true
+	}
+	if _, ok := v.(json.Number); ok {
+		return true
+	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Map, reflect.Slice, reflect.Array:
-		if (rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) && rv.IsNil() {
-			return false
-		}
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
 		return true
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice:
+		return rv.IsNil()
 	default:
 		return false
 	}

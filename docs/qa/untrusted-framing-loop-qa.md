@@ -16,12 +16,12 @@ stays as history and is not rewritten.
 | Task | Acceptance | Tests / evidence | Verdict |
 | --- | --- | --- | --- |
 | UF-001 | Corpus reports frames and bytes per fixture; baseline in report | `TestFramingCorpusMeasurement`, `report.md` baseline table | PASS |
-| UF-002 | Depth-1 strings/scalars/containers, deterministic JSON, parse-back, idempotent, no FunctionCall change | `TestToolResultGuard*`, `TestR30GuardAdversarialContainers`, `TestR30GuardPreWrappedCanonical`, `TestR30GuardEmptyAndScalars` | PASS |
+| UF-002 | Depth-1 strings/scalars/containers, deterministic JSON, parse-back, idempotent, no FunctionCall change; non-scalars fail closed | `TestToolResultGuard*`, `TestToolResultGuardFramesNonScalarDefault`, `TestR30GuardAdversarialContainers`, `TestR30GuardPreWrappedCanonical`, `TestR30GuardEmptyAndScalars` | PASS |
 | UF-003 | Adversarial matrix: lone open/close, forged pair, dirty inner, pre-wrapped canonical, double pass, short, empty, scalar | `TestR30GuardAdversarialStrings`, existing `TestR30*` | PASS |
 | UF-004 | Annotate-only keeps content, neutralizes, never blocks at guard; blocking path still blocks | `TestR30AnnotateOnlyKeepsContentAndNeutralizes`, `TestR30GuardAnnotateOnlyInjectionVisible`, `TestE2ESecurityRegression` | PASS |
 | UF-005 | Tool-result replay annotate-only; other kinds unchanged; live == replay bytes; stable within turn | `TestMessageToContentToolResultAnnotateOnly`, `TestMessageToContentToolResultNoDoubleFrame`, `TestPromptCacheToolResultAnnotateOnlyStable` | PASS |
 | UF-006 | Singular single-block policy and repair wording, no logic change | `TestSystemPromptHasUntrustedPolicy`, `TestPseudoToolCallRepairMessage` | PASS |
-| UF-007 | Skill index one block pair, clamp kept, neutralization kept, budget lowered and pinned | `TestGetSkillsPromptMixed`, `TestGetSkillsPromptBlockNeutralizesTags`, `TestSkillsIndexFormatOverheadIsBounded` (20.0) | PASS |
+| UF-007 | Skill index one block pair, clamp kept, neutralization kept, per-entry blocking without dropping other skills, budget discriminates against per-entry framing | `TestGetSkillsPromptMixed`, `TestGetSkillsPromptBlockNeutralizesTags`, `TestGetSkillsPromptBlocksOneDescriptionOnly`, `TestSkillsIndexFormatOverheadIsBounded` | PASS |
 | UF-008 | Sleep strip-then-wrap stable under canonical frame; forged tags neutralized; no `internal/agent` import added | `TestWrapSleepExcerpt_ConvergesWithCanonicalFrame`, `TestWrapSleepExcerpt_StripsPreexistingTags` | PASS |
 | UF-009 | Before/after report, superseding QA note, counters removed/default-off, adversarial regression none | `report.md`, this note | PASS with note: echo A/B advisory not run (no live provider in hermetic worktree) |
 | UF-010 | Full verification | see below | PASS except unrelated pre-existing env failure |

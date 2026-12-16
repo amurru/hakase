@@ -56,6 +56,27 @@ func countFrameOpenTags(v any) int {
 	}
 }
 
+type framingCorpusExpectation struct {
+	frames      int
+	bytesBefore int
+	bytesAfter  int
+}
+
+// framingCorpusExpectations pins the exact deterministic counts and bytes from
+// docs/untrusted-framing/report.md. A return to per-string framing (or any
+// other granularity drift) changes these numbers and must fail the test.
+var framingCorpusExpectations = map[string]framingCorpusExpectation{
+	"multi_hit_search": {frames: 2, bytesBefore: 1731, bytesAfter: 1911},
+	"skill_index_20":   {frames: 2, bytesBefore: 2241, bytesAfter: 2485},
+	"command_output":   {frames: 2, bytesBefore: 126, bytesAfter: 208},
+	"file_read":        {frames: 3, bytesBefore: 167, bytesAfter: 290},
+	"short_payloads":   {frames: 2, bytesBefore: 19, bytesAfter: 101},
+	"forged_tags":      {frames: 2, bytesBefore: 110, bytesAfter: 218},
+	"metadata_only":    {frames: 0, bytesBefore: 41, bytesAfter: 41},
+}
+
+const framingCorpusTotalBytesAfter = 5254
+
 func TestFramingCorpusMeasurement(t *testing.T) {
 	dir := filepath.Join("testdata", "framing_corpus")
 	entries, err := os.ReadDir(dir)
@@ -75,6 +96,7 @@ func TestFramingCorpusMeasurement(t *testing.T) {
 	}
 
 	seen := make(map[string]bool, len(fixtures))
+	totalBytesAfter := 0
 	for _, name := range fixtures {
 		data, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
@@ -97,6 +119,7 @@ func TestFramingCorpusMeasurement(t *testing.T) {
 			t.Fatalf("guard fixture %s: %v", name, err)
 		}
 		bytesAfter := len(canonicalJSON(t, fr.Response))
+		totalBytesAfter += bytesAfter
 		frames := countFrameOpenTags(fr.Response)
 		closes := 0
 		var walk func(any)
@@ -119,25 +142,32 @@ func TestFramingCorpusMeasurement(t *testing.T) {
 		if frames != closes {
 			t.Errorf("%s: open tags %d != close tags %d", fixture, frames, closes)
 		}
-		if fixture == "metadata_only" {
-			if frames != 0 {
-				t.Errorf("metadata_only: frames = %d, want 0", frames)
+		want, ok := framingCorpusExpectations[fixture]
+		if !ok {
+			t.Errorf("%s: no pinned expectation; add it to framingCorpusExpectations", fixture)
+		} else {
+			if frames != want.frames {
+				t.Errorf("%s: frames = %d, want %d", fixture, frames, want.frames)
 			}
-			if bytesAfter != bytesBefore {
-				t.Errorf("metadata_only: bytes changed %d -> %d", bytesBefore, bytesAfter)
+			if bytesBefore != want.bytesBefore {
+				t.Errorf("%s: bytes before = %d, want %d", fixture, bytesBefore, want.bytesBefore)
 			}
-		} else if frames == 0 {
-			t.Errorf("%s: content fixture produced 0 frames", fixture)
+			if bytesAfter != want.bytesAfter {
+				t.Errorf("%s: bytes after = %d, want %d", fixture, bytesAfter, want.bytesAfter)
+			}
 		}
 		t.Logf("fixture=%s frames=%d bytes_before=%d bytes_after=%d", fixture, frames, bytesBefore, bytesAfter)
 	}
 
-	for _, required := range []string{
-		"multi_hit_search", "file_read", "command_output", "skill_index_20",
-		"short_payloads", "forged_tags", "metadata_only",
-	} {
-		if !seen[required] {
-			t.Errorf("missing required fixture %s", required)
+	if len(seen) != len(framingCorpusExpectations) {
+		t.Errorf("fixture count = %d, want %d", len(seen), len(framingCorpusExpectations))
+	}
+	for fixture := range framingCorpusExpectations {
+		if !seen[fixture] {
+			t.Errorf("missing required fixture %s", fixture)
 		}
+	}
+	if totalBytesAfter != framingCorpusTotalBytesAfter {
+		t.Errorf("total framed bytes = %d, want %d (must match docs/untrusted-framing/report.md)", totalBytesAfter, framingCorpusTotalBytesAfter)
 	}
 }

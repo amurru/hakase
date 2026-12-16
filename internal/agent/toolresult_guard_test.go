@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -248,6 +249,58 @@ func TestToolResultGuardHandleStringSlice(t *testing.T) {
 		if got, want := item.(string), original[i].(string); got != want {
 			t.Errorf("slice item %d = %q, want %q", i, got, want)
 		}
+	}
+}
+
+// TestToolResultGuardFramesNonScalarDefault pins the fail-closed default:
+// structs, time.Time, and any other non-scalar value serialize and frame
+// instead of passing through; numbers, bools, and typed-nil values stay
+// untouched.
+func TestToolResultGuardFramesNonScalarDefault(t *testing.T) {
+	type sample struct {
+		Label string `json:"label"`
+		Count int    `json:"count"`
+	}
+	when := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
+	got := driveGuard(t, map[string]any{
+		"struct": sample{Label: "hello", Count: 2},
+		"time":   when,
+		"n":      42,
+		"b":      true,
+		"nilPtr": (*sample)(nil),
+		"nilMap": map[string]any(nil),
+	})
+
+	structFramed, ok := got["struct"].(string)
+	if !ok {
+		t.Fatalf("struct must be serialized and framed, got %T", got["struct"])
+	}
+	assertSingleFrame(t, "struct", structFramed)
+	structPayload := mustParseJSON(t, structFramed).(map[string]any)
+	if structPayload["label"] != "hello" || structPayload["count"] != float64(2) {
+		t.Errorf("struct parse-back = %#v, want label=hello count=2", structPayload)
+	}
+
+	timeFramed, ok := got["time"].(string)
+	if !ok {
+		t.Fatalf("time.Time must be serialized and framed, got %T", got["time"])
+	}
+	assertSingleFrame(t, "time", timeFramed)
+	if timePayload := mustParseJSON(t, timeFramed).(string); timePayload != when.Format(time.RFC3339Nano) {
+		t.Errorf("time parse-back = %q, want %q", timePayload, when.Format(time.RFC3339Nano))
+	}
+
+	if n, ok := got["n"].(int); !ok || n != 42 {
+		t.Errorf("number must stay untouched, got %#v", got["n"])
+	}
+	if b, ok := got["b"].(bool); !ok || !b {
+		t.Errorf("bool must stay untouched, got %#v", got["b"])
+	}
+	if p, ok := got["nilPtr"].(*sample); !ok || p != nil {
+		t.Errorf("typed-nil pointer must stay untouched, got %#v", got["nilPtr"])
+	}
+	if m, ok := got["nilMap"].(map[string]any); !ok || m != nil {
+		t.Errorf("typed-nil map must stay untouched, got %#v", got["nilMap"])
 	}
 }
 

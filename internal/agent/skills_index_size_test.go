@@ -6,26 +6,22 @@ import (
 	"unicode/utf8"
 
 	"amurru/hakase/internal/config"
+	hctx "amurru/hakase/internal/context"
 	"amurru/hakase/internal/skill"
 )
 
 // TestSkillsIndexFormatOverheadIsBounded pins what this change actually
-// controls: the per-entry formatting cost, independent of description length.
+// controls: block-level framing (one pair for the whole index, D6) instead of
+// per-entry framing, independent of description length and skill mix.
 //
-// A flat "bytes per skill" budget cannot work here. Descriptions range from
-// one line to several hundred bytes, so the average depends on which skills
-// happen to be installed: ~228 bytes/skill across the 148 skills present in
-// a working tree that also has editor/agent skill directories, and ~445
-// across this repo's own 23. The first version of this test used a flat
-// budget and failed in CI for exactly that reason.
-//
-// What the format adds on top of the name and description is the block-level
-// "<UNTRUSTED_DATA>" frame (one pair for the whole block, D6) plus separators.
-// Before D6 the per-entry marker cost about 43 bytes/skill; with block-level
-// framing the overhead is one pair amortized over the block (clamped
-// descriptions can even make the raw-length delta negative), so a pinned
-// budget of 20 bytes/skill separates the two formats cleanly (a return of
-// per-entry marking adds ~37 bytes/skill) while tolerating any skill mix.
+// An absolute bytes/skill ceiling can pass trivially because clamped
+// descriptions can make the raw-length delta negative, and a per-entry
+// framing regression could slip under a loose bound. Instead compute the
+// per-entry alternative in the test itself (each clamped description wrapped
+// individually with <UNTRUSTED_DATA>) and require the block form to be
+// cheaper by a margin that scales with the number of entries. Every entry a
+// per-entry format adds costs one full frame pair (~37 bytes); the block form
+// pays that frame once, saving (N-1) frames.
 func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	md := skill.DiscoverMarkdownSkills(".", nil, func(string) {})
 	if len(md) == 0 {
@@ -35,18 +31,30 @@ func TestSkillsIndexFormatOverheadIsBounded(t *testing.T) {
 	cfg := &config.Config{SkillsIndexMode: "eager"}
 	block := getSkillsPrompt(md, func(string) {}, cfg)
 
-	var content int
+	// Compute the old per-entry framing cost over the discovered skills:
+	// every entry description wrapped individually instead of one block frame.
+	var perEntryExtra int
 	for _, s := range md {
-		content += len(s.Frontmatter.Name) + len(s.Frontmatter.Description)
+		desc := clampDescription(s.Frontmatter.Description, 300)
+		perEntryExtra += len(hctx.WrapUntrustedData(desc)) - len(desc)
 	}
-	overheadPerSkill := float64(len(block)-content) / float64(len(md))
-
-	const maxOverhead = 20.0
-	if overheadPerSkill > maxOverhead {
-		t.Errorf("skills index adds %.0f bytes/skill of formatting overhead for %d skills (index %d bytes, name+description %d), want <= %.0f - a per-entry marker, load sentence, or Location path is probably back",
-			overheadPerSkill, len(md), len(block), content, maxOverhead)
+	// The current block form strips the one outer frame to compare the same
+	// plain body against the per-entry alternative.
+	plainBlockLen := len(block) - len("\n<UNTRUSTED_DATA>\n") - len("\n</UNTRUSTED_DATA>\n")
+	perEntryAlternativeLen := plainBlockLen + perEntryExtra
+	// Each extra entry should save roughly one frame pair; use a conservative
+	// 20-byte margin per additional entry so any skill mix tolerates content
+	// byte differences while still failing if per-entry framing returns.
+	if len(md) > 1 {
+		minSavings := 20 * (len(md) - 1)
+		savings := perEntryAlternativeLen - len(block)
+		if savings < minSavings {
+			t.Errorf("block framing saves only %d bytes over per-entry framing for %d skills (index %d bytes, per-entry alternative %d bytes), want at least %d - per-entry UNTRUSTED_DATA markers are probably back",
+				savings, len(md), len(block), perEntryAlternativeLen, minSavings)
+		}
+		t.Logf("%d skills: index %d bytes, per-entry alternative %d bytes, savings %d bytes (min %d)",
+			len(md), len(block), perEntryAlternativeLen, savings, minSavings)
 	}
-	t.Logf("%d skills: index %d bytes, %.0f bytes/skill overhead", len(md), len(block), overheadPerSkill)
 
 	// Every skill must still be listed, or the model cannot choose it.
 	for _, s := range md {

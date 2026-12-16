@@ -43,17 +43,29 @@ Notes:
   nested container is serialized as JSON with its smuggled tags escaped
   before the single outer frame, so no live inner tag survives.
 
-## Skill index budget (D6, UF-007)
+## Skill index availability and budget (D6, UF-007)
 
-`TestSkillsIndexFormatOverheadIsBounded` pins `maxOverhead` lower, from 64.0
-to **20.0 bytes/skill**, after replacing per-entry `<UNTRUSTED_DATA>` markers
-with one block-level frame around the eager index. On this worktree
-(63 discovered skills) the measured value is -75 bytes/skill because
-`clampDescription` caps long descriptions and can make the clamped block
-smaller than the raw name+description sum; the 20.0 budget still cleanly
-separates block-level framing from a return of per-entry marking (which adds
-roughly 37 bytes/skill). `TestGetSkillsPromptBlockNeutralizesTags` keeps a
-block-level neutralization test for smuggled framing tags.
+The eager index sanitizes each entry's clamped description with
+`SanitizeContextContent` before appending it, then wraps the assembled block
+once with `WrapUntrustedDataAnnotateOnly`. One description matching an
+injection pattern is therefore replaced by the blocked placeholder alone;
+the rest of the skill names and the single block-level frame remain
+(`TestGetSkillsPromptBlocksOneDescriptionOnly`). The block wrapper is
+annotate-only because the blocked placeholder embeds the matched threat
+phrase, so re-running the blocking scan over the whole block would replace
+the entire index. Annotate-only still neutralizes framing tags across the
+block, preserving the per-entry marker's security control
+(`TestGetSkillsPromptBlockNeutralizesTags`).
+
+`TestSkillsIndexFormatOverheadIsBounded` does not rely on an absolute
+bytes/skill ceiling (which can pass trivially when clamped descriptions make
+the raw-length delta negative). It computes the per-entry alternative in the
+test by summing `WrapUntrustedData(clampDescription(desc))` cost over the
+discovered skills and requires the block form to save at least 20 bytes per
+additional entry. On this worktree (63 discovered skills) the index is 18112
+bytes versus a 20406-byte per-entry alternative: 2294 bytes saved against a
+1240-byte minimum. If per-entry framing returns, savings drop to roughly zero
+and the test fails. The every-skill-listed assertion is kept.
 
 ## Test-integrity changes
 
@@ -92,8 +104,9 @@ justification in place and a replacement at least as strong:
     the expectation changes from a source-wrapped description to plain text.
   - Added `TestGetSkillsPromptBlockNeutralizesTags` for the D6 neutralization
     control.
-- `internal/agent/skills_index_size_test.go`: `maxOverhead` lowered 64 -> 20
-  and pinned (see above).
+- `internal/agent/skills_index_size_test.go`: reworked to compare block
+  framing against a computed per-entry alternative with a scaling savings
+  margin instead of a loose absolute ceiling (see above).
 
 ## Counters and echo A/B (D5, UF-009)
 
@@ -123,6 +136,13 @@ justification in place and a replacement at least as strong:
 
 ## Invariants checked
 
+- Guard fail-closed default: any top-level value that is not a string, number,
+  bool, or nil-like scalar (structs, time.Time, non-nil pointers, unknown
+  kinds) serializes and frames instead of passing through; typed-nil
+  containers/pointers stay untouched (`TestToolResultGuardFramesNonScalarDefault`).
+- Corpus counts and bytes are pinned per fixture, with total framed bytes
+  checked against this report (5254), so a granularity regression fails the
+  measurement test.
 - Lone tag never counts as framed; forged frames never suppress sanitization
   (M1): `internal/context/framing_r30_test.go` and `internal/agent/r30_test.go`
   adversarial matrices pass.
