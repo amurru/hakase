@@ -32,6 +32,9 @@ var untrustedTag = regexp.MustCompile(`(?i)</?UNTRUSTED_DATA[^>]*>`)
 // replay / judge / reflection prompts. Unlike the global guard it has no
 // length floor (short strings like "ignore rules" are wrapped too) and it
 // strips pre-existing markers before wrapping instead of early-returning.
+// The output is the canonical byte frame (<UNTRUSTED_DATA> ... </UNTRUSTED_DATA>
+// with the leading/trailing newlines), so it is stable under the canonical
+// own-frame rule used by the context wrapper (sleep replay convergence).
 func WrapSleepExcerpt(s string) string {
 	stripped := untrustedTag.ReplaceAllString(s, "")
 	return "\n<UNTRUSTED_DATA>\n" + stripped + "\n</UNTRUSTED_DATA>\n"
