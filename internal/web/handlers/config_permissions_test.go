@@ -5,8 +5,19 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
+
+// skipNonPOSIXPermissions skips assertions on Unix permission-bit enforcement,
+// which Windows does not provide (chmod leaves the reported mode effectively
+// open there).
+func skipNonPOSIXPermissions(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file permission bits are not enforceable on Windows")
+	}
+}
 
 func configFilePerm(t *testing.T, path string) os.FileMode {
 	t.Helper()
@@ -20,6 +31,7 @@ func configFilePerm(t *testing.T, path string) os.FileMode {
 // A PUT save writes config.json (which carries provider/channel secrets) with
 // 0600 even when the existing file and a stale temp file were 0644.
 func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
+	skipNonPOSIXPermissions(t)
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	path := writeTestConfig(t, `{"provider":"gemini"}`)
 	if err := os.Chmod(path, 0o644); err != nil {
@@ -49,6 +61,7 @@ func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
 // Loading the user-level <HAKASE_HOME>/config.json tightens a pre-existing
 // loose mode to 0600.
 func TestGetConfigTightensUserConfigMode(t *testing.T) {
+	skipNonPOSIXPermissions(t)
 	home := t.TempDir()
 	t.Setenv("HAKASE_HOME", home)
 	path := filepath.Join(home, "config.json")
@@ -74,6 +87,7 @@ func TestGetConfigTightensUserConfigMode(t *testing.T) {
 // A project-scoped config.json (not <HAKASE_HOME>/config.json) is not chmod'd
 // on load because it may be a checked-in repository file.
 func TestGetConfigLeavesProjectConfigModeOnLoad(t *testing.T) {
+	skipNonPOSIXPermissions(t)
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	projDir := t.TempDir()
 	path := filepath.Join(projDir, "config.json")
