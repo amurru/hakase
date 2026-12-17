@@ -28,10 +28,21 @@ func configFilePerm(t *testing.T, path string) os.FileMode {
 	return info.Mode().Perm()
 }
 
+// isolateConfigTestEnv pins HOME and clears inherited TTS overrides that could
+// otherwise change LoadConfig validation for GET /api/config tests.
+func isolateConfigTestEnv(t *testing.T) {
+	t.Helper()
+	isolateHome(t)
+	t.Setenv("HAKASE_TTS_ENABLED", "")
+	t.Setenv("HAKASE_TELEGRAM_TTS_ENABLED", "")
+}
+
 // A PUT save writes config.json (which carries provider/channel secrets) with
-// 0600 even when the existing file and a stale temp file were 0644.
+// 0600 even when the existing file was 0644, and uses a unique temp file
+// rather than reusing a stale fixed-name config.json.tmp.
 func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
 	skipNonPOSIXPermissions(t)
+	isolateConfigTestEnv(t)
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	path := writeTestConfig(t, `{"provider":"gemini"}`)
 	if err := os.Chmod(path, 0o644); err != nil {
@@ -53,8 +64,15 @@ func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
 	if perm := configFilePerm(t, path); perm != 0o600 {
 		t.Errorf("config file mode after PUT = %04o, want 0600", perm)
 	}
-	if _, err := os.Stat(staleTmp); err == nil {
-		t.Error("stale temp file still exists after successful atomic rename")
+	if data, err := os.ReadFile(staleTmp); err != nil || string(data) != "stale" {
+		t.Errorf("stale fixed-name temp file was reused (err=%v data=%q), want untouched", err, data)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*"))
+	if err != nil {
+		t.Fatalf("glob temp files: %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("leftover unique temp files after atomic rename: %v", leftovers)
 	}
 }
 
@@ -62,6 +80,7 @@ func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
 // loose mode to 0600.
 func TestGetConfigTightensUserConfigMode(t *testing.T) {
 	skipNonPOSIXPermissions(t)
+	isolateConfigTestEnv(t)
 	home := t.TempDir()
 	t.Setenv("HAKASE_HOME", home)
 	path := filepath.Join(home, "config.json")
@@ -88,6 +107,7 @@ func TestGetConfigTightensUserConfigMode(t *testing.T) {
 // on load because it may be a checked-in repository file.
 func TestGetConfigLeavesProjectConfigModeOnLoad(t *testing.T) {
 	skipNonPOSIXPermissions(t)
+	isolateConfigTestEnv(t)
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	projDir := t.TempDir()
 	path := filepath.Join(projDir, "config.json")

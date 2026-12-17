@@ -49,6 +49,7 @@ type fallbackLeg struct {
 	modelName    string
 	apiKey       string
 	baseURL      string
+	linkIndex    int // source index into the fallbackLink slice (0 = primary)
 }
 
 // buildFallbackChain builds the ordered base links for cfg. The primary
@@ -131,8 +132,10 @@ func resolveFallbackLegs(cfg *config.Config, links []fallbackLink, primaryModelO
 		modelName:    primaryModel,
 		apiKey:       primaryKey,
 		baseURL:      primary.baseURL,
+		linkIndex:    0,
 	})
-	for _, link := range links[1:] {
+	for idx := 1; idx < len(links); idx++ {
+		link := links[idx]
 		modelName := link.modelName
 		if modelName == "" {
 			modelName = config.DefaultModelForProvider(link.providerName)
@@ -156,6 +159,7 @@ func resolveFallbackLegs(cfg *config.Config, links []fallbackLink, primaryModelO
 			modelName:    modelName,
 			apiKey:       apiKey,
 			baseURL:      link.baseURL,
+			linkIndex:    idx,
 		})
 	}
 	return legs
@@ -181,9 +185,11 @@ func (p *FallbackProvider) CreateModel(ctx context.Context, modelName, apiKey st
 }
 
 // ValidateConfig validates the primary provider strictly; a broken optional
-// fallback (or one skipped by resolution) logs a warning and is skipped,
-// never failing startup. Each resolved fallback leg is validated with a copied
-// config carrying its resolved Provider, ModelName, BaseURL, and APIKey.
+// fallback (or one skipped by resolution) logs a warning and is removed from
+// the execution links, never failing startup. Each remaining fallback leg is
+// validated with a copied config carrying its resolved Provider, ModelName,
+// BaseURL, and APIKey; validation-rejected links cannot later consume the
+// shared provider-attempt budget.
 func (p *FallbackProvider) ValidateConfig(cfg *config.Config) error {
 	if len(p.links) == 0 {
 		return fmt.Errorf("fallback: no providers configured")
@@ -192,6 +198,8 @@ func (p *FallbackProvider) ValidateConfig(cfg *config.Config) error {
 		return err
 	}
 	legs := resolveFallbackLegs(cfg, p.links, "", "")
+	kept := make([]fallbackLink, 0, len(legs))
+	kept = append(kept, p.links[legs[0].linkIndex])
 	for _, leg := range legs[1:] {
 		fc := *cfg
 		fc.Provider = leg.providerName
@@ -200,8 +208,11 @@ func (p *FallbackProvider) ValidateConfig(cfg *config.Config) error {
 		fc.APIKey = leg.apiKey
 		if err := leg.provider.ValidateConfig(&fc); err != nil {
 			log.Printf("fallback: skipping invalid fallback provider %s (%s): %v", leg.providerName, leg.modelName, err)
+			continue
 		}
+		kept = append(kept, p.links[leg.linkIndex])
 	}
+	p.links = kept
 	return nil
 }
 
@@ -240,9 +251,11 @@ type FallbackModel struct {
 }
 
 // NewFallbackModel builds a FallbackModel from cfg. The primary provider is
-// strict; each fallback entry is resolved per-entry (B4/B5) and skipped with
-// a warning when broken or missing a key for a different provider. An error is
-// returned only when no primary provider can be built.
+// validated strictly (errors are fatal); each fallback entry is resolved
+// per-entry (B4/B5), validation-rejected and broken entries are skipped with
+// a warning and excluded from execution, and keyless different-provider
+// entries are skipped. An error is returned when the primary cannot be built
+// or fails validation.
 func NewFallbackModel(cfg *config.Config) (*FallbackModel, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("fallback: nil config")
@@ -251,7 +264,11 @@ func NewFallbackModel(cfg *config.Config) (*FallbackModel, error) {
 	if err != nil {
 		return nil, err
 	}
-	legs := resolveFallbackLegs(cfg, links, "", "")
+	fp := &FallbackProvider{cfg: cfg, links: links}
+	if err := fp.ValidateConfig(cfg); err != nil {
+		return nil, err
+	}
+	legs := resolveFallbackLegs(cfg, fp.links, "", "")
 	if len(legs) == 0 {
 		return nil, fmt.Errorf("fallback: no providers available")
 	}

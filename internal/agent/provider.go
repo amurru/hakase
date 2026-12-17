@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/model/openaimodel"
@@ -81,9 +82,13 @@ type OpenAIProvider struct {
 
 // CreateModel constructs an OpenAI-compatible model via the ADK v2
 // openaimodel package. BaseURL is only set when non-empty so the default
-// OpenAI endpoint is used otherwise.
+// OpenAI endpoint is used otherwise. SDK-level retries are disabled because
+// the shared provider attempt loop owns the retry budget and fallback order.
 func (p *OpenAIProvider) CreateModel(ctx context.Context, modelName, apiKey string) (model.LLM, error) {
-	cfg := &openaimodel.ClientConfig{APIKey: apiKey}
+	cfg := &openaimodel.ClientConfig{
+		APIKey:  apiKey,
+		Options: []option.RequestOption{option.WithMaxRetries(0)},
+	}
 	if p.BaseURL != "" {
 		cfg.BaseURL = p.BaseURL
 	}

@@ -3,8 +3,14 @@ package agent
 import (
 	"amurru/hakase/internal/config"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 )
 
 // providerFixtureValue is a non-functional stand-in API key for validation
@@ -118,5 +124,32 @@ func TestOpenAIProviderCreateModel(t *testing.T) {
 	}
 	if m == nil {
 		t.Fatal("CreateModel: expected non-nil model, got nil")
+	}
+}
+
+// OpenAI models governed by the shared provider retry loop must disable
+// SDK-level retries so one model-call attempt is one HTTP request and the
+// documented MaxProviderAttemptsPerModelCall bound holds.
+func TestOpenAIProviderDisablesSDKRetries(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"overloaded","type":"server_error","code":"server_error"}}`))
+	}))
+	defer srv.Close()
+
+	p := &OpenAIProvider{BaseURL: srv.URL + "/v1"}
+	m, err := p.CreateModel(context.Background(), "gpt-4o", "test-key")
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("hi", genai.RoleUser),
+	}}
+	for range m.GenerateContent(context.Background(), req, false) {
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("HTTP requests = %d, want 1 (SDK retries must be disabled)", got)
 	}
 }

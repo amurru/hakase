@@ -54,6 +54,12 @@ func TestTransientClassifierTable(t *testing.T) {
 
 		// Typed status allowlist (OpenAI SDK openai.Error).
 		{"openai 429", &openai.Error{StatusCode: http.StatusTooManyRequests}, true},
+		{"openai 429 rate_limit_exceeded", &openai.Error{StatusCode: http.StatusTooManyRequests, Code: "rate_limit_exceeded"}, true},
+		{"openai 429 insufficient_quota", &openai.Error{StatusCode: http.StatusTooManyRequests, Code: "insufficient_quota"}, false},
+		{"openai 429 billing type", &openai.Error{StatusCode: http.StatusTooManyRequests, Type: "billing_not_active"}, false},
+		{"openai 429 usage limit code", &openai.Error{StatusCode: http.StatusTooManyRequests, Code: "usage_limit_reached"}, false},
+		{"openai 429 session limit type", &openai.Error{StatusCode: http.StatusTooManyRequests, Type: "session_limit_reached"}, false},
+		{"text insufficient quota", errors.New("insufficient_quota: billing limit reached"), false},
 		{"openai 500", &openai.Error{StatusCode: http.StatusInternalServerError}, true},
 		{"openai 503", &openai.Error{StatusCode: http.StatusServiceUnavailable}, true},
 		{"openai 529", &openai.Error{StatusCode: 529}, true},
@@ -490,7 +496,8 @@ func TestRetryProviderSingleProviderRetry(t *testing.T) {
 		}
 		var responses int
 		var gotErr error
-		for r, err := range m.GenerateContent(context.Background(), &model.LLMRequest{}, false) {
+		req := &model.LLMRequest{Model: "wrapper-name"}
+		for r, err := range m.GenerateContent(context.Background(), req, false) {
 			if err != nil {
 				gotErr = err
 				continue
@@ -514,6 +521,12 @@ func TestRetryProviderSingleProviderRetry(t *testing.T) {
 		if len(stub.creates) != 2 {
 			// One create at RetryProvider.CreateModel, one fresh create for the retry.
 			t.Errorf("CreateModel calls = %d, want 2", len(stub.creates))
+		}
+		if req.Model != "wrapper-name" {
+			t.Errorf("caller request Model mutated to %q, want wrapper-name", req.Model)
+		}
+		if len(stub.requestModels) != 2 || stub.requestModels[0] != "model-x" || stub.requestModels[1] != "model-x" {
+			t.Errorf("request models = %v, want [model-x model-x] (resolved leg model applied)", stub.requestModels)
 		}
 	})
 

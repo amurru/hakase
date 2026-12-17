@@ -1435,6 +1435,7 @@ func FirstRunHint() string {
 // not-exist error) with FirstRunHint appended.
 func LoadConfig(filePath string) (*Config, error) {
 	var cfg Config
+	tightenUserConfigMode(filePath)
 
 	data, err := os.ReadFile(filePath)
 	switch {

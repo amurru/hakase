@@ -334,6 +334,9 @@ func TestDelegateTransientRerunCanceledDuringBackoff(t *testing.T) {
 	if res.Status != "failed" {
 		t.Errorf("Status = %q, want failed", res.Status)
 	}
+	if !strings.Contains(res.Error, "context canceled") {
+		t.Errorf("Error = %q, want backoff cancellation error preserved", res.Error)
+	}
 	if len(mdl.requests) != 1 {
 		t.Errorf("model requests = %d, want 1 (no rerun after canceled backoff)", len(mdl.requests))
 	}

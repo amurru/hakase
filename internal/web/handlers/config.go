@@ -77,7 +77,6 @@ type ConfigResponse struct {
 // ever receiving a secret.
 func (api *ConfigAPI) GetConfig(w http.ResponseWriter, r *http.Request) {
 	path := resolveConfigPath("config.json")
-	tightenUserConfigMode(path)
 
 	cfg, err := config.LoadConfig(path)
 	if err != nil {
@@ -219,7 +218,6 @@ func (api *ConfigAPI) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := resolveConfigPath("config.json")
-	tightenUserConfigMode(path)
 
 	// Load the existing file as a generic map so untouched keys are preserved.
 	raw := map[string]interface{}{}
@@ -524,66 +522,45 @@ func validateConfigUpdate(req map[string]interface{}) error {
 	return nil
 }
 
-// writeConfigFileAtomic writes data to path via a temp file + rename so a
-// crash mid-write cannot leave a truncated config behind. The temp file is
-// created 0600 (and explicitly chmod'd in case a stale .tmp already existed)
-// because config.json carries provider/channel secrets; the rename preserves
-// that mode on the final file.
+// writeConfigFileAtomic writes data to path via a unique 0600 temp file in the
+// destination directory + rename, so a crash mid-write cannot leave a truncated
+// config behind and a stale fixed-name temp file can never briefly hold new
+// secrets with loose permissions. The temp file is removed on any pre-rename
+// failure; the rename preserves 0600 on the final file.
 func writeConfigFileAtomic(path string, data []byte) error {
-	if dir := filepath.Dir(path); dir != "." {
+	dir := filepath.Dir(path)
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
 		return err
 	}
-	return os.Rename(tmp, path)
-}
-
-// isUserConfigPath reports whether path is the user-level
-// <HAKASE_HOME>/config.json file that the server owns. Project-scoped
-// ./config.json is deliberately excluded on load because it may be a
-// checked-in repository file shared by the project.
-func isUserConfigPath(path string) bool {
-	home := config.HakaseHome()
-	if home == "" {
-		return false
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
-	userCfg, err := filepath.Abs(filepath.Join(home, "config.json"))
-	if err != nil {
-		return false
+	if err := tmpFile.Close(); err != nil {
+		return err
 	}
-	target, err := filepath.Abs(path)
-	if err != nil {
-		return false
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
 	}
-	return filepath.Clean(target) == filepath.Clean(userCfg)
-}
-
-// tightenUserConfigMode removes group/other (and owner-exec) permission bits
-// from an existing user-level config file before it is loaded/saved, restoring
-// 0600 when a user's manual hardening was lost or an old file was created
-// world-readable. Project-scoped config files are left untouched on load (a
-// save still replaces them 0600 via writeConfigFileAtomic).
-func tightenUserConfigMode(path string) {
-	if !isUserConfigPath(path) {
-		return
-	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return
-	}
-	if info.Mode().Perm()&^os.FileMode(0o600) == 0 {
-		return
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		log.Printf("config: warning: could not tighten permissions on %s: %v", path, err)
-	}
+	cleanup = false
+	return nil
 }
 
 // editableKey reports whether key is in the editable allowlist.

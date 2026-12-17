@@ -20,17 +20,18 @@ type stubCreateCall struct {
 // err makes CreateModel fail; genErr makes GenerateContent yield (nil, err) as
 // its first value; responses are yielded in order on success.
 type stubProvider struct {
-	name         string
-	baseURL      string
-	err          error
-	genErr       error
-	genErrSeq    []error // per-call GenerateContent errors; nil entry means success
-	midStreamErr error   // yielded after responses on success calls
-	validateErr  error
-	responses    []*model.LLMResponse
-	callCount    int
-	creates      []stubCreateCall
-	validatedCfg []config.Config
+	name          string
+	baseURL       string
+	err           error
+	genErr        error
+	genErrSeq     []error // per-call GenerateContent errors; nil entry means success
+	midStreamErr  error   // yielded after responses on success calls
+	validateErr   error
+	responses     []*model.LLMResponse
+	callCount     int
+	creates       []stubCreateCall
+	validatedCfg  []config.Config
+	requestModels []string
 }
 
 func (s *stubProvider) CreateModel(ctx context.Context, modelName, apiKey string) (model.LLM, error) {
@@ -60,6 +61,11 @@ func (s *stubProvider) Capabilities() model.Capabilities { return model.Capabili
 
 func (s *stubProvider) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	s.callCount++
+	if req != nil {
+		s.requestModels = append(s.requestModels, req.Model)
+	} else {
+		s.requestModels = append(s.requestModels, "")
+	}
 	err := s.genErr
 	if len(s.genErrSeq) > 0 {
 		err = s.genErrSeq[0]
@@ -412,6 +418,9 @@ func TestFallbackProviderValidateConfig(t *testing.T) {
 	if len(fallback.validatedCfg) != 1 {
 		t.Fatalf("fallback ValidateConfig calls = %d, want 1", len(fallback.validatedCfg))
 	}
+	if len(fp.links) != 1 || !fp.links[0].primary {
+		t.Errorf("validation-rejected fallback must be removed from execution links, got links=%+v", fp.links)
+	}
 	got := fallback.validatedCfg[0]
 	if got.Provider != "openai" || got.ModelName != "gpt-4o" || got.BaseURL != "https://fb.example/v1" || got.APIKey != "fb-key" {
 		t.Errorf("fallback validated config = %+v, want resolved fields", got)
@@ -587,6 +596,98 @@ func TestFallbackProviderFallsOverOnPrimaryOutage(t *testing.T) {
 	}
 	if got := primary.creates[0]; got.modelName != "stub-model" || got.apiKey != "test-key" {
 		t.Errorf("primary CreateModel args = %+v, want override stub-model/test-key", got)
+	}
+}
+
+// Each leg's resolved model is written into a per-attempt copy of the request
+// (ADK adapters prefer req.Model over the constructor model), while the
+// caller's request object remains untouched.
+func TestFallbackModelAppliesLegModelToRequestCopy(t *testing.T) {
+	primary := &stubProvider{name: "primary", genErr: fmt.Errorf("primary down")}
+	fallbackResp := resp()
+	fallback := &stubProvider{name: "fallback", responses: []*model.LLMResponse{fallbackResp}}
+	fm := &FallbackModel{
+		cfg: &config.Config{Provider: "gemini"},
+		legs: []fallbackLeg{
+			{providerName: "gemini", provider: primary, modelName: "primary-model"},
+			{providerName: "openai", provider: fallback, modelName: "fallback-model"},
+		},
+	}
+	req := &model.LLMRequest{Model: "fallback(gemini)"}
+	var responses []*model.LLMResponse
+	var gotErr error
+	for r, err := range fm.GenerateContent(context.Background(), req, true) {
+		if err != nil {
+			gotErr = err
+			continue
+		}
+		responses = append(responses, r)
+	}
+	if gotErr != nil {
+		t.Fatalf("unexpected error: %v", gotErr)
+	}
+	if len(responses) != 1 || responses[0] != fallbackResp {
+		t.Fatalf("responses = %v, want fallback response", responses)
+	}
+	if req.Model != "fallback(gemini)" {
+		t.Errorf("caller request Model mutated to %q, want fallback(gemini)", req.Model)
+	}
+	if len(primary.requestModels) != 1 || primary.requestModels[0] != "primary-model" {
+		t.Errorf("primary request models = %v, want [primary-model]", primary.requestModels)
+	}
+	if len(fallback.requestModels) != 1 || fallback.requestModels[0] != "fallback-model" {
+		t.Errorf("fallback request models = %v, want [fallback-model]", fallback.requestModels)
+	}
+}
+
+// Validation-rejected fallback links (e.g. openai-compatible with whitespace
+// model_name) are removed from the execution chain by both ValidateConfig and
+// NewFallbackModel, so they cannot consume the shared attempt budget; primary
+// validation errors stay fatal.
+func TestFallbackValidationRejectedLinksExcludedFromExecution(t *testing.T) {
+	cfg := &config.Config{
+		Provider: "gemini",
+		APIKey:   "primary-key",
+		FallbackProviders: []config.FallbackProviderConfig{
+			{Provider: "openai-compatible", ModelName: "   ", BaseURL: "http://localhost:11434/v1", APIKey: "local-key"},
+			{Provider: "openai", ModelName: "gpt-4o", APIKey: "openai-key"},
+		},
+	}
+	links, err := buildFallbackChain(cfg, providerForName)
+	if err != nil {
+		t.Fatalf("buildFallbackChain: %v", err)
+	}
+	fp := &FallbackProvider{cfg: cfg, links: links}
+	if err := fp.ValidateConfig(cfg); err != nil {
+		t.Fatalf("ValidateConfig: %v", err)
+	}
+	if len(fp.links) != 2 {
+		t.Fatalf("links after ValidateConfig = %d, want 2 (primary + valid openai; invalid openai-compatible removed)", len(fp.links))
+	}
+	if fp.links[1].providerName != "openai" {
+		t.Errorf("kept fallback = %q, want openai", fp.links[1].providerName)
+	}
+	m, err := fp.CreateModel(context.Background(), "gemini-3.7-flash", "primary-key")
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	fm, ok := m.(*FallbackModel)
+	if !ok {
+		t.Fatalf("CreateModel model = %T, want *FallbackModel", m)
+	}
+	if len(fm.legs) != 2 || fm.legs[1].providerName != "openai" {
+		t.Fatalf("execution legs = %+v, want primary + openai only", fm.legs)
+	}
+
+	fm2, err := NewFallbackModel(cfg)
+	if err != nil {
+		t.Fatalf("NewFallbackModel: %v", err)
+	}
+	if len(fm2.legs) != 2 || fm2.legs[1].providerName != "openai" {
+		t.Fatalf("NewFallbackModel legs = %+v, want primary + openai only", fm2.legs)
+	}
+	if _, err := NewFallbackModel(&config.Config{Provider: "gemini"}); err == nil {
+		t.Error("NewFallbackModel with invalid primary config: expected fatal error, got nil")
 	}
 }
 

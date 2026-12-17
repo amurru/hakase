@@ -84,6 +84,11 @@ func IsTransientProviderError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	// Permanent quota/usage-limit failures must not be retried even when
+	// surfaced as HTTP 429 (e.g. OpenAI insufficient_quota/billing codes).
+	if isPermanentQuotaError(err) {
+		return false
+	}
 	if status, ok := providerErrorStatus(err); ok {
 		switch status {
 		case http.StatusTooManyRequests:
@@ -155,6 +160,51 @@ func IsTransientProviderError(err error) bool {
 	return false
 }
 
+// isPermanentQuotaError reports explicit quota/billing/usage-limit failures
+// that should never be retried even when the typed status is HTTP 429. It
+// checks OpenAI SDK error Code/Type fields and explicit audited text markers;
+// generic transient 429 rate limits are unaffected.
+func isPermanentQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var openaiErr *openai.Error
+	if errors.As(err, &openaiErr) && openaiErr != nil {
+		for _, field := range []string{openaiErr.Code, openaiErr.Type} {
+			if hasPermanentQuotaToken(strings.ToLower(strings.TrimSpace(field))) {
+				return true
+			}
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"insufficient_quota", "billing", "usage_limit", "usage limit",
+		"usage_not_included", "session_limit", "session limit",
+		"exceeded your current quota", "quota_exceeded", "quota exceeded",
+	} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPermanentQuotaToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"insufficient_quota", "billing", "usage_limit", "usage limit",
+		"usage_not_included", "session_limit", "session limit", "quota_exceeded",
+		"quota exceeded",
+	} {
+		if strings.Contains(token, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // providerErrorStatus extracts an HTTP status code from the typed provider SDK
 // errors verified against current dependencies: genai.APIError (Gemini) and
 // openai.Error (OpenAI/OpenAI-compatible). Unknown error types return false.
@@ -196,6 +246,22 @@ func attemptLegsFromFallback(legs []fallbackLeg) []attemptLeg {
 		}
 	}
 	return out
+}
+
+// requestWithModel returns a copy of req carrying the resolved leg model name
+// so ADK's provider adapters (which prefer a non-empty req.Model over the
+// constructor model) hit the leg's actual model instead of the wrapper name.
+// The caller's request is never mutated.
+func requestWithModel(req *model.LLMRequest, modelName string) *model.LLMRequest {
+	if modelName == "" {
+		return req
+	}
+	if req == nil {
+		return &model.LLMRequest{Model: modelName}
+	}
+	copied := *req
+	copied.Model = modelName
+	return &copied
 }
 
 // runProviderAttemptLoop is the single shared attempt loop for both the
@@ -249,7 +315,7 @@ legsLoop:
 				}
 			}
 			if err == nil {
-				first, ok := pullFirst(m.GenerateContent(ctx, req, stream))
+				first, ok := pullFirst(m.GenerateContent(ctx, requestWithModel(req, leg.modelName), stream))
 				switch {
 				case !ok:
 					err = fmt.Errorf("empty stream")

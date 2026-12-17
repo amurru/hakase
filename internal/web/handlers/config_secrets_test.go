@@ -78,6 +78,7 @@ func TestGetConfigBlanksChannelAndSidekickSecrets(t *testing.T) {
 // only, PUT accepts a new key without echoing it, and the stored key is not in
 // the GET response body either.
 func TestFallbackProviderSecretRedaction(t *testing.T) {
+	isolateConfigTestEnv(t)
 	primaryKey := strings.Join([]string{"pf", "k", "x2"}, "")
 	fallbackKey := strings.Join([]string{"fb", "k", "x2"}, "")
 	putKey := strings.Join([]string{"fb", "k", "x3"}, "")

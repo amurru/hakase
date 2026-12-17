@@ -1048,6 +1048,11 @@ func delegateTaskHandler(ctx agent.Context, input DelegateTaskArgs) (DelegateTas
 			totalReruns++
 			st.touch()
 			if waitErr := delegateRetrySleep(runCtx, transientAttempts); waitErr != nil || runCtx.Err() != nil {
+				if runCtx.Err() != nil {
+					runErr = runCtx.Err()
+				} else {
+					runErr = waitErr
+				}
 				break
 			}
 			st.touch()
