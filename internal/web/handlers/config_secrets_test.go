@@ -123,17 +123,30 @@ func TestFallbackProviderSecretRedaction(t *testing.T) {
 		t.Fatalf("fallback_providers entries = %d, want 2", len(resp.Config.FallbackProviders))
 	}
 	first := resp.Config.FallbackProviders[0]
-	if !first.HasAPIKey {
-		t.Error("first fallback entry has_api_key = false, want true")
-	}
 	if first.APIKey != "" {
 		t.Errorf("first fallback entry api_key must be blank, got %q", first.APIKey)
 	}
 	if first.Provider != "gemini" || first.ModelName != "fallback-model" || first.BaseURL != "https://fallback.example/v1" {
 		t.Errorf("first fallback entry fields lost: %+v", first)
 	}
-	if second := resp.Config.FallbackProviders[1]; second.Provider != "openai" || second.HasAPIKey {
-		t.Errorf("legacy string entry changed: %+v", second)
+	// has_api_key is response-only and ignored by the config decoder, so
+	// assert presence on the raw response JSON rather than the decoded struct.
+	rawFallback := getConfigFallbackRaw(t, rec.Body.Bytes())
+	if len(rawFallback) != 2 {
+		t.Fatalf("raw fallback_providers entries = %d, want 2", len(rawFallback))
+	}
+	rawFirst, ok := rawFallback[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("raw first fallback entry = %T, want object", rawFallback[0])
+	}
+	if rawFirst["has_api_key"] != true {
+		t.Errorf("raw first fallback entry has_api_key = %v, want true", rawFirst["has_api_key"])
+	}
+	if _, leaked := rawFirst["api_key"]; leaked {
+		t.Errorf("raw first fallback entry must not include api_key: %v", rawFirst)
+	}
+	if rawSecond, ok := rawFallback[1].(string); !ok || rawSecond != "openai" {
+		t.Errorf("raw legacy fallback entry = %v (%T), want string \"openai\"", rawFallback[1], rawFallback[1])
 	}
 
 	// PUT a new per-entry key: response must not echo it.
@@ -163,7 +176,41 @@ func TestFallbackProviderSecretRedaction(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode second GET: %v", err)
 	}
-	if len(resp.Config.FallbackProviders) != 1 || !resp.Config.FallbackProviders[0].HasAPIKey || resp.Config.FallbackProviders[0].APIKey != "" {
-		t.Errorf("GET after PUT fallback presence wrong: %+v", resp.Config.FallbackProviders)
+	if len(resp.Config.FallbackProviders) != 1 || resp.Config.FallbackProviders[0].APIKey != "" {
+		t.Errorf("GET after PUT fallback entry wrong: %+v", resp.Config.FallbackProviders)
 	}
+	rawFallback = getConfigFallbackRaw(t, rec.Body.Bytes())
+	if len(rawFallback) != 1 {
+		t.Fatalf("raw fallback_providers entries after PUT = %d, want 1", len(rawFallback))
+	}
+	rawEntry, ok := rawFallback[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("raw fallback entry after PUT = %T, want object", rawFallback[0])
+	}
+	if rawEntry["has_api_key"] != true {
+		t.Errorf("raw fallback entry has_api_key after PUT = %v, want true", rawEntry["has_api_key"])
+	}
+	if _, leaked := rawEntry["api_key"]; leaked {
+		t.Errorf("raw fallback entry after PUT must not include api_key: %v", rawEntry)
+	}
+}
+
+// getConfigFallbackRaw decodes the raw fallback_providers array from a GET
+// /api/config response body (the typed decoder ignores response-only
+// has_api_key markers).
+func getConfigFallbackRaw(t *testing.T, body []byte) []interface{} {
+	t.Helper()
+	var envelope map[string]interface{}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatalf("decode raw response envelope: %v", err)
+	}
+	cfgMap, ok := envelope["config"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("response config is not an object: %v", envelope["config"])
+	}
+	rawFallback, ok := cfgMap["fallback_providers"].([]interface{})
+	if !ok {
+		t.Fatalf("raw fallback_providers is not an array: %v", cfgMap["fallback_providers"])
+	}
+	return rawFallback
 }

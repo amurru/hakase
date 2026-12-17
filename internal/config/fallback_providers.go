@@ -17,7 +17,7 @@ type FallbackProviderConfig struct {
 	BaseURL   string `json:"base_url,omitempty"`
 	APIKey    string `json:"api_key,omitempty"`
 	// HasAPIKey is response-only: it reports whether an api_key was present
-	// without revealing the value. It is cleared on decode from stored files.
+	// without revealing the value. It is ignored on decode from stored files.
 	HasAPIKey bool `json:"has_api_key,omitempty"`
 }
 
@@ -70,11 +70,12 @@ func (e *FallbackProviderConfig) UnmarshalJSON(data []byte) error {
 				}
 				out.APIKey = s
 			case "has_api_key":
-				b, err := decodeFallbackBool(val)
-				if err != nil {
+				// Response-only marker: validate the shape but never trust
+				// or store it from input JSON (a hand-edited config must not
+				// claim a key exists).
+				if _, err := decodeFallbackBool(val); err != nil {
 					return fmt.Errorf("fallback provider entry: has_api_key: %w", err)
 				}
-				out.HasAPIKey = b
 			default:
 				return fmt.Errorf("fallback provider entry: unknown field %q", key)
 			}

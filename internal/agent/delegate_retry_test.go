@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"iter"
 	"strings"
 	"sync"
@@ -448,6 +447,46 @@ func TestDelegateTransientRerunBlockedByCanceledRunCtx(t *testing.T) {
 	}
 }
 
+// A guard abort sets abortReason even when the surfaced error text is
+// transient-classified (here via the agent label token "server_error"): the
+// abortReason gate must block the transient rerun and backoff.
+func TestDelegateTransientRerunBlockedByGuardAbort(t *testing.T) {
+	waits := stubDelegateRetrySleep(t)
+	mdl := &delegMockModel{entries: []delegMockEntry{
+		{chunks: []string{"same line", "same line", "same line"}},
+		{text: "must not run after guard abort"},
+	}}
+	saved := deps
+	deps = &Deps{Model: mdl, LoopGuard: config.LoopGuardConfig{RepetitionLimit: 2}}
+	t.Cleanup(func() { deps = saved })
+
+	goal := "guard abort blocks transient rerun probe"
+	clearDelegCache(t, normalizeDelegationGoal(goal))
+
+	res, err := delegateTaskHandler(newDelegRunCtx("task-guard-abort-transient"), DelegateTaskArgs{
+		Goal:      goal,
+		AgentName: "server_error",
+	})
+	if err != nil {
+		t.Fatalf("delegateTaskHandler transport error: %v", err)
+	}
+	if res.Status != "failed" {
+		t.Errorf("Status = %q, want failed", res.Status)
+	}
+	if !strings.Contains(res.Error, "aborted") || !strings.Contains(res.Error, "repetition_loop") {
+		t.Errorf("Error = %q, want guard abort with repetition_loop", res.Error)
+	}
+	if !IsTransientProviderError(errors.New(res.Error)) {
+		t.Fatalf("test setup broken: abort error %q is not transient-classified", res.Error)
+	}
+	if len(mdl.requests) != 1 {
+		t.Errorf("model requests = %d, want 1 (guard abort blocks transient rerun)", len(mdl.requests))
+	}
+	if len(*waits) != 0 {
+		t.Errorf("delegate sleeps = %v, want none after guard abort", *waits)
+	}
+}
+
 // The repair branch stays precedence over the transient branch: a parse error
 // that would otherwise look eligible never consumes the transient rerun or
 // sleeps.
@@ -478,5 +517,4 @@ func TestDelegateParseErrorRepairNotTransient(t *testing.T) {
 	if len(*waits) != 0 {
 		t.Errorf("delegate sleeps = %v, want none for parse errors", *waits)
 	}
-	var _ = fmt.Sprint
 }

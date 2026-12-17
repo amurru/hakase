@@ -836,7 +836,7 @@ When `model_name` is empty, the provider's default model is used. `openai-compat
 }
 ```
 
-- Legacy string entries (`"openai"`, `"gemini"`, `"openai-compatible"`) remain supported forever and follow the same resolution rules as objects with only `provider` set.
+- Legacy string entries (`"openai"`, `"gemini"`, `"openai-compatible"`) remain supported forever and follow the same resolution rules as objects with only `provider` set. Legacy config files with unsupported fallback provider names still load (the unknown entry is skipped with a warning), but a `PUT /api/config` that includes `fallback_providers` rejects unknown/invalid providers with HTTP 400 until corrected.
 - Each fallback leg resolves independently. It uses its own `model_name` when set, otherwise the provider default (`openai-compatible` has no default and is skipped with a warning if `model_name` is empty). Fallback legs never use the primary model or `summary_model` / `CreateModel` overrides; those apply only to the primary leg.
 - `base_url` comes from the entry when set; otherwise a same-provider fallback inherits the primary `base_url` while a different-provider fallback uses the provider default endpoint.
 - `api_key` is write-only per entry. A keyless entry inherits the primary effective key ONLY when its provider equals the normalized primary provider (empty primary counts as `gemini`); a different-provider entry without a key is skipped with a warning naming provider/model (never the secret), e.g. `fallback: skipping fallback provider openai (gpt-5.6-terra): missing api_key`, and the next entry is tried. Startup logging lists provider names and models only, never keys or base URLs.

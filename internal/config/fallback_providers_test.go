@@ -44,6 +44,29 @@ func TestFallbackProviderConfigDecodeShapes(t *testing.T) {
 	}
 }
 
+// has_api_key is a response-only marker: decoding a hand-edited config that
+// sets it must not claim a key exists, and marshaling must not emit it when no
+// key is present.
+func TestFallbackProviderConfigIgnoresResponseOnlyHasAPIKey(t *testing.T) {
+	var e FallbackProviderConfig
+	if err := json.Unmarshal([]byte(`{"provider":"openai","has_api_key":true}`), &e); err != nil {
+		t.Fatalf("decode has_api_key entry: %v", err)
+	}
+	if e.HasAPIKey {
+		t.Error("decoded HasAPIKey = true, want false (response-only marker ignored)")
+	}
+	if e.Provider != "openai" {
+		t.Errorf("Provider = %q, want openai", e.Provider)
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		t.Fatalf("marshal decoded entry: %v", err)
+	}
+	if string(data) != `"openai"` {
+		t.Errorf("marshaled entry = %s, want legacy string \"openai\" without has_api_key", data)
+	}
+}
+
 func TestFallbackProviderConfigDecodeRejectsBadShapes(t *testing.T) {
 	cases := map[string]string{
 		"number":           `[1]`,
