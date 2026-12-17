@@ -2,11 +2,17 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
 	"strings"
+	"time"
 )
+
+// maxCallTimeoutMs is the largest millisecond value that fits in a
+// time.Duration without overflowing the nanosecond conversion.
+const maxCallTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
 
 // MCPOAuthConfig configures OAuth2 client authorization for one remote MCP
 // server (spec 2026-07-28: CIMD-first, DCR deprecated). Exactly one client
@@ -92,6 +98,9 @@ func (s *MCPServerConfig) Validate() error {
 	}
 	if s.CallTimeoutMs < 0 {
 		return fmt.Errorf("invalid mcp server call_timeout_ms %d: must be >= 0", s.CallTimeoutMs)
+	}
+	if int64(s.CallTimeoutMs) > maxCallTimeoutMs {
+		return fmt.Errorf("invalid mcp server call_timeout_ms %d: exceeds maximum %d", s.CallTimeoutMs, maxCallTimeoutMs)
 	}
 	for k := range s.Env {
 		if k == "" {

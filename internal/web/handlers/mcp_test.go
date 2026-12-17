@@ -241,6 +241,39 @@ func TestMCPServerUpdateCallTimeoutPersists(t *testing.T) {
 	}
 }
 
+func TestMCPServerUpdateCallTimeoutOmittedZeroAndSet(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"omitted preserves stored", `{"type": "http", "url": "http://localhost:9001/mcp"}`, 45000},
+		{"explicit zero resets to default", `{"type": "http", "url": "http://localhost:9001/mcp", "call_timeout_ms": 0}`, 0},
+		{"positive sets value", `{"type": "http", "url": "http://localhost:9001/mcp", "call_timeout_ms": 60000}`, 60000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupMCPHandlerTest(t, map[string]*config.MCPServerConfig{
+				"web": {Type: "http", URL: "http://localhost:9000/mcp", CallTimeoutMs: 45000},
+			})
+
+			handler := (&MCPAPI{}).UpdateServer
+			req := httptest.NewRequest("PUT", "/mcp/servers/web", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+
+			got, ok := mcp.MCPManager.ServerConfig("web")
+			if !ok || got.CallTimeoutMs != tc.want {
+				t.Fatalf("CallTimeoutMs = %+v ok=%v, want %d", got, ok, tc.want)
+			}
+		})
+	}
+}
+
 func TestMCPServerCreateCallTimeoutOmittedOrZero(t *testing.T) {
 	setupMCPHandlerTest(t, nil)
 

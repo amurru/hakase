@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +39,17 @@ func (c *mcpRunTestCtx) Value(key any) any           { return c.ctx.Value(key) }
 
 func newMCPRunContext(ctx context.Context) agent.Context {
 	return agent.NewContext(&mcpRunTestCtx{ctx: ctx})
+}
+
+// isolateHome redirects HOME/XDG_CONFIG_HOME/USERPROFILE to a fresh temp dir
+// so tests never inherit the developer's user-home state.
+func isolateHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("USERPROFILE", home)
+	return home
 }
 
 // stubCallTool is a minimal tool.Tool + Run implementation for unit-testing
@@ -74,6 +87,18 @@ func TestManagedServerCallTimeout(t *testing.T) {
 				t.Fatalf("callTimeout() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestManagedServerCallTimeoutClampsOverflow(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("int cannot represent a millisecond value above maxCallTimeoutMs on 32-bit")
+	}
+	overflow := int64(maxCallTimeoutMs) + 1
+	ms := &managedServer{cfg: &config.MCPServerConfig{CallTimeoutMs: int(overflow)}}
+	want := time.Duration(maxCallTimeoutMs) * time.Millisecond
+	if got := ms.callTimeout(); got != want {
+		t.Fatalf("callTimeout() = %v, want clamped %v", got, want)
 	}
 }
 
@@ -218,20 +243,53 @@ func (c *nilTimeoutContext) WithAgentTimeout(time.Duration) (agent.Context, cont
 }
 
 func TestNamedMCPToolRunNilDerivedContextFallsBack(t *testing.T) {
-	stub := &stubCallTool{
-		name: "echo",
-		run: func(agent.Context, any) (map[string]any, error) {
-			return map[string]any{"output": "pong"}, nil
-		},
-	}
-	w := &namedMCPTool{Tool: stub, name: "mcp_web_echo", timeout: time.Second}
-	res, err := w.Run(&nilTimeoutContext{ctx: context.Background()}, map[string]any{})
-	if err != nil {
-		t.Fatalf("Run with nil derived context: %v", err)
-	}
-	if res["output"] != "pong" {
-		t.Fatalf("result = %v, want output pong", res)
-	}
+	t.Run("fast tool succeeds", func(t *testing.T) {
+		stub := &stubCallTool{
+			name: "echo",
+			run: func(agent.Context, any) (map[string]any, error) {
+				return map[string]any{"output": "pong"}, nil
+			},
+		}
+		w := &namedMCPTool{Tool: stub, name: "mcp_web_echo", timeout: time.Second}
+		res, err := w.Run(&nilTimeoutContext{ctx: context.Background()}, map[string]any{})
+		if err != nil {
+			t.Fatalf("Run with nil derived context: %v", err)
+		}
+		if res["output"] != "pong" {
+			t.Fatalf("result = %v, want output pong", res)
+		}
+	})
+
+	t.Run("hanging tool times out", func(t *testing.T) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		stub := &stubCallTool{
+			name: "hang",
+			run: func(agent.Context, any) (map[string]any, error) {
+				<-release
+				return map[string]any{"ok": true}, nil
+			},
+		}
+		w := &namedMCPTool{Tool: stub, name: "mcp_web_hang", timeout: 50 * time.Millisecond}
+
+		start := time.Now()
+		res, err := w.Run(&nilTimeoutContext{ctx: context.Background()}, map[string]any{})
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatal("expected timeout error, got nil")
+		}
+		want := `mcp tool "mcp_web_hang" exceeded 50ms`
+		if err.Error() != want {
+			t.Fatalf("error = %q, want %q", err.Error(), want)
+		}
+		if res != nil {
+			t.Fatalf("result = %v, want nil on timeout", res)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("hanging call took %v, want bounded near 50ms", elapsed)
+		}
+	})
 }
 
 func TestNamedMCPToolRunZeroTimeoutUsesDefault(t *testing.T) {
@@ -644,7 +702,7 @@ func TestMCPToolCallTimeoutPreservesStatusAndCooldown(t *testing.T) {
 }
 
 func TestMCPGatewayCallToolTimeout(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateHome(t)
 	SetGatewayPreToolUseCheck(nil)
 	SetGatewayPostToolUseCheck(nil)
 	SetGatewayAuditHook(nil)

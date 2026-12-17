@@ -3,12 +3,26 @@ package config
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
+// isolateHome redirects HOME/XDG_CONFIG_HOME/USERPROFILE to a fresh temp dir
+// so tests never inherit the developer's user-home state.
+func isolateHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
 func setupMCPConfigTest(t *testing.T) {
 	t.Helper()
+	isolateHome(t)
 	// Isolate ~/.hakase so user mcp.json does not leak.
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	// Reset the cached mcp registry file path between tests.
@@ -510,6 +524,18 @@ func TestMCPServerConfigValidateCallTimeout(t *testing.T) {
 				t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+
+	if strconv.IntSize == 64 {
+		overflow := int64(maxCallTimeoutMs) + 1
+		srv := &MCPServerConfig{Type: "http", URL: "https://mcp.example.com/mcp", CallTimeoutMs: int(overflow)}
+		err := srv.Validate()
+		if err == nil {
+			t.Fatal("Validate() = nil for overflowing call_timeout_ms, want error")
+		}
+		if !strings.Contains(err.Error(), "call_timeout_ms") {
+			t.Fatalf("Validate() = %v, want error naming call_timeout_ms", err)
+		}
 	}
 }
 

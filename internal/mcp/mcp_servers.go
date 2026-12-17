@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -134,6 +135,10 @@ var defaultToolsListBudget = 6 * time.Second
 // toolsListBudget. A var so tests can shrink it; production never reassigns it.
 var defaultCallTimeout = 30 * time.Second
 
+// maxCallTimeoutMs is the largest millisecond value that fits in a
+// time.Duration without overflowing the nanosecond conversion.
+const maxCallTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+
 // toolsListBudget returns the total listing budget for this server.
 func (ms *managedServer) toolsListBudget() time.Duration {
 	if ms.cfg != nil && ms.cfg.TimeoutMs > 0 {
@@ -145,10 +150,16 @@ func (ms *managedServer) toolsListBudget() time.Duration {
 }
 
 // callTimeout returns the per-call execution deadline for this server:
-// call_timeout_ms when positive, else defaultCallTimeout.
+// call_timeout_ms when positive, else defaultCallTimeout. Values above the
+// representable duration range are clamped defensively; Validate rejects them
+// before they reach the manager.
 func (ms *managedServer) callTimeout() time.Duration {
 	if ms.cfg != nil && ms.cfg.CallTimeoutMs > 0 {
-		return time.Duration(ms.cfg.CallTimeoutMs) * time.Millisecond
+		msValue := int64(ms.cfg.CallTimeoutMs)
+		if msValue > maxCallTimeoutMs {
+			msValue = maxCallTimeoutMs
+		}
+		return time.Duration(msValue) * time.Millisecond
 	}
 	return defaultCallTimeout
 }
@@ -829,15 +840,25 @@ func (t *namedMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 		timeout = defaultCallTimeout
 	}
 	runCtx, cancel := ctx.WithAgentTimeout(timeout)
-	if runCtx == nil {
-		// Some Context implementations (agent.ContextMock) return nil; fall
-		// back to the original context rather than panicking on derivation.
-		runCtx, cancel = ctx, func() {}
+	derived := runCtx != nil
+	if !derived {
+		// Some Context implementations (agent.ContextMock) return nil from
+		// WithAgentTimeout; keep the original context rather than calling
+		// context methods it may not support, and enforce the deadline with
+		// an explicit timer below.
+		runCtx = ctx
 	}
 	if cancel == nil {
 		cancel = func() {}
 	}
 	defer cancel()
+
+	var timeoutCh <-chan time.Time
+	if !derived {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
 
 	type runResult struct {
 		value map[string]any
@@ -859,6 +880,11 @@ func (t *namedMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 		}
 		return r.value, r.err
 	case <-runCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("mcp tool %q exceeded %s", t.name, timeout)
+	case <-timeoutCh:
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

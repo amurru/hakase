@@ -8,6 +8,7 @@ import (
 
 func setupMCPPersistTest(t *testing.T) {
 	t.Helper()
+	isolateHome(t)
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	MCPRegistryFile = ""
 	t.Cleanup(func() { MCPRegistryFile = "" })
