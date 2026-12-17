@@ -3,8 +3,14 @@ package agent
 import (
 	"amurru/hakase/internal/config"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 )
 
 // providerFixtureValue is a non-functional stand-in API key for validation
@@ -48,6 +54,18 @@ func TestOpenAIProvider(t *testing.T) {
 	}
 }
 
+// unwrapProvider removes the single-provider RetryProvider wrapper so tests
+// can assert the concrete backend selected by ProviderFactory.
+func unwrapProvider(p LLMProvider) LLMProvider {
+	for {
+		rp, ok := p.(*RetryProvider)
+		if !ok {
+			return p
+		}
+		p = rp.inner
+	}
+}
+
 func TestProviderFactory(t *testing.T) {
 	cases := []struct {
 		provider string
@@ -76,11 +94,15 @@ func TestProviderFactory(t *testing.T) {
 			t.Errorf("ProviderFactory(%q): unexpected error: %v", tc.provider, err)
 			continue
 		}
-		if _, ok := got.(*GeminiProvider); ok {
+		if _, ok := got.(*RetryProvider); !ok {
+			t.Errorf("ProviderFactory(%q): expected *RetryProvider single-provider wrapper, got %T", tc.provider, got)
+		}
+		inner := unwrapProvider(got)
+		if _, ok := inner.(*GeminiProvider); ok {
 			if _, ok := tc.wantType.(*GeminiProvider); !ok {
 				t.Errorf("ProviderFactory(%q): expected non-Gemini provider, got GeminiProvider", tc.provider)
 			}
-		} else if op, ok := got.(*OpenAIProvider); ok {
+		} else if op, ok := inner.(*OpenAIProvider); ok {
 			if _, ok := tc.wantType.(*OpenAIProvider); !ok {
 				t.Errorf("ProviderFactory(%q): expected non-OpenAI provider, got OpenAIProvider", tc.provider)
 			}
@@ -88,7 +110,7 @@ func TestProviderFactory(t *testing.T) {
 				t.Errorf("ProviderFactory(%q): BaseURL not propagated, got %q", tc.provider, op.BaseURL)
 			}
 		} else {
-			t.Errorf("ProviderFactory(%q): unexpected provider type %T", tc.provider, got)
+			t.Errorf("ProviderFactory(%q): unexpected provider type %T", tc.provider, inner)
 		}
 	}
 }
@@ -102,5 +124,32 @@ func TestOpenAIProviderCreateModel(t *testing.T) {
 	}
 	if m == nil {
 		t.Fatal("CreateModel: expected non-nil model, got nil")
+	}
+}
+
+// OpenAI models governed by the shared provider retry loop must disable
+// SDK-level retries so one model-call attempt is one HTTP request and the
+// documented MaxProviderAttemptsPerModelCall bound holds.
+func TestOpenAIProviderDisablesSDKRetries(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"overloaded","type":"server_error","code":"server_error"}}`))
+	}))
+	defer srv.Close()
+
+	p := &OpenAIProvider{BaseURL: srv.URL + "/v1"}
+	m, err := p.CreateModel(context.Background(), "gpt-4o", "test-key")
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("hi", genai.RoleUser),
+	}}
+	for range m.GenerateContent(context.Background(), req, false) {
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("HTTP requests = %d, want 1 (SDK retries must be disabled)", got)
 	}
 }

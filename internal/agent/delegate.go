@@ -72,6 +72,19 @@ var delegationCacheTTL = 10 * time.Minute
 // returns the summary/files/error. Production leaves it nil.
 var delegateSubRunOverride func(runCtx context.Context, goal string) (summary string, filesModified []string, err error)
 
+// MaxDelegateTransientRetries bounds transient delegate-level reruns to one.
+// Combined with MaxToolCallRepairAttempts (2) the total reruns per delegation
+// are hard-capped at MaxDelegateTotalReruns = 3 (at most 4 sub-agent runs).
+const (
+	MaxDelegateTransientRetries = 1
+	MaxDelegateTotalReruns      = MaxToolCallRepairAttempts + MaxDelegateTransientRetries
+)
+
+// delegateRetrySleep is the injectable context-aware backoff sleeper for the
+// transient delegate rerun (reuses retrySleeper from provider_retry.go).
+// Tests override it to record waits without real sleeping.
+var delegateRetrySleep retrySleeper = defaultRetrySleeper
+
 // delegationCacheEntry stores a terminal delegation result, its timestamp,
 // and the child terminal label (S11): a cache hit must still narrow the
 // parent via Meet, or the taint from the cached run is lost.
@@ -512,6 +525,8 @@ type delegateRunState struct {
 	sawFunctionCall bool
 	abortReason     string // set when the degeneration guard aborts the run
 	turnSawPartial  bool   // a partial chunk arrived this model turn
+	toolCallCount   int    // cumulative tool-call attempts across all attempts
+	responseCount   int    // cumulative model responses yielded across all attempts
 }
 
 // summaryText returns the accumulated model text. Only the tail after mark
@@ -551,6 +566,35 @@ func (st *delegateRunState) abortReasonGet() string {
 	return st.abortReason
 }
 
+// toolCallCountGet returns the cumulative tool-call count. Counters are
+// cumulative across a delegation's attempts and never reset.
+func (st *delegateRunState) toolCallCountGet() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.toolCallCount
+}
+
+// responseCountGet returns the cumulative model-response count.
+func (st *delegateRunState) responseCountGet() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.responseCount
+}
+
+// noToolCallsSince reports whether no tool call happened after snapshot.
+func (st *delegateRunState) noToolCallsSince(before int) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.toolCallCount == before
+}
+
+// noResponsesSince reports whether no model response happened after snapshot.
+func (st *delegateRunState) noResponsesSince(before int) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.responseCount == before
+}
+
 // filesModifiedCopy returns a copy of the harvested file paths.
 func (st *delegateRunState) filesModifiedCopy() []string {
 	st.mu.Lock()
@@ -576,6 +620,11 @@ func (st *delegateRunState) beforeModel() llmagent.BeforeModelCallback {
 func (st *delegateRunState) afterModel() llmagent.AfterModelCallback {
 	return func(ctx agent.Context, resp *model.LLMResponse, respErr error) (*model.LLMResponse, error) {
 		st.touch()
+		if resp != nil {
+			st.mu.Lock()
+			st.responseCount++
+			st.mu.Unlock()
+		}
 		if respErr != nil {
 			return nil, respErr
 		}
@@ -637,6 +686,7 @@ func (st *delegateRunState) beforeTool() llmagent.BeforeToolCallback {
 		st.touch()
 		name := tl.Name()
 		st.mu.Lock()
+		st.toolCallCount++
 		st.sawFunctionCall = true
 		if isFileOpTool(name) {
 			st.filesModified = append(st.filesModified, extractFilePath(args))
@@ -951,29 +1001,62 @@ func delegateTaskHandler(ctx agent.Context, input DelegateTaskArgs) (DelegateTas
 	}
 	actx := &cancelableAgentCtx{Context: ctx, base: runCtx}
 
-	// Run with repair retries (P0-2). Each agenttool attempt runs in a
-	// fresh in-memory session, so the corrective request restates the goal
-	// alongside the repair note. The degeneration guard aborts from the
-	// after-model callback; the abort reason surfaces via the run error and
-	// is reported verbatim below.
-	request := buildDelegateRequest(input.Goal, input.Context)
+	// Run with repair retries (P0-2) and tightly bounded transient reruns.
+	// Each agenttool attempt runs in a fresh in-memory session, so the
+	// corrective request restates the goal alongside the repair note. A
+	// transient rerun is allowed ONLY when the failed attempt provably
+	// executed zero tool calls and yielded zero model responses (snapshots
+	// taken before the run), inside the separate transient/combined rerun
+	// budgets, with repair branches taking precedence. The degeneration guard
+	// aborts from the after-model callback; the abort reason surfaces via the
+	// run error and is reported verbatim below.
+	originalRequest := buildDelegateRequest(input.Goal, input.Context)
+	request := originalRequest
 	var resp map[string]any
 	var runErr error
 	attempt := 0
+	transientAttempts := 0
+	totalReruns := 0
 	for {
 		mark := st.summaryMark()
+		toolsBefore := st.toolCallCountGet()
+		responsesBefore := st.responseCountGet()
 		resp, runErr = agentRun.Run(actx, map[string]any{"request": request})
-		if runErr != nil && st.abortReasonGet() == "" && IsToolCallJSONErr(runErr) && attempt < MaxToolCallRepairAttempts {
+		if runErr != nil && st.abortReasonGet() == "" && IsToolCallJSONErr(runErr) &&
+			attempt < MaxToolCallRepairAttempts && totalReruns < MaxDelegateTotalReruns {
 			util.DebugWarn("tool_call_repair", "agent", agentLabel, "attempt", attempt+1, "error", runErr)
 			attempt++
+			totalReruns++
 			request = repairRequest(input.Goal, ToolCallRepairText(runErr, attempt))
 			continue
 		}
-		if runErr == nil && attempt < MaxToolCallRepairAttempts &&
+		if runErr == nil && attempt < MaxToolCallRepairAttempts && totalReruns < MaxDelegateTotalReruns &&
 			!st.hasFunctionCall() && ContainsPseudoToolCall(st.summaryText(mark)) {
 			util.DebugWarn("pseudo_tool_call_repair", "agent", agentLabel, "attempt", attempt+1)
 			attempt++
+			totalReruns++
 			request = repairRequest(input.Goal, PseudoToolCallRepairText(attempt))
+			continue
+		}
+		if runErr != nil && st.abortReasonGet() == "" && runCtx.Err() == nil &&
+			!IsToolCallJSONErr(runErr) && IsTransientProviderError(runErr) &&
+			transientAttempts < MaxDelegateTransientRetries &&
+			totalReruns < MaxDelegateTotalReruns &&
+			st.noToolCallsSince(toolsBefore) && st.noResponsesSince(responsesBefore) {
+			util.DebugWarn("delegate_transient_retry", "agent", agentLabel, "attempt", transientAttempts+1, "error", runErr)
+			transientAttempts++
+			totalReruns++
+			st.touch()
+			if waitErr := delegateRetrySleep(runCtx, transientAttempts); waitErr != nil || runCtx.Err() != nil {
+				if runCtx.Err() != nil {
+					runErr = runCtx.Err()
+				} else {
+					runErr = waitErr
+				}
+				break
+			}
+			st.touch()
+			request = originalRequest
 			continue
 		}
 		break

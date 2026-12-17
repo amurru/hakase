@@ -229,14 +229,14 @@ type Config struct {
 	MCPServerURL string      `json:"mcp_server_url"`
 	// MCPServers configures MCP servers (see mcp_config.go). Legacy
 	// mcp_server_url is auto-migrated into the "lightpanda" server.
-	MCPServers        MCPConfig              `json:"mcp,omitempty"`
-	FallbackProviders []string               `json:"fallback_providers,omitempty"`
-	SkillDirs         []string               `json:"skill_dirs,omitempty"`
-	KnowledgeDir      string                 `json:"knowledge_dir,omitempty"`
-	ProviderOptions   map[string]interface{} `json:"provider_options,omitempty"`
-	ChatBufferSize    int                    `json:"chat_buffer_size,omitempty"`
-	ShowThinking      bool                   `json:"show_thinking,omitempty"`
-	TaskCheckpoint    bool                   `json:"task_checkpoint,omitempty"`
+	MCPServers        MCPConfig                `json:"mcp,omitempty"`
+	FallbackProviders []FallbackProviderConfig `json:"fallback_providers,omitempty"`
+	SkillDirs         []string                 `json:"skill_dirs,omitempty"`
+	KnowledgeDir      string                   `json:"knowledge_dir,omitempty"`
+	ProviderOptions   map[string]interface{}   `json:"provider_options,omitempty"`
+	ChatBufferSize    int                      `json:"chat_buffer_size,omitempty"`
+	ShowThinking      bool                     `json:"show_thinking,omitempty"`
+	TaskCheckpoint    bool                     `json:"task_checkpoint,omitempty"`
 	// ThinkingLevel is passed through to the provider as the thinking depth
 	// ("off", "low", "medium", "high", "maximum", "xhigh"); empty = provider default.
 	ThinkingLevel string `json:"thinking_level,omitempty"`
@@ -1435,6 +1435,7 @@ func FirstRunHint() string {
 // not-exist error) with FirstRunHint appended.
 func LoadConfig(filePath string) (*Config, error) {
 	var cfg Config
+	tightenUserConfigMode(filePath)
 
 	data, err := os.ReadFile(filePath)
 	switch {
@@ -1868,6 +1869,9 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		}
 		alias.MCPServers = MCPConfig{Servers: redacted}
 	}
+	// Deep-copy the fallback slice and every entry before clearing api_key so
+	// the original config (and its slice backing array) is never mutated.
+	alias.FallbackProviders = redactFallbackProviders(c.FallbackProviders)
 	return json.Marshal(alias)
 }
 

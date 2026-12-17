@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/model/openaimodel"
@@ -82,9 +82,13 @@ type OpenAIProvider struct {
 
 // CreateModel constructs an OpenAI-compatible model via the ADK v2
 // openaimodel package. BaseURL is only set when non-empty so the default
-// OpenAI endpoint is used otherwise.
+// OpenAI endpoint is used otherwise. SDK-level retries are disabled because
+// the shared provider attempt loop owns the retry budget and fallback order.
 func (p *OpenAIProvider) CreateModel(ctx context.Context, modelName, apiKey string) (model.LLM, error) {
-	cfg := &openaimodel.ClientConfig{APIKey: apiKey}
+	cfg := &openaimodel.ClientConfig{
+		APIKey:  apiKey,
+		Options: []option.RequestOption{option.WithMaxRetries(0)},
+	}
 	if p.BaseURL != "" {
 		cfg.BaseURL = p.BaseURL
 	}
@@ -399,23 +403,22 @@ func providerForName(provider, baseURL string) (LLMProvider, error) {
 // Gemini when the field is empty. When cfg.FallbackProviders is non-empty the
 // returned provider is a *FallbackProvider whose CreateModel yields a
 // fallback-aware model: per-request provider outages fall over to the next
-// provider in the chain (primary first) instead of failing the run.
+// provider in the chain (primary first) instead of failing the run. Each
+// fallback entry is resolved independently (its own provider/model/base_url
+// and optional key); broken entries are skipped with a warning. Without
+// fallbacks the provider is wrapped in a RetryProvider so a single-provider
+// model gets the same bounded transient retry attempt loop.
 func ProviderFactory(cfg *config.Config) (LLMProvider, error) {
-	primary, err := providerForName(cfg.Provider, cfg.BaseURL)
+	if len(cfg.FallbackProviders) == 0 {
+		primary, err := providerForName(cfg.Provider, cfg.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		return &RetryProvider{inner: primary}, nil
+	}
+	links, err := buildFallbackChain(cfg, providerForName)
 	if err != nil {
 		return nil, err
 	}
-	if len(cfg.FallbackProviders) == 0 {
-		return primary, nil
-	}
-	providers := []LLMProvider{primary}
-	for _, name := range cfg.FallbackProviders {
-		p, err := providerForName(name, cfg.BaseURL)
-		if err != nil {
-			log.Printf("fallback: skipping broken fallback provider %q: %v", name, err)
-			continue
-		}
-		providers = append(providers, p)
-	}
-	return &FallbackProvider{cfg: cfg, providers: providers}, nil
+	return &FallbackProvider{cfg: cfg, links: links}, nil
 }

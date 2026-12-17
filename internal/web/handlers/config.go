@@ -110,6 +110,14 @@ func (api *ConfigAPI) GetConfig(w http.ResponseWriter, r *http.Request) {
 	cfg.Channels.Discord.BotToken = ""
 	cfg.Channels.Discord.PairingCode = ""
 	cfg.Sidekick.APIKey = ""
+	// Fallback entries carry their own write-only api_key: report presence and
+	// blank the value. Config.MarshalJSON also deep-copies and redacts.
+	for i := range cfg.FallbackProviders {
+		if cfg.FallbackProviders[i].APIKey != "" {
+			cfg.FallbackProviders[i].HasAPIKey = true
+		}
+		cfg.FallbackProviders[i].APIKey = ""
+	}
 
 	_, statErr := os.Stat(path)
 	writable := statErr == nil
@@ -254,9 +262,20 @@ func (api *ConfigAPI) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Apply only the allowlisted keys, deep-merging nested object blocks so a
 	// partial update to e.g. loop_guard preserves its sibling fields.
+	// fallback_providers is handled separately below: its per-entry api_key is
+	// preserved/cleared by identity tuple, never by array index or deep merge.
 	for _, key := range editableConfigKeys {
+		if key == "fallback_providers" {
+			continue
+		}
 		if v, ok := req[key]; ok {
 			raw[key] = deepMergeValue(raw[key], v)
+		}
+	}
+	if v, ok := req["fallback_providers"]; ok {
+		if err := applyFallbackProvidersUpdate(raw, v); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
 		}
 	}
 
@@ -464,6 +483,11 @@ func validateConfigUpdate(req map[string]interface{}) error {
 			return fmt.Errorf("clear_vision_api_key must be a boolean")
 		}
 	}
+	if v, present := req["fallback_providers"]; present {
+		if _, err := parseFallbackProvidersUpdate(v); err != nil {
+			return err
+		}
+	}
 	// Media secret controls follow the same contract as api_key: values must
 	// be non-empty strings, clear flags must be booleans - otherwise the
 	// handler would silently no-op and report success.
@@ -498,19 +522,45 @@ func validateConfigUpdate(req map[string]interface{}) error {
 	return nil
 }
 
-// writeConfigFileAtomic writes data to path via a temp file + rename so a
-// crash mid-write cannot leave a truncated config behind.
+// writeConfigFileAtomic writes data to path via a unique 0600 temp file in the
+// destination directory + rename, so a crash mid-write cannot leave a truncated
+// config behind and a stale fixed-name temp file can never briefly hold new
+// secrets with loose permissions. The temp file is removed on any pre-rename
+// failure; the rename preserves 0600 on the final file.
 func writeConfigFileAtomic(path string, data []byte) error {
-	if dir := filepath.Dir(path); dir != "." {
+	dir := filepath.Dir(path)
+	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // editableKey reports whether key is in the editable allowlist.
@@ -551,4 +601,206 @@ func deepMergeValue(existing, incoming interface{}) interface{} {
 		merged[k] = deepMergeValue(merged[k], v)
 	}
 	return merged
+}
+
+// fallbackProviderNames is the provider enum accepted in fallback_providers
+// entries (matches config.DefaultModelForProvider's supported providers).
+var fallbackProviderNames = map[string]bool{
+	"gemini":            true,
+	"openai":            true,
+	"openai-compatible": true,
+}
+
+// fallbackIdentity is the identity tuple used to preserve or clear a stored
+// per-entry api_key. Matching is exact on these normalized strings (omitted
+// and explicit-empty model_name/base_url both normalize to ""); array index is
+// never used.
+type fallbackIdentity struct {
+	provider  string
+	modelName string
+	baseURL   string
+}
+
+type fallbackUpdateEntry struct {
+	isString  bool
+	provider  string
+	modelName string
+	baseURL   string
+	apiKey    string
+	hasAPIKey bool // an api_key field was supplied (non-empty)
+	clearKey  bool
+	key       fallbackIdentity
+}
+
+// parseFallbackProvidersUpdate validates a fallback_providers request value:
+// it must be an array of provider-name strings or structured objects with only
+// provider/model_name/base_url/api_key/clear_api_key. Unknown fields, wrong
+// types, missing/unknown providers, explicit empty api_key, and duplicate
+// incoming identity tuples are rejected fail-closed.
+func parseFallbackProvidersUpdate(v interface{}) ([]fallbackUpdateEntry, error) {
+	arr, ok := v.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("fallback_providers must be an array")
+	}
+	entries := make([]fallbackUpdateEntry, 0, len(arr))
+	seen := make(map[fallbackIdentity]bool, len(arr))
+	for i, item := range arr {
+		e, err := parseFallbackProviderEntry(item)
+		if err != nil {
+			return nil, fmt.Errorf("fallback_providers[%d]: %w", i, err)
+		}
+		if seen[e.key] {
+			return nil, fmt.Errorf("fallback_providers[%d]: duplicate entry for provider %q", i, e.provider)
+		}
+		seen[e.key] = true
+		entries = append(entries, e)
+	}
+	return entries, nil
+}
+
+func parseFallbackProviderEntry(item interface{}) (fallbackUpdateEntry, error) {
+	switch t := item.(type) {
+	case string:
+		if t == "" || !fallbackProviderNames[t] {
+			return fallbackUpdateEntry{}, fmt.Errorf("invalid fallback provider %q: must be gemini, openai, or openai-compatible", t)
+		}
+		return fallbackUpdateEntry{
+			isString: true,
+			provider: t,
+			key:      fallbackIdentity{provider: t},
+		}, nil
+	case map[string]interface{}:
+		var e fallbackUpdateEntry
+		providerSeen := false
+		for k, val := range t {
+			switch k {
+			case "provider":
+				s, ok := val.(string)
+				if !ok {
+					return fallbackUpdateEntry{}, fmt.Errorf("provider must be a string")
+				}
+				if s == "" || !fallbackProviderNames[s] {
+					return fallbackUpdateEntry{}, fmt.Errorf("invalid fallback provider %q: must be gemini, openai, or openai-compatible", s)
+				}
+				e.provider = s
+				providerSeen = true
+			case "model_name":
+				s, ok := val.(string)
+				if !ok {
+					return fallbackUpdateEntry{}, fmt.Errorf("model_name must be a string")
+				}
+				e.modelName = s
+			case "base_url":
+				s, ok := val.(string)
+				if !ok {
+					return fallbackUpdateEntry{}, fmt.Errorf("base_url must be a string")
+				}
+				e.baseURL = s
+			case "api_key":
+				s, ok := val.(string)
+				if !ok {
+					return fallbackUpdateEntry{}, fmt.Errorf("api_key must be a non-empty string to set a new key")
+				}
+				if s == "" {
+					return fallbackUpdateEntry{}, fmt.Errorf("api_key must be a non-empty string to set a new key")
+				}
+				e.apiKey = s
+				e.hasAPIKey = true
+			case "clear_api_key":
+				b, ok := val.(bool)
+				if !ok {
+					return fallbackUpdateEntry{}, fmt.Errorf("clear_api_key must be a boolean")
+				}
+				e.clearKey = b
+			default:
+				return fallbackUpdateEntry{}, fmt.Errorf("unknown field %q", k)
+			}
+		}
+		if !providerSeen {
+			return fallbackUpdateEntry{}, fmt.Errorf("provider is required")
+		}
+		e.key = fallbackIdentity{provider: e.provider, modelName: e.modelName, baseURL: e.baseURL}
+		return e, nil
+	default:
+		return fallbackUpdateEntry{}, fmt.Errorf("entry must be a provider name string or an object")
+	}
+}
+
+// existingFallbackEntry is the stored shape of one raw config.json
+// fallback_providers element, used only for tuple-based key matching.
+type existingFallbackEntry struct {
+	apiKey string
+	key    fallbackIdentity
+}
+
+func existingFallbackEntries(raw interface{}) []existingFallbackEntry {
+	arr, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]existingFallbackEntry, 0, len(arr))
+	for _, item := range arr {
+		switch t := item.(type) {
+		case string:
+			out = append(out, existingFallbackEntry{key: fallbackIdentity{provider: t}})
+		case map[string]interface{}:
+			provider, _ := t["provider"].(string)
+			modelName, _ := t["model_name"].(string)
+			baseURL, _ := t["base_url"].(string)
+			apiKey, _ := t["api_key"].(string)
+			out = append(out, existingFallbackEntry{
+				apiKey: apiKey,
+				key:    fallbackIdentity{provider: provider, modelName: modelName, baseURL: baseURL},
+			})
+		}
+	}
+	return out
+}
+
+// applyFallbackProvidersUpdate replaces raw["fallback_providers"] with the
+// validated incoming entries, preserving/clearing per-entry api_key by exact
+// identity tuple (provider, model_name, base_url). Legacy string entries stay
+// strings and carry no key. clear_api_key and has_api_key are never persisted.
+// Ambiguous matches against duplicate stored tuples fail closed.
+func applyFallbackProvidersUpdate(raw map[string]interface{}, v interface{}) error {
+	entries, err := parseFallbackProvidersUpdate(v)
+	if err != nil {
+		return err
+	}
+	matches := make(map[fallbackIdentity][]existingFallbackEntry)
+	for _, ex := range existingFallbackEntries(raw["fallback_providers"]) {
+		matches[ex.key] = append(matches[ex.key], ex)
+	}
+	out := make([]interface{}, 0, len(entries))
+	for i, e := range entries {
+		matched := matches[e.key]
+		if len(matched) > 1 {
+			return fmt.Errorf("fallback_providers[%d]: ambiguous existing entries for provider %q (duplicate identity tuple)", i, e.provider)
+		}
+		if e.isString {
+			out = append(out, e.provider)
+			continue
+		}
+		obj := map[string]interface{}{"provider": e.provider}
+		if e.modelName != "" {
+			obj["model_name"] = e.modelName
+		}
+		if e.baseURL != "" {
+			obj["base_url"] = e.baseURL
+		}
+		storedKey := ""
+		if !e.clearKey {
+			if e.hasAPIKey {
+				storedKey = e.apiKey
+			} else if len(matched) == 1 {
+				storedKey = matched[0].apiKey
+			}
+		}
+		if storedKey != "" {
+			obj["api_key"] = storedKey
+		}
+		out = append(out, obj)
+	}
+	raw["fallback_providers"] = out
+	return nil
 }

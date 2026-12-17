@@ -55,6 +55,26 @@ func currentModelFunc(llm model.LLM) func() model.LLM {
 	return func() model.LLM { return llm }
 }
 
+// buildVisionModel creates the legacy vision model from a single-provider
+// config copy (FallbackProviders cleared) so the vision model can never be a
+// *FallbackModel even when the primary chat model has a fallback chain. The
+// resolve hook keeps the vision provider precedence (explicit vision_provider,
+// vision_base_url -> OpenAI-compatible, else primary).
+func buildVisionModel(ctx context.Context, cfg *config.Config, resolve func(LLMProvider, *config.Config) LLMProvider) (model.LLM, error) {
+	visionCfg := *cfg
+	visionCfg.FallbackProviders = nil
+	mainProvider, err := ProviderFactory(&visionCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create vision provider: %w", err)
+	}
+	vp := resolve(mainProvider, &visionCfg)
+	vKey := cfg.APIKey
+	if cfg.VisionAPIKey != "" {
+		vKey = cfg.VisionAPIKey
+	}
+	return vp.CreateModel(ctx, cfg.VisionModel, vKey)
+}
+
 // buildSidekickConfig returns a *config.Config that selects the sidekick's
 // model: each sidekick override (provider/model/base_url/api_key) falls back
 // to the primary config when empty. The primary's fallback_providers chain is
@@ -2472,8 +2492,8 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 	// fails over per-request. Log the chain once at startup so an outage
 	// that later falls over is attributable, not mysterious.
 	if len(cfg.FallbackProviders) > 0 && log != nil {
-		log(fmt.Sprintf("fallback: primary=%s with %d fallback provider(s) %v",
-			cfg.Provider, len(cfg.FallbackProviders), cfg.FallbackProviders))
+		log(fmt.Sprintf("fallback: primary=%s with %d fallback provider(s): %s",
+			normalizeProviderName(cfg.Provider), len(cfg.FallbackProviders), formatFallbackChainForLog(cfg)))
 	}
 	modelName := cfg.EffectiveModelName()
 	model, err := provider.CreateModel(ctx, modelName, cfg.APIKey)
@@ -2573,14 +2593,11 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 	// Vision model for the legacy path (non-vision main models), when configured.
 	// The provider is selected by deps.ResolveVisionProviderFn: an explicit
 	// vision_provider wins, a vision_base_url alone forces an OpenAI-compatible
-	// endpoint, and otherwise the primary provider serves the vision model.
+	// endpoint, and otherwise the primary provider serves the vision model. The
+	// vision model never gets a fallback chain: build its provider from a
+	// single-provider config copy (FallbackProviders cleared).
 	if cfg.VisionModel != "" && cfg.VisionModel != modelName {
-		vp := deps.ResolveVisionProviderFn(provider, cfg)
-		vKey := cfg.APIKey
-		if cfg.VisionAPIKey != "" {
-			vKey = cfg.VisionAPIKey
-		}
-		if vm, err := vp.CreateModel(ctx, cfg.VisionModel, vKey); err == nil {
+		if vm, err := buildVisionModel(ctx, cfg, deps.ResolveVisionProviderFn); err == nil {
 			vision.VisionModelLLM = vm
 		}
 	}
