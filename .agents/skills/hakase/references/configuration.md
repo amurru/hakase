@@ -23,7 +23,14 @@
     "apply_to": []
   },
   "mcp_server_url": "http://localhost:9223/mcp",
-  "fallback_providers": ["openai"],
+  "fallback_providers": [
+    {
+      "provider": "openai",
+      "model_name": "gpt-5.6-terra",
+      "base_url": "",
+      "api_key": "your_openai_api_key"
+    }
+  ],
   "skill_dirs": [],
   "knowledge_dir": "",
   "provider_options": {},
@@ -68,7 +75,31 @@
 | `openai-compatible` | `gpt-4o-mini` | use `base_url` (e.g. Ollama `/v1`); api_key optional |
 
 Empty `provider` defaults to `gemini`. `fallback_providers` is an ordered list tried if
-the primary fails.
+the primary fails. Entries may be legacy provider-name strings (`"openai"`) or
+structured objects `{provider, model_name, base_url, api_key}`:
+
+- Each fallback leg uses its own `model_name` or the provider default (never the
+  primary model or `summary_model` / `CreateModel` overrides; `openai-compatible`
+  requires an explicit `model_name`). `base_url` comes from the entry, or from
+  the primary only when the provider matches.
+- Per-entry `api_key` is used when set. A keyless entry inherits the primary key
+  ONLY when its provider matches the primary provider (empty primary = `gemini`);
+  a keyless different-provider entry is skipped with a warning naming
+  provider/model and the next entry is tried.
+- `api_key` is write-only in the config API: `GET /api/config` returns
+  `has_api_key` presence only, and `PUT` preserves/clears keys by the
+  `(provider, model_name, base_url)` tuple. The Settings view keeps the legacy
+  comma editor for all-string chains and shows structured entries read-only
+  (preserving the array exactly); the full chain editor is a separate lane.
+- The vision model path never uses the fallback chain (explicit `vision_provider`
+  / `vision_base_url` precedence is unchanged).
+- Pre-output transient provider failures (429/5xx and allowlisted network/timeout/
+  server/rate-limit classes) retry once per leg with context-aware 500ms backoff
+  under a hard cap of 5 provider attempts per model call. Unknown, parse,
+  policy/guard/validation/auth, 4xx, and context errors are never retried, and
+  nothing is retried after the first response is yielded. Delegated sub-agents
+  rerun once only after a zero-tool, zero-response transient failure, with
+  total delegate reruns capped at 3 including repairs.
 
 ## Environment variables
 

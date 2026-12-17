@@ -790,7 +790,7 @@ When `model_name` is empty, the provider's default model is used. `openai-compat
 **Environment overrides**: `HAKASE_*` environment variables win over `config.json` values. Boolean overrides (`HAKASE_DEBUG`, `HAKASE_SEARCH_EXPANSION`, `HAKASE_SIDEKICK_ENABLED`, `HAKASE_TELEGRAM_ENABLED`, `HAKASE_MEMORY_ENABLED`) accept `1`/`0`, `true`/`false`, or `yes`/`no`, case-insensitive. Numeric overrides (`HAKASE_MAX_OUTPUT_TOKENS`, `HAKASE_MEMORY_MAX_PROMPT_CHARS`, `HAKASE_MEMORY_MAX_NOTES`) accept positive integers (`HAKASE_MAX_OUTPUT_TOKENS` is capped at `2147483647` — the config field is int32). Anything else fails config load with an error naming the variable — invalid values are never silently coerced to a default. A *set but empty* variable (`HAKASE_DEBUG=`) counts as unset, matching POSIX convention: profiles and service units routinely export variables empty, and an empty string is not an attempted value for any override.
 
 - `base_url` -- Base URL for OpenAI-compatible endpoints (e.g. `http://localhost:11434/v1` for Ollama). Ignored when empty; used only by the `openai` / `openai-compatible` providers.
-- `fallback_providers` -- Optional ordered list of provider names to try if the primary provider fails (e.g. `["openai"]`). Empty by default.
+- `fallback_providers` -- Optional ordered fallback chain. Entries are legacy provider-name strings (`["openai"]`) or structured objects `{provider, model_name, base_url, api_key}` (see [Fallback chains and transient retries](#fallback-chains-and-transient-retries)). Empty by default.
 - `provider_options` -- Optional map of provider-specific settings. Reserved for future use.
 - `instruction` - Optional, additional customization rendered into the agent instructions as a `USER CONFIG INSTRUCTION` section (alongside the discovered `AGENTS.md` context). It is not a replacement for the built-in system prompts - it only adds.
 - `instruction_files` - Optional list of extra context files merged into the project context (see [Project Context Files](#project-context-files-agentsmd)): absolute paths, `~/`-prefixed paths, project-relative paths, or `http(s)://` URLs.
@@ -814,6 +814,35 @@ When `model_name` is empty, the provider's default model is used. `openai-compat
 - `auth` - Web server auth tuning: `allow_insecure_cookie` (permit the session cookie without the `Secure` flag on non-loopback plain-HTTP; the `--insecure-cookie` CLI flag overrides it).
 - `thinking_level` - Thinking budget hint for models that support it (editable in the web UI Settings view).
 - `chat_buffer_size` / `show_thinking` / `task_checkpoint` - TUI chat history size, thinking display default, and task checkpointing toggles.
+
+#### Fallback chains and transient retries
+
+`fallback_providers` accepts an ordered mixed list of legacy provider-name strings and structured entries, for example:
+
+```json
+{
+  "provider": "gemini",
+  "model_name": "gemini-3.7-flash",
+  "api_key": "your_gemini_api_key",
+  "fallback_providers": [
+    {
+      "provider": "openai",
+      "model_name": "gpt-5.6-terra",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "your_openai_api_key"
+    },
+    { "provider": "gemini", "model_name": "gemini-3.7-flash" }
+  ]
+}
+```
+
+- Legacy string entries (`"openai"`, `"gemini"`, `"openai-compatible"`) remain supported forever and follow the same resolution rules as objects with only `provider` set.
+- Each fallback leg resolves independently. It uses its own `model_name` when set, otherwise the provider default (`openai-compatible` has no default and is skipped with a warning if `model_name` is empty). Fallback legs never use the primary model or `summary_model` / `CreateModel` overrides; those apply only to the primary leg.
+- `base_url` comes from the entry when set; otherwise a same-provider fallback inherits the primary `base_url` while a different-provider fallback uses the provider default endpoint.
+- `api_key` is write-only per entry. A keyless entry inherits the primary effective key ONLY when its provider equals the normalized primary provider (empty primary counts as `gemini`); a different-provider entry without a key is skipped with a warning naming provider/model (never the secret), e.g. `fallback: skipping fallback provider openai (gpt-5.6-terra): missing api_key`, and the next entry is tried. Startup logging lists provider names and models only, never keys or base URLs.
+- The legacy vision model path never receives a fallback chain: the vision provider is always built from a single-provider config, regardless of `fallback_providers`; explicit `vision_provider` / `vision_base_url` precedence is unchanged.
+- Bound retry behavior: allowlisted pre-output transient provider failures (typed HTTP 429 and 500/502/503/504/529, network connection lost/reset/broken pipe/unexpected EOF, request timeout, server_error/overloaded/rate limit/too many requests/temporarily unavailable) retry once per leg after a context-aware 500ms backoff. A single model call is hard-capped at `MaxProviderAttemptsPerModelCall = 5` provider attempts across fallback legs and retries. Unknown error classes, tool-call JSON/parse errors, policy/safety/guard/validation/auth/4xx errors, context cancellation/deadline, and any error after the stream began are never retried. Delegated sub-agents allow at most one transient rerun, and only when the failed attempt executed zero tool calls and yielded zero model responses; total delegate reruns are capped at 3 including repair attempts (at most 4 sub-agent runs) with repair branches taking precedence.
+- Config API and UI: per-entry `api_key` values are redacted from `GET /api/config` (`has_api_key` reports presence); `PUT /api/config` preserves or clears keys by exact identity tuple `(provider, model_name, base_url)` and rejects duplicate tuples, unknown fields, and invalid shapes with HTTP 400. The Settings view keeps the existing comma editor for legacy all-string chains and shows structured entries as a read-only summary, preserving the exact array through unrelated saves; a full in-app fallback-chain editor is deferred to a separate Settings UI lane.
 
 ### Sidekick configuration
 
