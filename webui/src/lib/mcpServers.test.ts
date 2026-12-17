@@ -96,6 +96,27 @@ describe('parseTimeoutInput', () => {
     }
   })
 
+  it('rejects values beyond MAX_SAFE_INTEGER', () => {
+    const cases: unknown[] = [
+      '9007199254740992',
+      '999999999999999999999',
+      Number.MAX_SAFE_INTEGER + 1,
+    ]
+    for (const value of cases) {
+      const res = parseTimeoutInput(value, field)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error).toContain(field)
+    }
+    expect(parseTimeoutInput(String(Number.MAX_SAFE_INTEGER), field)).toEqual({
+      ok: true,
+      value: Number.MAX_SAFE_INTEGER,
+    })
+    expect(parseTimeoutInput(Number.MAX_SAFE_INTEGER, field)).toEqual({
+      ok: true,
+      value: Number.MAX_SAFE_INTEGER,
+    })
+  })
+
   it('names the given field in the error', () => {
     const res = parseTimeoutInput('bad', 'call_timeout_ms')
     expect(res.ok).toBe(false)

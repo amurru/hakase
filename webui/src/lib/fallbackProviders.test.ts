@@ -103,6 +103,27 @@ describe('rowsFromConfig', () => {
     expect(rows[2]).toMatchObject({ provider: 'gemini', model_name: '' })
   })
 
+  it('preserves the raw untrimmed stored tuple in original_identity', () => {
+    const raw = [
+      {
+        provider: 'openai',
+        model_name: ' gpt-4o ',
+        base_url: ' https://a.example/v1 ',
+        has_api_key: true,
+      },
+    ]
+    const rows = rowsFromConfig(raw)
+    expect(rows[0].original_identity).toEqual({
+      provider: 'openai',
+      model_name: ' gpt-4o ',
+      base_url: ' https://a.example/v1 ',
+    })
+    // Serialization trims, so the stored key tuple would no longer match:
+    // the editor must warn, while unrelated saves still omit the chain.
+    expect(fallbackKeyReentryWarning(rows[0])).not.toBe('')
+    expect(fallbackChainPatch(rows, raw)).toEqual({ include: false })
+  })
+
   it('returns [] for non-array or unknown input and skips invalid elements', () => {
     expect(rowsFromConfig(undefined)).toEqual([])
     expect(rowsFromConfig('openai')).toEqual([])
@@ -475,6 +496,21 @@ describe('fallbackChainPatch', () => {
     expect(json).not.toContain('has_api_key')
     expect(json).not.toContain('has_stored_key')
     expect(json).not.toContain('clear_api_key')
+  })
+
+  it('never forces a key-only include from draft or clear fields on legacy rows', () => {
+    const legacy = rowsFromConfig(['openai'])
+    expect(legacy[0].legacy).toBe(true)
+    const withDraft = [{ ...legacy[0], api_key_input: 'sk-ignored' }]
+    expect(fallbackChainPatch(withDraft, ['openai'])).toEqual({ include: false })
+    const withClear = [{ ...legacy[0], clear_api_key: true }]
+    expect(fallbackChainPatch(withClear, ['openai'])).toEqual({ include: false })
+    // A structural change still includes the array, with the row serialized as a string.
+    const withProviderEdit = [{ ...legacy[0], provider: 'gemini', api_key_input: 'sk-ignored' }]
+    expect(fallbackChainPatch(withProviderEdit, ['openai'])).toEqual({
+      include: true,
+      value: ['gemini'],
+    })
   })
 
   it('sends [] when all rows are removed from a non-empty chain', () => {

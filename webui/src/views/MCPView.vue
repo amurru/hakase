@@ -623,8 +623,9 @@ onUnmounted(() => {
               min="0"
               step="1000"
               placeholder="10000"
+              aria-describedby="srv-timeout-help"
             />
-            <p class="text-xs text-muted-foreground">
+            <p id="srv-timeout-help" class="text-xs text-muted-foreground">
               HTTP request bound (connect, initialize, tools list). 0 or empty means default (10s).
             </p>
           </div>
@@ -638,8 +639,9 @@ onUnmounted(() => {
               min="0"
               step="1000"
               placeholder="30000"
+              aria-describedby="srv-call-timeout-help"
             />
-            <p class="text-xs text-muted-foreground">
+            <p id="srv-call-timeout-help" class="text-xs text-muted-foreground">
               Deadline for each tool call. 0 or empty means default (30s).
             </p>
           </div>

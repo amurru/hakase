@@ -51,7 +51,7 @@ export function parseTimeoutInput(value: unknown, fieldName: string): TimeoutPar
     return { ok: true, value: parsed }
   }
   if (typeof value === 'number') {
-    if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0) {
+    if (!Number.isSafeInteger(value) || value < 0) {
       return { ok: false, error: `${fieldName} must be a non-negative whole number` }
     }
     return { ok: true, value }

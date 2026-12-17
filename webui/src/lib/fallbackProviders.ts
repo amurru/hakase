@@ -81,11 +81,14 @@ function identityKey(id: FallbackIdentity): string {
   return `${id.provider}\u0000${id.model_name}\u0000${id.base_url}`
 }
 
-function sameIdentity(a: FallbackIdentity, b: FallbackIdentity): boolean {
+// sameIdentity compares an already-normalized current identity against a
+// stored identity without normalizing the latter: the server matches stored
+// keys on the exact untrimmed tuple, so whitespace differences matter.
+function sameIdentity(current: FallbackIdentity, original: FallbackIdentity): boolean {
   return (
-    a.provider.trim() === b.provider.trim() &&
-    a.model_name.trim() === b.model_name.trim() &&
-    a.base_url.trim() === b.base_url.trim()
+    current.provider === original.provider &&
+    current.model_name === original.model_name &&
+    current.base_url === original.base_url
   )
 }
 
@@ -122,10 +125,12 @@ export function rowsFromConfig(raw: unknown): FallbackChainRow[] {
         has_stored_key: entry.has_api_key === true,
         api_key_input: '',
         clear_api_key: false,
+        // Keep the raw stored tuple: the server preserves keys by exact
+        // (untrimmed) match, while serialization trims fields.
         original_identity: {
-          provider: provider.trim(),
-          model_name: modelName.trim(),
-          base_url: baseURL.trim(),
+          provider,
+          model_name: modelName,
+          base_url: baseURL,
         },
       })
     }
@@ -276,8 +281,10 @@ export function fallbackChainPatch(
   rows: FallbackChainRow[],
   originalRaw: unknown,
 ): FallbackChainPatch {
+  // Legacy rows serialize to a plain string and never carry key controls, so
+  // a stray draft/clear on a legacy row must not force a key-only include.
   const hasKeyAction = rows.some(
-    (r) => r.clear_api_key || r.api_key_input.trim() !== '',
+    (r) => !r.legacy && (r.clear_api_key || r.api_key_input.trim() !== ''),
   )
   const serialized = rows.map(serializeFallbackEntry)
   if (!hasKeyAction) {
