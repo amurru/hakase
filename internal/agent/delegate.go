@@ -216,6 +216,7 @@ type delegationReporter struct {
 	parentTaskID  string
 	startedAt     time.Time
 	textBuf       strings.Builder
+	thoughtBuf    strings.Builder
 	toolStart     map[string]delegationOpenCall // call id -> open call
 	openOrder     []string                      // open call ids in opening order (name fallback matching)
 	callSeq       int
@@ -279,30 +280,79 @@ func (r *delegationReporter) flushText() {
 }
 
 // text buffers a model text chunk, flushing on newlines or when the buffer is
-// large enough to be readable.
+// large enough to be readable. A pending thought buffer flushes first so the
+// log keeps arrival order.
 func (r *delegationReporter) text(chunk string) {
+	r.flushThought()
 	r.textBuf.WriteString(chunk)
 	if strings.Contains(chunk, "\n") || r.textBuf.Len() >= 240 {
 		r.flushText()
 	}
 }
 
-// thought streams a thinking chunk, truncated to keep the log pane usable.
+// emitThought sends one coalesced thinking segment to the transports and
+// canvas.
+func (r *delegationReporter) emitThought(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	notifyDelegation("thinking", r.taskID, r.agent, Truncate(msg, 240))
+	r.graph(interfaces.GraphEvent{
+		Type:   interfaces.GraphAgentThought,
+		NodeID: r.taskID,
+		Text:   interfaces.TruncateUTF8(msg, interfaces.GraphTextCap),
+	})
+}
+
+// splitThoughtSegment returns the next displayable thought segment (up to a
+// newline or 240 runes) and the unconsumed remainder.
+func splitThoughtSegment(s string) (segment, rest string) {
+	runes := []rune(s)
+	if len(runes) == 0 {
+		return "", ""
+	}
+	limit := len(runes)
+	if limit > 240 {
+		limit = 240
+	}
+	for i, r := range runes[:limit] {
+		if r == '\n' {
+			return strings.TrimSpace(string(runes[:i])), strings.TrimSpace(string(runes[i+1:]))
+		}
+	}
+	return strings.TrimSpace(string(runes[:limit])), strings.TrimSpace(string(runes[limit:]))
+}
+
+// flushThought emits the buffered thinking text as readable segments instead
+// of one log line per provider delta.
+func (r *delegationReporter) flushThought() {
+	if r.thoughtBuf.Len() == 0 {
+		return
+	}
+	rest := strings.TrimSpace(r.thoughtBuf.String())
+	r.thoughtBuf.Reset()
+	for rest != "" {
+		segment, next := splitThoughtSegment(rest)
+		r.emitThought(segment)
+		rest = next
+	}
+}
+
+// thought buffers a thinking chunk and flushes on newlines or when the buffer
+// reaches a readable size, coalescing the tiny provider deltas into fewer log
+// events (R: avoids a storm of per-token "thinking" lines in the TUI).
 func (r *delegationReporter) thought(chunk string) {
-	trimmed := strings.TrimSpace(chunk)
-	if trimmed != "" {
-		notifyDelegation("thinking", r.taskID, r.agent, Truncate(trimmed, 240))
-		r.graph(interfaces.GraphEvent{
-			Type:   interfaces.GraphAgentThought,
-			NodeID: r.taskID,
-			Text:   interfaces.TruncateUTF8(trimmed, interfaces.GraphTextCap),
-		})
+	r.thoughtBuf.WriteString(chunk)
+	if strings.Contains(chunk, "\n") || r.thoughtBuf.Len() >= 240 {
+		r.flushThought()
 	}
 }
 
 // toolCall records the start of a tool call and reports it. callID comes from
 // the provider when available and is synthesized otherwise.
 func (r *delegationReporter) toolCall(callID, name string, args map[string]interface{}) {
+	r.flushThought()
 	r.flushText()
 	if callID == "" {
 		r.callSeq++
@@ -374,6 +424,7 @@ func (r *delegationReporter) toolResult(callID, name string, response map[string
 }
 
 func (r *delegationReporter) finish(status string, err error, summary string) {
+	r.flushThought()
 	r.flushText()
 	errText := ""
 	if err != nil {
@@ -553,17 +604,19 @@ func (st *delegateRunState) afterModel() llmagent.AfterModelCallback {
 }
 
 // foldPartsLocked folds one response's parts into summary, reporter, and
-// guard. Caller holds st.mu; the bool result reports a guard abort.
+// guard. Caller holds st.mu; the bool result reports a guard abort. Thought
+// parts are reporter-only: they must never enter the delegated summary that
+// is returned to the parent orchestrator.
 func (st *delegateRunState) foldPartsLocked(parts []*genai.Part) bool {
 	for _, part := range parts {
 		if part == nil || part.Text == "" {
 			continue
 		}
-		st.summary.WriteString(part.Text)
 		if part.Thought {
 			st.reporter.thought(part.Text)
 			continue
 		}
+		st.summary.WriteString(part.Text)
 		if reason := st.guard.Feed(part.FunctionCall != nil, part.Text); reason != "" && st.abortReason == "" {
 			st.abortReason = reason
 		}

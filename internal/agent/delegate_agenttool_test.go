@@ -255,8 +255,8 @@ func TestDelegateRunStateCallbacks(t *testing.T) {
 		t.Errorf("summary = %q, want %q (aggregate not re-counted)", got, "chunk answer")
 	}
 
-	// Non-streaming: a complete response with no prior partials accumulates,
-	// thoughts included.
+	// Non-streaming: a complete response with no prior partials accumulates
+	// only non-thought text; reasoning must not leak into the parent summary.
 	fresh := &delegateRunState{reporter: reporter, agentLabel: "tester", guard: GuardDefaults(config.LoopGuardConfig{}), touch: func() {}}
 	whole := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
 		{Text: "whole turn"},
@@ -266,8 +266,23 @@ func TestDelegateRunStateCallbacks(t *testing.T) {
 		t.Fatalf("afterModel non-streaming: %v", err)
 	}
 	got := fresh.summaryString()
-	if !strings.Contains(got, "whole turn") || !strings.Contains(got, "internal thought") {
-		t.Errorf("summary = %q, want thought and answer text folded", got)
+	if got != "whole turn" {
+		t.Errorf("summary = %q, want only non-thought text %q", got, "whole turn")
+	}
+
+	// Streaming: streamed thought partials are likewise excluded from the
+	// summary while answer chunks accumulate.
+	streamThoughts := &delegateRunState{reporter: reporter, agentLabel: "tester", guard: GuardDefaults(config.LoopGuardConfig{}), touch: func() {}}
+	thoughtChunk := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "pondering ", Thought: true}}}, Partial: true}
+	if _, err := streamThoughts.afterModel()(&cbCtx{}, thoughtChunk, nil); err != nil {
+		t.Fatalf("afterModel thought partial: %v", err)
+	}
+	answerChunk := &model.LLMResponse{Content: genai.NewContentFromText("answer", genai.RoleModel), Partial: true}
+	if _, err := streamThoughts.afterModel()(&cbCtx{}, answerChunk, nil); err != nil {
+		t.Fatalf("afterModel answer partial: %v", err)
+	}
+	if got := streamThoughts.summaryString(); got != "answer" {
+		t.Errorf("streamed summary = %q, want %q (thoughts excluded)", got, "answer")
 	}
 
 	at := st.afterTool()
