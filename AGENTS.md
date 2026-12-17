@@ -63,6 +63,19 @@ pnpm --dir webui test
 - Tests write `logs/exec-audit.jsonl` under `cmd/hakase/` and `internal/agent/`; `logs/` dirs are gitignored runtime artifacts, never commit them.
 - Never commit runtime artifacts: `config.json`, `tasks.json`, `sessions/`, `outputs/`, `downloads/`, `.venv/`, `.hakase-tmp/`, `webui/dist/`, `internal/web/dist/`, root `hakase` binary, `.hakase/` state.
 
+## Documentation ownership
+
+The house convention stays `docs/<feature>/` (spec.md, plan.md, tasks.md) - the project owns that layout, not the global role split. Ownership of the rest follows the workflow roles:
+
+- **planner** - `docs/<feature>/spec.md` and `plan.md`, or `.agent/plans/` for working blueprints when the global planner permission does not cover the project path.
+- **architect** - `docs/architecture/` for ADRs.
+- **reviewer** - `docs/qa/` for review and test reports.
+- **security-auditor** - `docs/security/` for durable security reports.
+- **support-writer** - `docs/README.md`, `docs/DEVELOPMENT.md`, `docs/ROADMAP.md`, `CHANGELOG.md`, `README.md`, and general documentation.
+- **implementer** - code, tests, and the `tasks.md` execution log.
+
+`docs/README.md` is the documentation index. The tracker (GitHub issues) is the durable backlog; session plan state belongs in a plan file, not duplicated into docs.
+
 ## Workflow
 
 - Branch off `main`, PRs target `main`. Agent branches use `ai/<tool>/<issue>-<slug>`. One logical change per PR.
