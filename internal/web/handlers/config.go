@@ -77,6 +77,7 @@ type ConfigResponse struct {
 // ever receiving a secret.
 func (api *ConfigAPI) GetConfig(w http.ResponseWriter, r *http.Request) {
 	path := resolveConfigPath("config.json")
+	tightenUserConfigMode(path)
 
 	cfg, err := config.LoadConfig(path)
 	if err != nil {
@@ -218,6 +219,7 @@ func (api *ConfigAPI) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := resolveConfigPath("config.json")
+	tightenUserConfigMode(path)
 
 	// Load the existing file as a generic map so untouched keys are preserved.
 	raw := map[string]interface{}{}
@@ -523,7 +525,10 @@ func validateConfigUpdate(req map[string]interface{}) error {
 }
 
 // writeConfigFileAtomic writes data to path via a temp file + rename so a
-// crash mid-write cannot leave a truncated config behind.
+// crash mid-write cannot leave a truncated config behind. The temp file is
+// created 0600 (and explicitly chmod'd in case a stale .tmp already existed)
+// because config.json carries provider/channel secrets; the rename preserves
+// that mode on the final file.
 func writeConfigFileAtomic(path string, data []byte) error {
 	if dir := filepath.Dir(path); dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -531,10 +536,54 @@ func writeConfigFileAtomic(path string, data []byte) error {
 		}
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// isUserConfigPath reports whether path is the user-level
+// <HAKASE_HOME>/config.json file that the server owns. Project-scoped
+// ./config.json is deliberately excluded on load because it may be a
+// checked-in repository file shared by the project.
+func isUserConfigPath(path string) bool {
+	home := config.HakaseHome()
+	if home == "" {
+		return false
+	}
+	userCfg, err := filepath.Abs(filepath.Join(home, "config.json"))
+	if err != nil {
+		return false
+	}
+	target, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(target) == filepath.Clean(userCfg)
+}
+
+// tightenUserConfigMode removes group/other (and owner-exec) permission bits
+// from an existing user-level config file before it is loaded/saved, restoring
+// 0600 when a user's manual hardening was lost or an old file was created
+// world-readable. Project-scoped config files are left untouched on load (a
+// save still replaces them 0600 via writeConfigFileAtomic).
+func tightenUserConfigMode(path string) {
+	if !isUserConfigPath(path) {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if info.Mode().Perm()&^os.FileMode(0o600) == 0 {
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		log.Printf("config: warning: could not tighten permissions on %s: %v", path, err)
+	}
 }
 
 // editableKey reports whether key is in the editable allowlist.

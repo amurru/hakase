@@ -1,0 +1,97 @@
+package handlers
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func configFilePerm(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.Mode().Perm()
+}
+
+// A PUT save writes config.json (which carries provider/channel secrets) with
+// 0600 even when the existing file and a stale temp file were 0644.
+func TestUpdateConfigSaveTightensFileModeTo0600(t *testing.T) {
+	t.Setenv("HAKASE_HOME", t.TempDir())
+	path := writeTestConfig(t, `{"provider":"gemini"}`)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod existing config 0644: %v", err)
+	}
+	staleTmp := path + ".tmp"
+	if err := os.WriteFile(staleTmp, []byte("stale"), 0o644); err != nil {
+		t.Fatalf("write stale tmp: %v", err)
+	}
+	if err := os.Chmod(staleTmp, 0o644); err != nil {
+		t.Fatalf("chmod stale tmp 0644: %v", err)
+	}
+	setTestConfigPath(t, path)
+
+	rec := putConfigBody(t, `{"provider":"gemini"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config = %d: %s", rec.Code, rec.Body.String())
+	}
+	if perm := configFilePerm(t, path); perm != 0o600 {
+		t.Errorf("config file mode after PUT = %04o, want 0600", perm)
+	}
+	if _, err := os.Stat(staleTmp); err == nil {
+		t.Error("stale temp file still exists after successful atomic rename")
+	}
+}
+
+// Loading the user-level <HAKASE_HOME>/config.json tightens a pre-existing
+// loose mode to 0600.
+func TestGetConfigTightensUserConfigMode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HAKASE_HOME", home)
+	path := filepath.Join(home, "config.json")
+	if err := os.WriteFile(path, []byte(`{"provider":"gemini"}`), 0o644); err != nil {
+		t.Fatalf("write user config: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod user config 0644: %v", err)
+	}
+	setTestConfigPath(t, path)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	rec := httptest.NewRecorder()
+	(&ConfigAPI{}).GetConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config = %d: %s", rec.Code, rec.Body.String())
+	}
+	if perm := configFilePerm(t, path); perm != 0o600 {
+		t.Errorf("user config file mode after GET = %04o, want 0600", perm)
+	}
+}
+
+// A project-scoped config.json (not <HAKASE_HOME>/config.json) is not chmod'd
+// on load because it may be a checked-in repository file.
+func TestGetConfigLeavesProjectConfigModeOnLoad(t *testing.T) {
+	t.Setenv("HAKASE_HOME", t.TempDir())
+	projDir := t.TempDir()
+	path := filepath.Join(projDir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"provider":"gemini"}`), 0o644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod project config 0644: %v", err)
+	}
+	setTestConfigPath(t, path)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	rec := httptest.NewRecorder()
+	(&ConfigAPI{}).GetConfig(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config = %d: %s", rec.Code, rec.Body.String())
+	}
+	if perm := configFilePerm(t, path); perm != 0o644 {
+		t.Errorf("project config file mode after GET = %04o, want unchanged 0644", perm)
+	}
+}
