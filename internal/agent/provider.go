@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -399,24 +398,16 @@ func providerForName(provider, baseURL string) (LLMProvider, error) {
 // Gemini when the field is empty. When cfg.FallbackProviders is non-empty the
 // returned provider is a *FallbackProvider whose CreateModel yields a
 // fallback-aware model: per-request provider outages fall over to the next
-// provider in the chain (primary first) instead of failing the run.
+// provider in the chain (primary first) instead of failing the run. Each
+// fallback entry is resolved independently (its own provider/model/base_url
+// and optional key); broken entries are skipped with a warning.
 func ProviderFactory(cfg *config.Config) (LLMProvider, error) {
-	primary, err := providerForName(cfg.Provider, cfg.BaseURL)
+	if len(cfg.FallbackProviders) == 0 {
+		return providerForName(cfg.Provider, cfg.BaseURL)
+	}
+	links, err := buildFallbackChain(cfg, providerForName)
 	if err != nil {
 		return nil, err
 	}
-	if len(cfg.FallbackProviders) == 0 {
-		return primary, nil
-	}
-	providers := []LLMProvider{primary}
-	for _, entry := range cfg.FallbackProviders {
-		name := entry.Provider
-		p, err := providerForName(name, cfg.BaseURL)
-		if err != nil {
-			log.Printf("fallback: skipping broken fallback provider %q: %v", name, err)
-			continue
-		}
-		providers = append(providers, p)
-	}
-	return &FallbackProvider{cfg: cfg, providers: providers}, nil
+	return &FallbackProvider{cfg: cfg, links: links}, nil
 }
