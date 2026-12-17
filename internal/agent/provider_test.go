@@ -48,6 +48,18 @@ func TestOpenAIProvider(t *testing.T) {
 	}
 }
 
+// unwrapProvider removes the single-provider RetryProvider wrapper so tests
+// can assert the concrete backend selected by ProviderFactory.
+func unwrapProvider(p LLMProvider) LLMProvider {
+	for {
+		rp, ok := p.(*RetryProvider)
+		if !ok {
+			return p
+		}
+		p = rp.inner
+	}
+}
+
 func TestProviderFactory(t *testing.T) {
 	cases := []struct {
 		provider string
@@ -76,11 +88,15 @@ func TestProviderFactory(t *testing.T) {
 			t.Errorf("ProviderFactory(%q): unexpected error: %v", tc.provider, err)
 			continue
 		}
-		if _, ok := got.(*GeminiProvider); ok {
+		if _, ok := got.(*RetryProvider); !ok {
+			t.Errorf("ProviderFactory(%q): expected *RetryProvider single-provider wrapper, got %T", tc.provider, got)
+		}
+		inner := unwrapProvider(got)
+		if _, ok := inner.(*GeminiProvider); ok {
 			if _, ok := tc.wantType.(*GeminiProvider); !ok {
 				t.Errorf("ProviderFactory(%q): expected non-Gemini provider, got GeminiProvider", tc.provider)
 			}
-		} else if op, ok := got.(*OpenAIProvider); ok {
+		} else if op, ok := inner.(*OpenAIProvider); ok {
 			if _, ok := tc.wantType.(*OpenAIProvider); !ok {
 				t.Errorf("ProviderFactory(%q): expected non-OpenAI provider, got OpenAIProvider", tc.provider)
 			}
@@ -88,7 +104,7 @@ func TestProviderFactory(t *testing.T) {
 				t.Errorf("ProviderFactory(%q): BaseURL not propagated, got %q", tc.provider, op.BaseURL)
 			}
 		} else {
-			t.Errorf("ProviderFactory(%q): unexpected provider type %T", tc.provider, got)
+			t.Errorf("ProviderFactory(%q): unexpected provider type %T", tc.provider, inner)
 		}
 	}
 }

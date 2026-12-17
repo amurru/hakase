@@ -24,6 +24,8 @@ type stubProvider struct {
 	baseURL      string
 	err          error
 	genErr       error
+	genErrSeq    []error // per-call GenerateContent errors; nil entry means success
+	midStreamErr error   // yielded after responses on success calls
 	validateErr  error
 	responses    []*model.LLMResponse
 	callCount    int
@@ -58,9 +60,14 @@ func (s *stubProvider) Capabilities() model.Capabilities { return model.Capabili
 
 func (s *stubProvider) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	s.callCount++
-	if s.genErr != nil {
+	err := s.genErr
+	if len(s.genErrSeq) > 0 {
+		err = s.genErrSeq[0]
+		s.genErrSeq = s.genErrSeq[1:]
+	}
+	if err != nil {
 		return func(yield func(*model.LLMResponse, error) bool) {
-			yield(nil, s.genErr)
+			yield(nil, err)
 		}
 	}
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -68,6 +75,9 @@ func (s *stubProvider) GenerateContent(ctx context.Context, req *model.LLMReques
 			if !yield(r, nil) {
 				return
 			}
+		}
+		if s.midStreamErr != nil {
+			yield(nil, s.midStreamErr)
 		}
 	}
 }
@@ -444,18 +454,22 @@ func TestNewFallbackModel(t *testing.T) {
 	}
 }
 
-// ProviderFactory without fallback_providers returns the single provider
-// unwrapped (backward compatible).
+// ProviderFactory without fallback_providers returns a retry-capable single-
+// provider wrapper whose inner provider is the selected backend (unwrapped).
 func TestProviderFactoryWithoutFallbackReturnsSingle(t *testing.T) {
 	p, err := ProviderFactory(&config.Config{Provider: "gemini"})
 	if err != nil {
 		t.Fatalf("ProviderFactory: unexpected error: %v", err)
 	}
 	if _, ok := p.(*FallbackProvider); ok {
-		t.Error("ProviderFactory without fallback_providers: expected single provider, got *FallbackProvider")
+		t.Error("ProviderFactory without fallback_providers: expected single provider wrapper, got *FallbackProvider")
 	}
-	if _, ok := p.(*GeminiProvider); !ok {
-		t.Errorf("ProviderFactory(gemini): expected *GeminiProvider, got %T", p)
+	rp, ok := p.(*RetryProvider)
+	if !ok {
+		t.Fatalf("ProviderFactory without fallback_providers: expected *RetryProvider wrapper, got %T", p)
+	}
+	if _, ok := unwrapProvider(p).(*GeminiProvider); !ok {
+		t.Errorf("ProviderFactory(gemini) inner: expected *GeminiProvider, got %T", rp.inner)
 	}
 }
 
@@ -632,8 +646,8 @@ func TestBuildVisionModelSingleProviderNoFallback(t *testing.T) {
 	if _, isFallback := capturedMain.(*FallbackProvider); isFallback {
 		t.Error("vision main provider must be single-provider, got *FallbackProvider")
 	}
-	if _, ok := capturedMain.(*GeminiProvider); !ok {
-		t.Errorf("vision main provider = %T, want *GeminiProvider", capturedMain)
+	if _, ok := unwrapProvider(capturedMain).(*GeminiProvider); !ok {
+		t.Errorf("vision main provider inner = %T, want *GeminiProvider", unwrapProvider(capturedMain))
 	}
 	if capturedCfg == nil || len(capturedCfg.FallbackProviders) != 0 {
 		t.Errorf("vision resolve config must have FallbackProviders cleared: %+v", capturedCfg)

@@ -234,8 +234,9 @@ func (p *FallbackProvider) GetModelInfo(ctx context.Context, cfg *config.Config,
 // SetupRunner and every other ProviderFactory consumer get fallback behavior
 // with no per-callsite wrapping.
 type FallbackModel struct {
-	cfg  *config.Config
-	legs []fallbackLeg
+	cfg    *config.Config
+	legs   []fallbackLeg
+	policy retryPolicy
 }
 
 // NewFallbackModel builds a FallbackModel from cfg. The primary provider is
@@ -274,60 +275,14 @@ func (fm *FallbackModel) Capabilities() model.Capabilities {
 	return model.Capabilities{}
 }
 
-// GenerateContent yields from the primary leg and falls back on the first
-// yielded error (or an empty stream). Errors after the first successful
-// response are passed through - mid-stream failures cannot be retried.
-// Every fall-through is logged (stderr + structured debug log) so a
-// primary-provider outage is visible in the logs, not silent.
+// GenerateContent runs the shared provider attempt loop over the resolved
+// legs: per-leg transient retries and fallbacks are both bounded by
+// MaxProviderAttemptsPerModelCall, and once a leg yields its first response
+// the rest of that stream passes through untouched (no retry/fallback after a
+// response has been yielded).
 func (fm *FallbackModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		var lastErr error
-		total := len(fm.legs)
-		for i, leg := range fm.legs {
-			if ctx.Err() != nil {
-				if lastErr == nil {
-					lastErr = ctx.Err()
-				}
-				break
-			}
-			m, err := leg.provider.CreateModel(ctx, leg.modelName, leg.apiKey)
-			if err != nil {
-				lastErr = fmt.Errorf("create model: %w", err)
-				logFallback(i, total, lastErr)
-				continue
-			}
-			first, ok := pullFirst(m.GenerateContent(ctx, req, stream))
-			if !ok {
-				lastErr = fmt.Errorf("empty stream")
-				logFallback(i, total, lastErr)
-				continue
-			}
-			if first.err != nil {
-				first.stop()
-				lastErr = first.err
-				logFallback(i, total, lastErr)
-				continue
-			}
-			// First response succeeded: stream the rest, no fallback. stop is
-			// idempotent, so releasing the pull iterator on every exit path is
-			// safe even when the consumer aborts early.
-			if !yield(first.resp, nil) {
-				first.stop()
-				return
-			}
-			for resp, err := range first.rest {
-				if !yield(resp, err) {
-					first.stop()
-					return
-				}
-			}
-			first.stop()
-			return
-		}
-		if lastErr == nil {
-			lastErr = fmt.Errorf("no providers configured")
-		}
-		yield(nil, fmt.Errorf("all providers failed: %w", lastErr))
+		runProviderAttemptLoop(ctx, attemptLegsFromFallback(fm.legs), fm.policy, req, stream, yield)
 	}
 }
 

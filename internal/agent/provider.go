@@ -400,10 +400,16 @@ func providerForName(provider, baseURL string) (LLMProvider, error) {
 // fallback-aware model: per-request provider outages fall over to the next
 // provider in the chain (primary first) instead of failing the run. Each
 // fallback entry is resolved independently (its own provider/model/base_url
-// and optional key); broken entries are skipped with a warning.
+// and optional key); broken entries are skipped with a warning. Without
+// fallbacks the provider is wrapped in a RetryProvider so a single-provider
+// model gets the same bounded transient retry attempt loop.
 func ProviderFactory(cfg *config.Config) (LLMProvider, error) {
 	if len(cfg.FallbackProviders) == 0 {
-		return providerForName(cfg.Provider, cfg.BaseURL)
+		primary, err := providerForName(cfg.Provider, cfg.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		return &RetryProvider{inner: primary}, nil
 	}
 	links, err := buildFallbackChain(cfg, providerForName)
 	if err != nil {
