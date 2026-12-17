@@ -23,15 +23,18 @@ type MCPOAuthConfig struct {
 
 // MCPServerConfig describes one MCP server. Name comes from the map key.
 type MCPServerConfig struct {
-	Type      string                `json:"type,omitempty"`       // "stdio" (default when Command set) | "http"
-	Command   []string              `json:"command,omitempty"`    // stdio argv, e.g. ["npx","-y","@github/mcp-server"]
-	Env       map[string]string     `json:"env,omitempty"`        // extra env for the stdio child
-	URL       string                `json:"url,omitempty"`        // streamable HTTP endpoint
-	Headers   map[string]string     `json:"headers,omitempty"`    // HTTP headers
-	Disabled  bool                  `json:"disabled,omitempty"`   // explicit opt-out; default = enabled
-	TimeoutMs int                   `json:"timeout_ms,omitempty"` // http servers: per-request timeout (connect+initialize+tools/list); default 10s
-	Tools     *MCPServerToolsConfig `json:"tools,omitempty"`      // per-server tool filtering
-	OAuth     *MCPOAuthConfig       `json:"oauth,omitempty"`      // remote auth (CIMD / pre-registered client)
+	Type      string            `json:"type,omitempty"`       // "stdio" (default when Command set) | "http"
+	Command   []string          `json:"command,omitempty"`    // stdio argv, e.g. ["npx","-y","@github/mcp-server"]
+	Env       map[string]string `json:"env,omitempty"`        // extra env for the stdio child
+	URL       string            `json:"url,omitempty"`        // streamable HTTP endpoint
+	Headers   map[string]string `json:"headers,omitempty"`    // HTTP headers
+	Disabled  bool              `json:"disabled,omitempty"`   // explicit opt-out; default = enabled
+	TimeoutMs int               `json:"timeout_ms,omitempty"` // http servers: per-request timeout (connect+initialize+tools/list); default 10s
+	// CallTimeoutMs is the tool execution deadline in ms; 0 = default 30s.
+	// Independent of timeout_ms, which bounds connect/initialize/tools-list.
+	CallTimeoutMs int                   `json:"call_timeout_ms,omitempty"`
+	Tools         *MCPServerToolsConfig `json:"tools,omitempty"` // per-server tool filtering
+	OAuth         *MCPOAuthConfig       `json:"oauth,omitempty"` // remote auth (CIMD / pre-registered client)
 }
 
 // MCPServerToolsConfig holds per-server tool allow/deny lists.
@@ -86,6 +89,9 @@ func (s *MCPServerConfig) Validate() error {
 	}
 	if len(s.Command) == 0 && s.URL == "" {
 		return fmt.Errorf("server needs command (stdio) or url (http)")
+	}
+	if s.CallTimeoutMs < 0 {
+		return fmt.Errorf("invalid mcp server call_timeout_ms %d: must be >= 0", s.CallTimeoutMs)
 	}
 	for k := range s.Env {
 		if k == "" {

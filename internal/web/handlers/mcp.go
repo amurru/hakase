@@ -28,16 +28,17 @@ type MCPServerDTO struct {
 
 // MCPServerRequest is the write payload for add/update.
 type MCPServerRequest struct {
-	Name      string                       `json:"name"`
-	Type      string                       `json:"type"`
-	URL       string                       `json:"url"`
-	Command   []string                     `json:"command"`
-	Env       map[string]string            `json:"env"`
-	Headers   map[string]string            `json:"headers"`
-	Disabled  bool                         `json:"disabled"`
-	Tools     *config.MCPServerToolsConfig `json:"tools"`
-	TimeoutMs int                          `json:"timeout_ms"`
-	OAuth     *config.MCPOAuthConfig       `json:"oauth"`
+	Name          string                       `json:"name"`
+	Type          string                       `json:"type"`
+	URL           string                       `json:"url"`
+	Command       []string                     `json:"command"`
+	Env           map[string]string            `json:"env"`
+	Headers       map[string]string            `json:"headers"`
+	Disabled      bool                         `json:"disabled"`
+	Tools         *config.MCPServerToolsConfig `json:"tools"`
+	TimeoutMs     int                          `json:"timeout_ms"`
+	CallTimeoutMs int                          `json:"call_timeout_ms"`
+	OAuth         *config.MCPOAuthConfig       `json:"oauth"`
 }
 
 // MCPRouter is the minimum interface needed by RegisterMCPRoutes.
@@ -219,15 +220,16 @@ func (api *MCPAPI) DeleteServer(w http.ResponseWriter, r *http.Request) {
 // serverRequestToConfig converts a write request into an MCPServerConfig.
 func serverRequestToConfig(req *MCPServerRequest) *config.MCPServerConfig {
 	return &config.MCPServerConfig{
-		Type:      req.Type,
-		Command:   req.Command,
-		Env:       req.Env,
-		URL:       req.URL,
-		Headers:   req.Headers,
-		Disabled:  req.Disabled,
-		Tools:     req.Tools,
-		TimeoutMs: req.TimeoutMs,
-		OAuth:     req.OAuth,
+		Type:          req.Type,
+		Command:       req.Command,
+		Env:           req.Env,
+		URL:           req.URL,
+		Headers:       req.Headers,
+		Disabled:      req.Disabled,
+		Tools:         req.Tools,
+		TimeoutMs:     req.TimeoutMs,
+		CallTimeoutMs: req.CallTimeoutMs,
+		OAuth:         req.OAuth,
 	}
 }
 
