@@ -129,8 +129,33 @@ func TestDelegationReporterCoalescesThoughtDeltas(t *testing.T) {
 			graphThoughts = append(graphThoughts, ev.Text)
 		}
 	}
-	if len(graphThoughts) != 2 || graphThoughts[0] != "The user wants names." {
-		t.Errorf("graph thought events = %v, want 2 coalesced entries", graphThoughts)
+	// Graph deltas are concatenated by the canvas, so they must keep the raw
+	// separator: joined, they reproduce the original thought text exactly.
+	if got := strings.Join(graphThoughts, ""); got != "The user wants names.\nSecond paragraph" {
+		t.Errorf("graph thought deltas joined = %q, want the raw thought text", got)
+	}
+}
+
+// TestDelegationReporterThoughtThresholdCountsRunes pins the flush threshold
+// to runes: 81 CJK runes are 243 bytes but must not flush before the 240-rune
+// mark (a byte-based threshold flushed at 80 runes, tripling the segments).
+func TestDelegationReporterThoughtThresholdCountsRunes(t *testing.T) {
+	n := withGraphNotifier(t)
+
+	r := newDelegationReporter("task_sub", "web_researcher", "sess-1", "task_root")
+	r.thought(strings.Repeat("漢", 81))
+	if len(n.progress) != 0 {
+		t.Fatalf("81 CJK runes flushed early: %d events (%v), want none before 240 runes", len(n.progress), n.progress)
+	}
+	r.finish("completed", nil, "done")
+	thoughts := 0
+	for _, p := range n.progress {
+		if p.status == "thinking" {
+			thoughts++
+		}
+	}
+	if thoughts != 1 {
+		t.Errorf("thinking events after finish = %d, want 1 coalesced segment", thoughts)
 	}
 }
 
