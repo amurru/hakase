@@ -2472,8 +2472,12 @@ func SetupRunner(ctx context.Context, d *Deps, r *Runtime) (*runner.Runner, erro
 	// fails over per-request. Log the chain once at startup so an outage
 	// that later falls over is attributable, not mysterious.
 	if len(cfg.FallbackProviders) > 0 && log != nil {
+		names := make([]string, 0, len(cfg.FallbackProviders))
+		for _, entry := range cfg.FallbackProviders {
+			names = append(names, entry.Provider)
+		}
 		log(fmt.Sprintf("fallback: primary=%s with %d fallback provider(s) %v",
-			cfg.Provider, len(cfg.FallbackProviders), cfg.FallbackProviders))
+			cfg.Provider, len(names), names))
 	}
 	modelName := cfg.EffectiveModelName()
 	model, err := provider.CreateModel(ctx, modelName, cfg.APIKey)

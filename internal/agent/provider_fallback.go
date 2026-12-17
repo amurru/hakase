@@ -43,7 +43,8 @@ func (p *FallbackProvider) ValidateConfig(cfg *config.Config) error {
 	if err := p.providers[0].ValidateConfig(cfg); err != nil {
 		return err
 	}
-	for _, name := range cfg.FallbackProviders {
+	for _, entry := range cfg.FallbackProviders {
+		name := entry.Provider
 		fc := *cfg
 		fc.Provider = name
 		fp, err := providerForName(name, cfg.BaseURL)
@@ -100,7 +101,8 @@ func NewFallbackModel(cfg *config.Config) (*FallbackModel, error) {
 		return nil, fmt.Errorf("fallback: primary provider: %w", err)
 	}
 	providers := []LLMProvider{primary}
-	for _, name := range cfg.FallbackProviders {
+	for _, entry := range cfg.FallbackProviders {
+		name := entry.Provider
 		p, err := providerForName(name, cfg.BaseURL)
 		if err != nil {
 			log.Printf("fallback: skipping broken fallback provider %q: %v", name, err)

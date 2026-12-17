@@ -67,7 +67,7 @@ func TestLoadConfigFile(t *testing.T) {
 	if cfg.MCPServerURL != "http://localhost:9223/mcp" {
 		t.Errorf("MCPServerURL: expected %q, got %q", "http://localhost:9223/mcp", cfg.MCPServerURL)
 	}
-	if len(cfg.FallbackProviders) != 1 || cfg.FallbackProviders[0] != "gemini" {
+	if len(cfg.FallbackProviders) != 1 || cfg.FallbackProviders[0].Provider != "gemini" {
 		t.Errorf("FallbackProviders: expected [gemini], got %v", cfg.FallbackProviders)
 	}
 	if len(cfg.ProviderOptions) != 1 {

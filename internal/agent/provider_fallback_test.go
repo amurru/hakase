@@ -185,7 +185,7 @@ func TestFallbackOnEmptyStream(t *testing.T) {
 func TestNewFallbackModel(t *testing.T) {
 	fm, err := NewFallbackModel(&config.Config{
 		Provider:          "gemini",
-		FallbackProviders: []string{"bogus-provider", "openai"},
+		FallbackProviders: []config.FallbackProviderConfig{{Provider: "bogus-provider"}, {Provider: "openai"}},
 	})
 	if err != nil {
 		t.Fatalf("NewFallbackModel: unexpected error: %v", err)
@@ -223,7 +223,7 @@ func TestProviderFactoryReturnsFallbackProvider(t *testing.T) {
 	cfg := &config.Config{
 		Provider:          "gemini",
 		APIKey:            "test-key",
-		FallbackProviders: []string{"bogus-provider", "openai"},
+		FallbackProviders: []config.FallbackProviderConfig{{Provider: "bogus-provider"}, {Provider: "openai"}},
 	}
 	p, err := ProviderFactory(cfg)
 	if err != nil {

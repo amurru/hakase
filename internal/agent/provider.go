@@ -409,7 +409,8 @@ func ProviderFactory(cfg *config.Config) (LLMProvider, error) {
 		return primary, nil
 	}
 	providers := []LLMProvider{primary}
-	for _, name := range cfg.FallbackProviders {
+	for _, entry := range cfg.FallbackProviders {
+		name := entry.Provider
 		p, err := providerForName(name, cfg.BaseURL)
 		if err != nil {
 			log.Printf("fallback: skipping broken fallback provider %q: %v", name, err)
