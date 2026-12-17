@@ -95,6 +95,11 @@ const form = ref<ServerForm>({
   call_timeout_ms: '',
 })
 const formError = ref('')
+// Native number inputs expose an empty value for incomplete text (e.g. "-")
+// while flagging validity.badInput. Track that separately so an invalid entry
+// is rejected instead of being serialized as 0 (default).
+const timeoutBadInput = ref(false)
+const callTimeoutBadInput = ref(false)
 
 const dialogTitle = computed(() => (editingName.value ? `Edit server ${editingName.value}` : 'Add MCP server'))
 
@@ -164,6 +169,8 @@ function openAdd() {
     call_timeout_ms: '',
   }
   formError.value = ''
+  timeoutBadInput.value = false
+  callTimeoutBadInput.value = false
   dialogOpen.value = true
 }
 
@@ -183,7 +190,16 @@ function openEdit(server: MCPServer) {
     call_timeout_ms: mcpTimeoutInputValue(timeouts.call_timeout_ms),
   }
   formError.value = ''
+  timeoutBadInput.value = false
+  callTimeoutBadInput.value = false
   dialogOpen.value = true
+}
+
+function onTimeoutInput(which: 'timeout_ms' | 'call_timeout_ms', event: Event) {
+  const el = event.target as HTMLInputElement | null
+  const bad = el?.validity?.badInput === true
+  if (which === 'timeout_ms') timeoutBadInput.value = bad
+  else callTimeoutBadInput.value = bad
 }
 
 function mapToLines(m?: Record<string, string>): string {
@@ -229,6 +245,14 @@ async function saveServer() {
     return
   }
 
+  if (timeoutBadInput.value) {
+    formError.value = 'timeout_ms must be a non-negative whole number'
+    return
+  }
+  if (callTimeoutBadInput.value) {
+    formError.value = 'call_timeout_ms must be a non-negative whole number'
+    return
+  }
   const timeoutPayload = buildMCPTimeoutPayload(form.value.timeout_ms, form.value.call_timeout_ms)
   if (!timeoutPayload.ok) {
     formError.value = timeoutPayload.error
@@ -624,6 +648,7 @@ onUnmounted(() => {
               step="1000"
               placeholder="10000"
               aria-describedby="srv-timeout-help"
+              @input="onTimeoutInput('timeout_ms', $event)"
             />
             <p id="srv-timeout-help" class="text-xs text-muted-foreground">
               HTTP request bound (connect, initialize, tools list). 0 or empty means default (10s).
@@ -640,6 +665,7 @@ onUnmounted(() => {
               step="1000"
               placeholder="30000"
               aria-describedby="srv-call-timeout-help"
+              @input="onTimeoutInput('call_timeout_ms', $event)"
             />
             <p id="srv-call-timeout-help" class="text-xs text-muted-foreground">
               Deadline for each tool call. 0 or empty means default (30s).

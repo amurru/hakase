@@ -12,6 +12,10 @@ export type TimeoutParseResult =
   | { ok: true; value: number }
   | { ok: false; error: string }
 
+// Largest millisecond value that fits in Go's time.Duration (math.MaxInt64 /
+// time.Millisecond). Values above this overflow time.Duration(ms) * time.Millisecond.
+export const MAX_MCP_TIMEOUT_MS = 9223372036854
+
 function normalizeTimeout(v: unknown): number {
   return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0
 }
@@ -48,11 +52,17 @@ export function parseTimeoutInput(value: unknown, fieldName: string): TimeoutPar
     if (!Number.isSafeInteger(parsed)) {
       return { ok: false, error: `${fieldName} must be a non-negative whole number` }
     }
+    if (parsed > MAX_MCP_TIMEOUT_MS) {
+      return { ok: false, error: `${fieldName} must not exceed ${MAX_MCP_TIMEOUT_MS}` }
+    }
     return { ok: true, value: parsed }
   }
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value) || value < 0) {
       return { ok: false, error: `${fieldName} must be a non-negative whole number` }
+    }
+    if (value > MAX_MCP_TIMEOUT_MS) {
+      return { ok: false, error: `${fieldName} must not exceed ${MAX_MCP_TIMEOUT_MS}` }
     }
     return { ok: true, value }
   }

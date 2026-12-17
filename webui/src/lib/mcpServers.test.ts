@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_MCP_TIMEOUT_MS,
   buildMCPTimeoutPayload,
   loadMCPTimeouts,
   mcpTimeoutInputValue,
@@ -107,13 +108,30 @@ describe('parseTimeoutInput', () => {
       expect(res.ok).toBe(false)
       if (!res.ok) expect(res.error).toContain(field)
     }
-    expect(parseTimeoutInput(String(Number.MAX_SAFE_INTEGER), field)).toEqual({
+  })
+
+  it('rejects values that overflow the downstream Go duration range', () => {
+    const overflow = MAX_MCP_TIMEOUT_MS + 1
+    for (const value of [String(overflow), overflow]) {
+      const res = parseTimeoutInput(value, field)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error).toContain(field)
+    }
+    expect(parseTimeoutInput(String(MAX_MCP_TIMEOUT_MS), field)).toEqual({
       ok: true,
-      value: Number.MAX_SAFE_INTEGER,
+      value: MAX_MCP_TIMEOUT_MS,
     })
-    expect(parseTimeoutInput(Number.MAX_SAFE_INTEGER, field)).toEqual({
+    expect(parseTimeoutInput(MAX_MCP_TIMEOUT_MS, field)).toEqual({
       ok: true,
-      value: Number.MAX_SAFE_INTEGER,
+      value: MAX_MCP_TIMEOUT_MS,
+    })
+    expect(buildMCPTimeoutPayload(String(overflow), '0')).toEqual({
+      ok: false,
+      error: `timeout_ms must not exceed ${MAX_MCP_TIMEOUT_MS}`,
+    })
+    expect(buildMCPTimeoutPayload('0', overflow)).toEqual({
+      ok: false,
+      error: `call_timeout_ms must not exceed ${MAX_MCP_TIMEOUT_MS}`,
     })
   })
 

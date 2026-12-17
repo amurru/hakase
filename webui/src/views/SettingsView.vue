@@ -3,6 +3,7 @@ import { ref, onMounted } from 'vue'
 import { apiFetch, getMediaStatus, type MediaStatusResponse } from '@/lib/api'
 import {
   fallbackChainPatch,
+  reconcileFallbackRowsAfterSave,
   rowsFromConfig,
   validateFallbackRows,
   type FallbackChainRow,
@@ -537,6 +538,14 @@ async function saveConfig() {
     }
     await apiFetch('/config', { method: 'PUT', body: payload })
     toast.success('Configuration saved')
+    // Reconcile submitted fallback row key actions before the reload so a
+    // failed GET cannot leave completed drafts/clears pending.
+    if ('fallback_providers' in payload) {
+      form.value = {
+        ...form.value,
+        fallback_rows: reconcileFallbackRowsAfterSave(form.value.fallback_rows),
+      }
+    }
     // Reset the write-only key inputs - the new key was persisted, and it is
     // never echoed back by GET.
     newAPIKey.value = ''
@@ -836,7 +845,7 @@ onMounted(loadConfig)
                   Tried in order when the primary provider fails. Per-entry keys are write-only;
                   legacy provider-name strings stay strings until explicitly customized.
                 </p>
-                <FallbackChainEditor v-model:rows="form.fallback_rows" :disabled="!writable" />
+                <FallbackChainEditor v-model:rows="form.fallback_rows" :disabled="!writable || saving" />
               </div>
 
               <div class="grid gap-2">

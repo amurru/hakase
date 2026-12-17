@@ -62,10 +62,6 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
-function trimmedString(v: unknown): string {
-  return typeof v === 'string' ? v.trim() : ''
-}
-
 function identityOf(row: FallbackChainRow): FallbackIdentity {
   if (row.legacy) {
     return { provider: row.provider.trim(), model_name: '', base_url: '' }
@@ -229,19 +225,36 @@ export function fallbackKeyReentryWarning(row: FallbackChainRow): string {
   if (row.clear_api_key) return ''
   if (row.api_key_input.trim() !== '') return ''
   if (!row.original_identity) return ''
-  if (sameIdentity(identityOf(row), row.original_identity)) return ''
+  const entry = serializeFallbackEntry(row)
+  if (typeof entry === 'string') return ''
+  const sent: FallbackIdentity = {
+    provider: entry.provider,
+    model_name: entry.model_name ?? '',
+    base_url: entry.base_url ?? '',
+  }
+  if (sameIdentity(sent, row.original_identity)) return ''
   return 'Provider, model name, or base URL changed: the stored key will be dropped unless you enter a new key or clear it.'
 }
 
+// preserveStoredField keeps the exact raw stored value when the field has not
+// been edited so a full-array PUT preserves the backend's exact key-matching
+// tuple. Edited fields and new rows are trimmed at the serialization boundary.
+function preserveStoredField(raw: string, original: string | undefined): string {
+  if (original !== undefined && raw === original) return raw
+  return raw.trim()
+}
+
 // serializeFallbackEntry produces the PUT element for one row. Legacy rows
-// stay plain provider strings; structured rows carry only non-empty trimmed
-// fields and write-only key controls. clear_api_key wins over api_key, and
-// has_api_key / has_stored_key / client-only fields are never emitted.
+// stay plain provider strings; structured rows carry only non-empty fields
+// (raw for untouched stored identities, trimmed for edits/new rows) and
+// write-only key controls. clear_api_key wins over api_key, and has_api_key /
+// has_stored_key / client-only fields are never emitted.
 export function serializeFallbackEntry(row: FallbackChainRow): FallbackPutEntry {
   if (row.legacy) return row.provider.trim()
   const out: FallbackPutEntryObject = { provider: row.provider.trim() }
-  const modelName = row.model_name.trim()
-  const baseURL = row.base_url.trim()
+  const origin = row.original_identity
+  const modelName = preserveStoredField(row.model_name, origin?.model_name)
+  const baseURL = preserveStoredField(row.base_url, origin?.base_url)
   if (modelName !== '') out.model_name = modelName
   if (baseURL !== '') out.base_url = baseURL
   if (row.clear_api_key) {
@@ -253,14 +266,60 @@ export function serializeFallbackEntry(row: FallbackChainRow): FallbackPutEntry 
   return out
 }
 
+// reconcileFallbackRowsAfterSave clears submitted key drafts and clear flags
+// and refreshes key-presence/identity metadata to match what was PUT, so a
+// failed post-save reload cannot leave completed key actions pending.
+export function reconcileFallbackRowsAfterSave(rows: FallbackChainRow[]): FallbackChainRow[] {
+  return rows.map((row) => {
+    if (row.legacy) {
+      return {
+        ...row,
+        has_stored_key: false,
+        api_key_input: '',
+        clear_api_key: false,
+        original_identity: null,
+      }
+    }
+    const entry = serializeFallbackEntry(row)
+    const sent: FallbackIdentity =
+      typeof entry === 'string'
+        ? { provider: entry, model_name: '', base_url: '' }
+        : {
+            provider: entry.provider,
+            model_name: entry.model_name ?? '',
+            base_url: entry.base_url ?? '',
+          }
+    let stored = false
+    if (row.clear_api_key) {
+      stored = false
+    } else if (row.api_key_input.trim() !== '') {
+      stored = true
+    } else if (
+      row.has_stored_key &&
+      row.original_identity !== null &&
+      sameIdentity(sent, row.original_identity)
+    ) {
+      stored = true
+    }
+    return {
+      ...row,
+      has_stored_key: stored,
+      api_key_input: '',
+      clear_api_key: false,
+      original_identity: sent,
+    }
+  })
+}
+
 function canonicalOriginalEntry(entry: unknown): FallbackPutEntry | null {
   if (typeof entry === 'string') return entry.trim()
   if (!isPlainObject(entry)) return null
   const out: FallbackPutEntryObject = {
     provider: typeof entry.provider === 'string' ? entry.provider.trim() : '',
   }
-  const modelName = trimmedString(entry.model_name)
-  const baseURL = trimmedString(entry.base_url)
+  // Keep raw stored model/base values to mirror serialization of untouched rows.
+  const modelName = typeof entry.model_name === 'string' ? entry.model_name : ''
+  const baseURL = typeof entry.base_url === 'string' ? entry.base_url : ''
   if (modelName !== '') out.model_name = modelName
   if (baseURL !== '') out.base_url = baseURL
   return out

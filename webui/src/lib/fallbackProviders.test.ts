@@ -6,6 +6,7 @@ import {
   fallbackKeyReentryWarning,
   fallbackKeyStatus,
   moveFallbackRow,
+  reconcileFallbackRowsAfterSave,
   removeFallbackRow,
   rowsFromConfig,
   serializeFallbackEntry,
@@ -118,10 +119,30 @@ describe('rowsFromConfig', () => {
       model_name: ' gpt-4o ',
       base_url: ' https://a.example/v1 ',
     })
-    // Serialization trims, so the stored key tuple would no longer match:
-    // the editor must warn, while unrelated saves still omit the chain.
-    expect(fallbackKeyReentryWarning(rows[0])).not.toBe('')
+    // Untouched stored fields keep their raw values on serialization, so the
+    // key tuple still matches: no warning and unrelated saves omit the chain.
+    expect(serializeFallbackEntry(rows[0])).toEqual({
+      provider: 'openai',
+      model_name: ' gpt-4o ',
+      base_url: ' https://a.example/v1 ',
+    })
+    expect(fallbackKeyReentryWarning(rows[0])).toBe('')
     expect(fallbackChainPatch(rows, raw)).toEqual({ include: false })
+  })
+
+  it('warns when a whitespace stored identity is trim-normalized by editing', () => {
+    const raw = [
+      {
+        provider: 'openai',
+        model_name: ' gpt-4o ',
+        base_url: 'https://a.example/v1',
+        has_api_key: true,
+      },
+    ]
+    const rows = rowsFromConfig(raw)
+    const edited = [{ ...rows[0], model_name: 'gpt-4o' }]
+    expect(fallbackKeyReentryWarning(edited[0])).not.toBe('')
+    expect(fallbackChainPatch(edited, raw).include).toBe(true)
   })
 
   it('returns [] for non-array or unknown input and skips invalid elements', () => {
@@ -323,6 +344,62 @@ describe('fallbackKeyReentryWarning', () => {
   })
 })
 
+describe('reconcileFallbackRowsAfterSave', () => {
+  it('clears submitted drafts and updates presence and identity metadata', () => {
+    const rows = rowsFromConfig([
+      { provider: 'openai', model_name: 'gpt-4o', has_api_key: true },
+      { provider: 'gemini', has_api_key: true },
+      { provider: 'openai-compatible', model_name: 'llama3' },
+    ])
+    const edited = [
+      { ...rows[0], api_key_input: ' sk-new ' },
+      { ...rows[1], clear_api_key: true },
+      { ...rows[2], api_key_input: 'sk-other' },
+    ]
+    const reconciled = reconcileFallbackRowsAfterSave(edited)
+    expect(reconciled[0]).toMatchObject({
+      has_stored_key: true,
+      api_key_input: '',
+      clear_api_key: false,
+      original_identity: { provider: 'openai', model_name: 'gpt-4o', base_url: '' },
+    })
+    expect(reconciled[1]).toMatchObject({
+      has_stored_key: false,
+      api_key_input: '',
+      clear_api_key: false,
+      original_identity: { provider: 'gemini', model_name: '', base_url: '' },
+    })
+    expect(reconciled[2]).toMatchObject({ has_stored_key: true, api_key_input: '' })
+  })
+
+  it('marks a stored key dropped when identity changed without reentry or clear', () => {
+    const rows = rowsFromConfig([
+      { provider: 'openai', model_name: 'gpt-4o', has_api_key: true },
+    ])
+    const edited = [{ ...rows[0], model_name: 'gpt-4o-mini' }]
+    const reconciled = reconcileFallbackRowsAfterSave(edited)
+    expect(reconciled[0].has_stored_key).toBe(false)
+    expect(reconciled[0].original_identity).toEqual({
+      provider: 'openai',
+      model_name: 'gpt-4o-mini',
+      base_url: '',
+    })
+  })
+
+  it('clears stray key fields on legacy rows', () => {
+    const legacy = rowsFromConfig(['openai'])[0]
+    const reconciled = reconcileFallbackRowsAfterSave([
+      { ...legacy, api_key_input: 'ignored', clear_api_key: true },
+    ])
+    expect(reconciled[0]).toMatchObject({
+      legacy: true,
+      has_stored_key: false,
+      api_key_input: '',
+      clear_api_key: false,
+    })
+  })
+})
+
 describe('serializeFallbackEntry', () => {
   it('keeps legacy rows as plain provider strings', () => {
     const legacy = rowsFromConfig([' gemini '])[0]
@@ -496,6 +573,43 @@ describe('fallbackChainPatch', () => {
     expect(json).not.toContain('has_api_key')
     expect(json).not.toContain('has_stored_key')
     expect(json).not.toContain('clear_api_key')
+  })
+
+  it('preserves raw whitespace identities on reorder or another row key action', () => {
+    const raw = [
+      {
+        provider: 'openai',
+        model_name: ' gpt-4o ',
+        base_url: ' https://a.example/v1 ',
+        has_api_key: true,
+      },
+      { provider: 'gemini', model_name: 'gemini-2.5-flash' },
+    ]
+    const rows = rowsFromConfig(raw)
+    const reordered = moveFallbackRow(rows, 'row-1', -1)
+    const reorderPatch = fallbackChainPatch(reordered, raw)
+    expect(reorderPatch.include).toBe(true)
+    expect(reorderPatch.value).toEqual([
+      { provider: 'gemini', model_name: 'gemini-2.5-flash' },
+      {
+        provider: 'openai',
+        model_name: ' gpt-4o ',
+        base_url: ' https://a.example/v1 ',
+      },
+    ])
+    const otherKey = rows.map((r) =>
+      r.id === 'row-1' ? { ...r, api_key_input: 'sk-new' } : r,
+    )
+    const keyPatch = fallbackChainPatch(otherKey, raw)
+    expect(keyPatch.include).toBe(true)
+    expect(keyPatch.value).toEqual([
+      {
+        provider: 'openai',
+        model_name: ' gpt-4o ',
+        base_url: ' https://a.example/v1 ',
+      },
+      { provider: 'gemini', model_name: 'gemini-2.5-flash', api_key: 'sk-new' },
+    ])
   })
 
   it('never forces a key-only include from draft or clear fields on legacy rows', () => {
