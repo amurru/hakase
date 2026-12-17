@@ -9,14 +9,29 @@ import (
 
 // recordingNotifier captures EventNotifier callbacks for delegation-reporter
 // assertions.
+type recordedDelegationProgress struct {
+	status  string
+	taskID  string
+	agent   string
+	message string
+}
+
 type recordingNotifier struct {
 	graphEvents []interfaces.GraphEvent
 	sessions    []string
+	progress    []recordedDelegationProgress
 }
 
 func (n *recordingNotifier) TaskUpdate(action string, task interfaces.TaskMeta) {}
 
-func (n *recordingNotifier) DelegationProgress(status, taskID, agent, message string) {}
+func (n *recordingNotifier) DelegationProgress(status, taskID, agent, message string) {
+	n.progress = append(n.progress, recordedDelegationProgress{
+		status:  status,
+		taskID:  taskID,
+		agent:   agent,
+		message: message,
+	})
+}
 
 func (n *recordingNotifier) CronJobEvent(status, jobID, name, summary, outputPath string) {}
 
@@ -80,6 +95,67 @@ func TestDelegationReporterGraphEvents(t *testing.T) {
 	if end.Type != interfaces.GraphAgentEnd || end.Status != interfaces.GraphStatusCompleted ||
 		end.Summary != "all done" || end.DurationMs < 0 {
 		t.Errorf("unexpected agent_end: %+v", end)
+	}
+}
+
+func TestDelegationReporterCoalescesThoughtDeltas(t *testing.T) {
+	n := withGraphNotifier(t)
+
+	r := newDelegationReporter("task_sub", "web_researcher", "sess-1", "task_root")
+	// Tiny provider deltas must coalesce instead of producing one TUI log
+	// line per delta, and spaces across deltas must be preserved.
+	r.thought("The ")
+	r.thought("user ")
+	r.thought("wants names.")
+	r.thought("\nSecond paragraph")
+	r.finish("completed", nil, "done")
+
+	var thoughts []string
+	for _, p := range n.progress {
+		if p.status == "thinking" {
+			thoughts = append(thoughts, p.message)
+		}
+	}
+	if len(thoughts) != 2 {
+		t.Fatalf("thinking progress events = %d (%v), want 2 coalesced lines", len(thoughts), thoughts)
+	}
+	if thoughts[0] != "The user wants names." || thoughts[1] != "Second paragraph" {
+		t.Errorf("thinking messages = %v, want [\"The user wants names.\" \"Second paragraph\"]", thoughts)
+	}
+
+	var graphThoughts []string
+	for _, ev := range n.graphEvents {
+		if ev.Type == interfaces.GraphAgentThought {
+			graphThoughts = append(graphThoughts, ev.Text)
+		}
+	}
+	// Graph deltas are concatenated by the canvas, so they must keep the raw
+	// separator: joined, they reproduce the original thought text exactly.
+	if got := strings.Join(graphThoughts, ""); got != "The user wants names.\nSecond paragraph" {
+		t.Errorf("graph thought deltas joined = %q, want the raw thought text", got)
+	}
+}
+
+// TestDelegationReporterThoughtThresholdCountsRunes pins the flush threshold
+// to runes: 81 CJK runes are 243 bytes but must not flush before the 240-rune
+// mark (a byte-based threshold flushed at 80 runes, tripling the segments).
+func TestDelegationReporterThoughtThresholdCountsRunes(t *testing.T) {
+	n := withGraphNotifier(t)
+
+	r := newDelegationReporter("task_sub", "web_researcher", "sess-1", "task_root")
+	r.thought(strings.Repeat("漢", 81))
+	if len(n.progress) != 0 {
+		t.Fatalf("81 CJK runes flushed early: %d events (%v), want none before 240 runes", len(n.progress), n.progress)
+	}
+	r.finish("completed", nil, "done")
+	thoughts := 0
+	for _, p := range n.progress {
+		if p.status == "thinking" {
+			thoughts++
+		}
+	}
+	if thoughts != 1 {
+		t.Errorf("thinking events after finish = %d, want 1 coalesced segment", thoughts)
 	}
 }
 
