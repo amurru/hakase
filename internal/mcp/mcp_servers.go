@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -129,6 +130,15 @@ const toolListTTL = 60 * time.Second
 // A var so tests can shrink it; production never reassigns it.
 var defaultToolsListBudget = 6 * time.Second
 
+// defaultCallTimeout bounds one MCP tool execution when the server does not
+// configure call_timeout_ms. Independent of timeout_ms (connect/list) and
+// toolsListBudget. A var so tests can shrink it; production never reassigns it.
+var defaultCallTimeout = 30 * time.Second
+
+// maxCallTimeoutMs is the largest millisecond value that fits in a
+// time.Duration without overflowing the nanosecond conversion.
+const maxCallTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+
 // toolsListBudget returns the total listing budget for this server.
 func (ms *managedServer) toolsListBudget() time.Duration {
 	if ms.cfg != nil && ms.cfg.TimeoutMs > 0 {
@@ -137,6 +147,21 @@ func (ms *managedServer) toolsListBudget() time.Duration {
 		}
 	}
 	return defaultToolsListBudget
+}
+
+// callTimeout returns the per-call execution deadline for this server:
+// call_timeout_ms when positive, else defaultCallTimeout. Values above the
+// representable duration range are clamped defensively; Validate rejects them
+// before they reach the manager.
+func (ms *managedServer) callTimeout() time.Duration {
+	if ms.cfg != nil && ms.cfg.CallTimeoutMs > 0 {
+		msValue := int64(ms.cfg.CallTimeoutMs)
+		if msValue > maxCallTimeoutMs {
+			msValue = maxCallTimeoutMs
+		}
+		return time.Duration(msValue) * time.Millisecond
+	}
+	return defaultCallTimeout
 }
 
 // boundedReadonlyContext caps the deadline of a ReadonlyContext while keeping
@@ -389,12 +414,13 @@ func (m *MCPServerManager) rawTools(ctx agent.ReadonlyContext) ([]tool.Tool, err
 		ms.clearCooldown()
 		ms.setStatus("connected", "")
 		ms.setToolCount(len(tsTools))
+		callTimeout := ms.callTimeout()
 		for _, t := range tsTools {
 			nsName := MCPToolName(ms.name, t.Name())
 			if !allowsMCPTool(ms.cfg, nsName) {
 				continue
 			}
-			out = append(out, &namedMCPTool{Tool: t, name: nsName})
+			out = append(out, &namedMCPTool{Tool: t, name: nsName, timeout: callTimeout})
 		}
 	}
 	return out, nil
@@ -769,7 +795,8 @@ func allowsMCPTool(cfg *config.MCPServerConfig, nsName string) bool {
 // toolinternal.FunctionTool and ADK's handleFunctionCalls can dispatch it.
 type namedMCPTool struct {
 	tool.Tool
-	name string
+	name    string
+	timeout time.Duration
 }
 
 func (t *namedMCPTool) Name() string { return t.name }
@@ -790,15 +817,79 @@ func (t *namedMCPTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) 
 	return toolutils.PackTool(req, t)
 }
 
-// Run delegates execution to the embedded MCP tool, satisfying
-// toolinternal.FunctionTool so ADK can dispatch function calls.
+// Run delegates execution to the embedded MCP tool bounded by the server's
+// call timeout, satisfying toolinternal.FunctionTool so ADK can dispatch
+// function calls. This is the single enforcement point for every MCP tool
+// (direct, gateway hot, and mcp_call_tool all dispatch these wrappers).
+//
+// The underlying SDK call runs behind a hard deadline with a buffered result
+// channel, mirroring toolsCached: a transport that ignores context
+// cancellation cannot stall the model call past the configured timeout. A
+// timeout is a per-call failure only - it never arms the server's connect
+// cooldown, changes status, or invalidates the tool-list cache.
 func (t *namedMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) {
-	if ft, ok := t.Tool.(interface {
+	ft, ok := t.Tool.(interface {
 		Run(ctx agent.Context, args any) (map[string]any, error)
-	}); ok {
-		return ft.Run(ctx, args)
+	})
+	if !ok {
+		return nil, fmt.Errorf("mcp tool %q: underlying tool does not implement Run", t.name)
 	}
-	return nil, fmt.Errorf("mcp tool %q: underlying tool does not implement Run", t.name)
+
+	timeout := t.timeout
+	if timeout <= 0 {
+		timeout = defaultCallTimeout
+	}
+	runCtx, cancel := ctx.WithAgentTimeout(timeout)
+	derived := runCtx != nil
+	if !derived {
+		// Some Context implementations (agent.ContextMock) return nil from
+		// WithAgentTimeout; keep the original context rather than calling
+		// context methods it may not support, and enforce the deadline with
+		// an explicit timer below.
+		runCtx = ctx
+	}
+	if cancel == nil {
+		cancel = func() {}
+	}
+	defer cancel()
+
+	var timeoutCh <-chan time.Time
+	if !derived {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	type runResult struct {
+		value map[string]any
+		err   error
+	}
+	res := make(chan runResult, 1)
+	go func() {
+		value, err := ft.Run(runCtx, args)
+		res <- runResult{value: value, err: err}
+	}()
+
+	select {
+	case r := <-res:
+		if r.err != nil &&
+			ctx.Err() == nil &&
+			runCtx.Err() == context.DeadlineExceeded &&
+			errors.Is(r.err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("mcp tool %q exceeded %s", t.name, timeout)
+		}
+		return r.value, r.err
+	case <-runCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("mcp tool %q exceeded %s", t.name, timeout)
+	case <-timeoutCh:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("mcp tool %q exceeded %s", t.name, timeout)
+	}
 }
 
 func (ms *managedServer) setStatus(status, errMsg string) {

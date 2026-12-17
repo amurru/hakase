@@ -37,7 +37,10 @@ type MCPServerRequest struct {
 	Disabled  bool                         `json:"disabled"`
 	Tools     *config.MCPServerToolsConfig `json:"tools"`
 	TimeoutMs int                          `json:"timeout_ms"`
-	OAuth     *config.MCPOAuthConfig       `json:"oauth"`
+	// CallTimeoutMs is a pointer so updates can distinguish omitted (preserve
+	// the stored value) from explicit 0 (reset to the default).
+	CallTimeoutMs *int                   `json:"call_timeout_ms"`
+	OAuth         *config.MCPOAuthConfig `json:"oauth"`
 }
 
 // MCPRouter is the minimum interface needed by RegisterMCPRoutes.
@@ -176,6 +179,15 @@ func (api *MCPAPI) UpdateServer(w http.ResponseWriter, r *http.Request) {
 
 	srv := serverRequestToConfig(&req)
 
+	// The shipped editor does not load or send call_timeout_ms yet, so an
+	// omitted field on update must preserve the stored value instead of
+	// resetting it to zero. An explicit 0 still resets to the default.
+	if req.CallTimeoutMs == nil {
+		if existing, ok := mg.ServerConfig(name); ok {
+			srv.CallTimeoutMs = existing.CallTimeoutMs
+		}
+	}
+
 	// The read API redacts OAuth secrets and the UI never sends the oauth
 	// block back, so an omitted oauth on update means "keep the stored
 	// OAuth" (secret included), not "remove it" - otherwise any edit of an
@@ -218,16 +230,21 @@ func (api *MCPAPI) DeleteServer(w http.ResponseWriter, r *http.Request) {
 
 // serverRequestToConfig converts a write request into an MCPServerConfig.
 func serverRequestToConfig(req *MCPServerRequest) *config.MCPServerConfig {
+	callTimeout := 0
+	if req.CallTimeoutMs != nil {
+		callTimeout = *req.CallTimeoutMs
+	}
 	return &config.MCPServerConfig{
-		Type:      req.Type,
-		Command:   req.Command,
-		Env:       req.Env,
-		URL:       req.URL,
-		Headers:   req.Headers,
-		Disabled:  req.Disabled,
-		Tools:     req.Tools,
-		TimeoutMs: req.TimeoutMs,
-		OAuth:     req.OAuth,
+		Type:          req.Type,
+		Command:       req.Command,
+		Env:           req.Env,
+		URL:           req.URL,
+		Headers:       req.Headers,
+		Disabled:      req.Disabled,
+		Tools:         req.Tools,
+		TimeoutMs:     req.TimeoutMs,
+		CallTimeoutMs: callTimeout,
+		OAuth:         req.OAuth,
 	}
 }
 

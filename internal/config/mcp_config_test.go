@@ -3,12 +3,26 @@ package config
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
 
+// isolateHome redirects HOME/XDG_CONFIG_HOME/USERPROFILE to a fresh temp dir
+// so tests never inherit the developer's user-home state.
+func isolateHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("USERPROFILE", home)
+	return home
+}
+
 func setupMCPConfigTest(t *testing.T) {
 	t.Helper()
+	isolateHome(t)
 	// Isolate ~/.hakase so user mcp.json does not leak.
 	t.Setenv("HAKASE_HOME", t.TempDir())
 	// Reset the cached mcp registry file path between tests.
@@ -455,6 +469,121 @@ func TestMCPServerConfigOAuthWiredThroughValidate(t *testing.T) {
 	srv.OAuth = &MCPOAuthConfig{ClientIDURL: "https://h.example.com/client.json"}
 	if err := srv.Validate(); err != nil {
 		t.Errorf("valid oauth rejected: %v", err)
+	}
+}
+
+func TestMCPServerConfigCallTimeoutJSONRoundTrip(t *testing.T) {
+	in := `{"type":"http","url":"https://mcp.example.com/mcp","call_timeout_ms":45000}`
+	var srv MCPServerConfig
+	if err := json.Unmarshal([]byte(in), &srv); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if srv.CallTimeoutMs != 45000 {
+		t.Fatalf("CallTimeoutMs = %d, want 45000", srv.CallTimeoutMs)
+	}
+	out, err := json.Marshal(srv)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(out), `"call_timeout_ms":45000`) {
+		t.Fatalf("marshaled = %s, want call_timeout_ms preserved", out)
+	}
+	zeroOut, err := json.Marshal(&MCPServerConfig{Type: "http", URL: "https://mcp.example.com/mcp"})
+	if err != nil {
+		t.Fatalf("marshal zero: %v", err)
+	}
+	if strings.Contains(string(zeroOut), "call_timeout_ms") {
+		t.Fatalf("zero CallTimeoutMs must be omitted, got %s", zeroOut)
+	}
+}
+
+func TestMCPServerConfigValidateCallTimeout(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout int
+		wantErr string
+	}{
+		{"negative rejected", -1, "call_timeout_ms"},
+		{"zero accepted", 0, ""},
+		{"positive accepted", 30000, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &MCPServerConfig{Type: "http", URL: "https://mcp.example.com/mcp", CallTimeoutMs: tc.timeout}
+			err := srv.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	if strconv.IntSize == 64 {
+		overflow := int64(maxCallTimeoutMs) + 1
+		srv := &MCPServerConfig{Type: "http", URL: "https://mcp.example.com/mcp", CallTimeoutMs: int(overflow)}
+		err := srv.Validate()
+		if err == nil {
+			t.Fatal("Validate() = nil for overflowing call_timeout_ms, want error")
+		}
+		if !strings.Contains(err.Error(), "call_timeout_ms") {
+			t.Fatalf("Validate() = %v, want error naming call_timeout_ms", err)
+		}
+	}
+}
+
+func TestLoadMCPRegistryCallTimeoutPreserved(t *testing.T) {
+	setupMCPConfigTest(t)
+
+	// Project config value survives with no user override.
+	cfg := &Config{
+		MCPServers: MCPConfig{
+			Servers: map[string]*MCPServerConfig{
+				"web": {Type: "http", URL: "https://project.example.com/mcp", CallTimeoutMs: 12000},
+			},
+		},
+	}
+	reg, err := LoadMCPRegistry(cfg)
+	if err != nil {
+		t.Fatalf("LoadMCPRegistry: %v", err)
+	}
+	if got := reg.Servers["web"].CallTimeoutMs; got != 12000 {
+		t.Fatalf("project CallTimeoutMs = %d, want 12000", got)
+	}
+
+	// A user-registry full-entry override wins, including call_timeout_ms.
+	if err := saveMCPUserRegistry(MCPUserRegistry{
+		Servers: map[string]*MCPServerConfig{
+			"web": {Type: "http", URL: "https://user.example.com/mcp", CallTimeoutMs: 45000},
+		},
+	}); err != nil {
+		t.Fatalf("save user registry: %v", err)
+	}
+	reg, err = LoadMCPRegistry(cfg)
+	if err != nil {
+		t.Fatalf("LoadMCPRegistry with user override: %v", err)
+	}
+	if got := reg.Servers["web"].CallTimeoutMs; got != 45000 {
+		t.Fatalf("user CallTimeoutMs = %d, want 45000", got)
+	}
+	if reg.Servers["web"].URL != "https://user.example.com/mcp" {
+		t.Fatalf("user override URL = %q, want user entry", reg.Servers["web"].URL)
+	}
+
+	// Persistence round-trip of the user registry preserves the field.
+	loaded, err := loadMCPUserRegistry()
+	if err != nil {
+		t.Fatalf("load user registry: %v", err)
+	}
+	if got := loaded.Servers["web"].CallTimeoutMs; got != 45000 {
+		t.Fatalf("persisted CallTimeoutMs = %d, want 45000", got)
 	}
 }
 

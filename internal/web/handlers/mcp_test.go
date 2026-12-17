@@ -135,6 +135,195 @@ func TestMCPServerCreate(t *testing.T) {
 	}
 }
 
+func TestMCPServerCreateStoresCallTimeout(t *testing.T) {
+	setupMCPHandlerTest(t, nil)
+
+	body := `{"name": "web", "type": "http", "url": "http://localhost:9333/mcp", "call_timeout_ms": 45000}`
+	handler := (&MCPAPI{}).CreateServer
+	req := httptest.NewRequest("POST", "/mcp/servers", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	got, ok := mcp.MCPManager.ServerConfig("web")
+	if !ok || got.CallTimeoutMs != 45000 {
+		t.Fatalf("expected CallTimeoutMs=45000, got %+v ok=%v", got, ok)
+	}
+}
+
+func TestMCPServerListIncludesCallTimeout(t *testing.T) {
+	setupMCPHandlerTest(t, map[string]*config.MCPServerConfig{
+		"web": {
+			Type:          "http",
+			URL:           "http://localhost:9333/mcp",
+			CallTimeoutMs: 45000,
+			Env:           map[string]string{"TOKEN": "secret_env_value"},
+			Headers:       map[string]string{"Authorization": "Bearer secret_header_value"},
+			OAuth:         &config.MCPOAuthConfig{ClientID: "cid", ClientSecret: "secret_oauth_value"},
+		},
+	})
+
+	handler := (&MCPAPI{}).ListServers
+	req := httptest.NewRequest("GET", "/mcp/servers", nil)
+	w := httptest.NewRecorder()
+	handler(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "secret_env_value") || strings.Contains(body, "secret_header_value") || strings.Contains(body, "secret_oauth_value") {
+		t.Fatalf("read API must keep env/headers/oauth secrets redacted, got %s", body)
+	}
+	if !strings.Contains(body, `"call_timeout_ms":45000`) {
+		t.Fatalf("read API must include call_timeout_ms, got %s", body)
+	}
+	var servers []MCPServerDTO
+	if err := json.NewDecoder(w.Body).Decode(&servers); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(servers) != 1 || servers[0].Config == nil || servers[0].Config.CallTimeoutMs != 45000 {
+		t.Fatalf("expected call_timeout_ms=45000 in config, got %+v", servers)
+	}
+	if servers[0].Config.OAuth == nil || servers[0].Config.OAuth.ClientSecret != "" {
+		t.Fatalf("expected oauth client_secret redacted, got %+v", servers[0].Config.OAuth)
+	}
+}
+
+func TestMCPServerUpdateCallTimeoutPersists(t *testing.T) {
+	setupMCPHandlerTest(t, map[string]*config.MCPServerConfig{
+		"web": {Type: "http", URL: "http://localhost:9000/mcp", CallTimeoutMs: 10000},
+	})
+
+	handler := (&MCPAPI{}).UpdateServer
+	body := `{"type": "http", "url": "http://localhost:9000/mcp", "call_timeout_ms": 45000}`
+	req := httptest.NewRequest("PUT", "/mcp/servers/web", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Rebuild manager from the same project config - the user registry must
+	// carry the updated call timeout.
+	m2, err := mcp.NewMCPServerManager(&config.Config{MCPServers: config.MCPConfig{
+		Servers: map[string]*config.MCPServerConfig{
+			"web": {Type: "http", URL: "http://localhost:9000/mcp", CallTimeoutMs: 10000},
+		},
+	}}, nil)
+	if err != nil {
+		t.Fatalf("reload manager: %v", err)
+	}
+	got, ok := m2.ServerConfig("web")
+	if !ok || got.CallTimeoutMs != 45000 {
+		t.Fatalf("expected persisted CallTimeoutMs=45000, got %+v ok=%v", got, ok)
+	}
+
+	// Negative value is rejected and leaves the stored config unchanged.
+	badBody := `{"type": "http", "url": "http://localhost:9000/mcp", "call_timeout_ms": -1}`
+	req = httptest.NewRequest("PUT", "/mcp/servers/web", strings.NewReader(badBody))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "call_timeout_ms") {
+		t.Fatalf("error should name call_timeout_ms, got %s", w.Body.String())
+	}
+	got, ok = mcp.MCPManager.ServerConfig("web")
+	if !ok || got.CallTimeoutMs != 45000 {
+		t.Fatalf("stored config must be unchanged after rejected update, got %+v ok=%v", got, ok)
+	}
+}
+
+func TestMCPServerUpdateCallTimeoutOmittedZeroAndSet(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"omitted preserves stored", `{"type": "http", "url": "http://localhost:9001/mcp"}`, 45000},
+		{"explicit zero resets to default", `{"type": "http", "url": "http://localhost:9001/mcp", "call_timeout_ms": 0}`, 0},
+		{"positive sets value", `{"type": "http", "url": "http://localhost:9001/mcp", "call_timeout_ms": 60000}`, 60000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupMCPHandlerTest(t, map[string]*config.MCPServerConfig{
+				"web": {Type: "http", URL: "http://localhost:9000/mcp", CallTimeoutMs: 45000},
+			})
+
+			handler := (&MCPAPI{}).UpdateServer
+			req := httptest.NewRequest("PUT", "/mcp/servers/web", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+
+			got, ok := mcp.MCPManager.ServerConfig("web")
+			if !ok || got.CallTimeoutMs != tc.want {
+				t.Fatalf("CallTimeoutMs = %+v ok=%v, want %d", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestMCPServerCreateCallTimeoutOmittedOrZero(t *testing.T) {
+	setupMCPHandlerTest(t, nil)
+
+	handler := (&MCPAPI{}).CreateServer
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"omitted", `{"name": "a", "type": "http", "url": "http://localhost:9333/mcp"}`},
+		{"explicit zero", `{"name": "b", "type": "http", "url": "http://localhost:9334/mcp", "call_timeout_ms": 0}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/mcp/servers", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+	for _, name := range []string{"a", "b"} {
+		got, ok := mcp.MCPManager.ServerConfig(name)
+		if !ok || got.CallTimeoutMs != 0 {
+			t.Fatalf("server %q CallTimeoutMs = %+v ok=%v, want 0", name, got, ok)
+		}
+	}
+}
+
+func TestMCPServerCreateRejectsNegativeCallTimeout(t *testing.T) {
+	setupMCPHandlerTest(t, nil)
+
+	body := `{"name": "bad", "type": "http", "url": "http://localhost:9333/mcp", "call_timeout_ms": -1}`
+	handler := (&MCPAPI{}).CreateServer
+	req := httptest.NewRequest("POST", "/mcp/servers", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "call_timeout_ms") {
+		t.Fatalf("error should name call_timeout_ms, got %s", w.Body.String())
+	}
+	if len(mcp.MCPManager.ListServers()) != 0 {
+		t.Fatalf("no server should have been added, got %+v", mcp.MCPManager.ListServers())
+	}
+}
+
 func TestMCPServerCreateEmptyName(t *testing.T) {
 	setupMCPHandlerTest(t, nil)
 
