@@ -79,8 +79,6 @@ func (e *FallbackProviderConfig) UnmarshalJSON(data []byte) error {
 				return fmt.Errorf("fallback provider entry: unknown field %q", key)
 			}
 		}
-		// has_api_key is response-only; presence is derived from the stored key.
-		out.HasAPIKey = false
 		*e = out
 		return nil
 	default:
