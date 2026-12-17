@@ -829,6 +829,14 @@ func (t *namedMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 		timeout = defaultCallTimeout
 	}
 	runCtx, cancel := ctx.WithAgentTimeout(timeout)
+	if runCtx == nil {
+		// Some Context implementations (agent.ContextMock) return nil; fall
+		// back to the original context rather than panicking on derivation.
+		runCtx, cancel = ctx, func() {}
+	}
+	if cancel == nil {
+		cancel = func() {}
+	}
 	defer cancel()
 
 	type runResult struct {

@@ -162,6 +162,7 @@ func TestMCPServerListIncludesCallTimeout(t *testing.T) {
 			CallTimeoutMs: 45000,
 			Env:           map[string]string{"TOKEN": "secret_env_value"},
 			Headers:       map[string]string{"Authorization": "Bearer secret_header_value"},
+			OAuth:         &config.MCPOAuthConfig{ClientID: "cid", ClientSecret: "secret_oauth_value"},
 		},
 	})
 
@@ -174,8 +175,8 @@ func TestMCPServerListIncludesCallTimeout(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	if strings.Contains(body, "secret_env_value") || strings.Contains(body, "secret_header_value") {
-		t.Fatalf("read API must keep env/headers redacted, got %s", body)
+	if strings.Contains(body, "secret_env_value") || strings.Contains(body, "secret_header_value") || strings.Contains(body, "secret_oauth_value") {
+		t.Fatalf("read API must keep env/headers/oauth secrets redacted, got %s", body)
 	}
 	if !strings.Contains(body, `"call_timeout_ms":45000`) {
 		t.Fatalf("read API must include call_timeout_ms, got %s", body)
@@ -186,6 +187,9 @@ func TestMCPServerListIncludesCallTimeout(t *testing.T) {
 	}
 	if len(servers) != 1 || servers[0].Config == nil || servers[0].Config.CallTimeoutMs != 45000 {
 		t.Fatalf("expected call_timeout_ms=45000 in config, got %+v", servers)
+	}
+	if servers[0].Config.OAuth == nil || servers[0].Config.OAuth.ClientSecret != "" {
+		t.Fatalf("expected oauth client_secret redacted, got %+v", servers[0].Config.OAuth)
 	}
 }
 

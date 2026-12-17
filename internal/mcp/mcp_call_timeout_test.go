@@ -201,6 +201,39 @@ func TestNamedMCPToolRunParentCancelNotTimeout(t *testing.T) {
 	}
 }
 
+// nilTimeoutContext is a ContextMock-like agent.Context whose WithAgentTimeout
+// returns nil (matching agent.ContextMock) while Deadline/Done/Err/Value
+// delegate to a real context so the fallback path is testable.
+type nilTimeoutContext struct {
+	agent.ContextMock
+	ctx context.Context
+}
+
+func (c *nilTimeoutContext) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
+func (c *nilTimeoutContext) Done() <-chan struct{}       { return c.ctx.Done() }
+func (c *nilTimeoutContext) Err() error                  { return c.ctx.Err() }
+func (c *nilTimeoutContext) Value(key any) any           { return c.ctx.Value(key) }
+func (c *nilTimeoutContext) WithAgentTimeout(time.Duration) (agent.Context, context.CancelFunc) {
+	return nil, nil
+}
+
+func TestNamedMCPToolRunNilDerivedContextFallsBack(t *testing.T) {
+	stub := &stubCallTool{
+		name: "echo",
+		run: func(agent.Context, any) (map[string]any, error) {
+			return map[string]any{"output": "pong"}, nil
+		},
+	}
+	w := &namedMCPTool{Tool: stub, name: "mcp_web_echo", timeout: time.Second}
+	res, err := w.Run(&nilTimeoutContext{ctx: context.Background()}, map[string]any{})
+	if err != nil {
+		t.Fatalf("Run with nil derived context: %v", err)
+	}
+	if res["output"] != "pong" {
+		t.Fatalf("result = %v, want output pong", res)
+	}
+}
+
 func TestNamedMCPToolRunZeroTimeoutUsesDefault(t *testing.T) {
 	orig := defaultCallTimeout
 	defaultCallTimeout = 200 * time.Millisecond
