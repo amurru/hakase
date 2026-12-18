@@ -266,10 +266,52 @@ export function serializeFallbackEntry(row: FallbackChainRow): FallbackPutEntry 
   return out
 }
 
+// fallbackBaselineFromSerialized returns a secret-free baseline for the
+// fallback chain after a successful PUT: provider/model/base entry shape,
+// without write-only api_key or client-only clear_api_key fields.
+export function fallbackBaselineFromSerialized(entries: FallbackPutEntry[]): FallbackPutEntry[] {
+  return entries.map((entry) => {
+    if (typeof entry === 'string') return entry
+    const out: FallbackPutEntryObject = { provider: entry.provider }
+    if (entry.model_name !== undefined && entry.model_name !== '') {
+      out.model_name = entry.model_name
+    }
+    if (entry.base_url !== undefined && entry.base_url !== '') {
+      out.base_url = entry.base_url
+    }
+    return out
+  })
+}
+
 // reconcileFallbackRowsAfterSave clears submitted key drafts and clear flags
 // and refreshes key-presence/identity metadata to match what was PUT, so a
-// failed post-save reload cannot leave completed key actions pending.
-export function reconcileFallbackRowsAfterSave(rows: FallbackChainRow[]): FallbackChainRow[] {
+// failed post-save reload cannot leave completed key actions pending. Stored
+// key presence is matched by exact identity tuple across the full pre-save
+// chain (matching the backend), combining the previous config's has_api_key
+// entries with current-row original identities, so deleting one keyed row and
+// reusing its identity on another row retains the reported stored key.
+export function reconcileFallbackRowsAfterSave(
+  rows: FallbackChainRow[],
+  previousRaw?: unknown,
+): FallbackChainRow[] {
+  const storedKeys = new Map<string, boolean>()
+  const recordStored = (id: FallbackIdentity) => {
+    storedKeys.set(identityKey(id), true)
+  }
+  if (Array.isArray(previousRaw)) {
+    for (const entry of previousRaw) {
+      if (!isPlainObject(entry) || entry.has_api_key !== true) continue
+      recordStored({
+        provider: typeof entry.provider === 'string' ? entry.provider : '',
+        model_name: typeof entry.model_name === 'string' ? entry.model_name : '',
+        base_url: typeof entry.base_url === 'string' ? entry.base_url : '',
+      })
+    }
+  }
+  for (const row of rows) {
+    if (row.legacy || !row.has_stored_key) continue
+    recordStored(row.original_identity ?? identityOf(row))
+  }
   return rows.map((row) => {
     if (row.legacy) {
       return {
@@ -294,12 +336,8 @@ export function reconcileFallbackRowsAfterSave(rows: FallbackChainRow[]): Fallba
       stored = false
     } else if (row.api_key_input.trim() !== '') {
       stored = true
-    } else if (
-      row.has_stored_key &&
-      row.original_identity !== null &&
-      sameIdentity(sent, row.original_identity)
-    ) {
-      stored = true
+    } else {
+      stored = storedKeys.get(identityKey(sent)) === true
     }
     return {
       ...row,

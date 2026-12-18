@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_MCP_INIT_TIMEOUT_MS,
   MAX_MCP_TIMEOUT_MS,
   buildMCPTimeoutPayload,
   loadMCPTimeouts,
@@ -111,27 +112,47 @@ describe('parseTimeoutInput', () => {
   })
 
   it('rejects values that overflow the downstream Go duration range', () => {
-    const overflow = MAX_MCP_TIMEOUT_MS + 1
-    for (const value of [String(overflow), overflow]) {
-      const res = parseTimeoutInput(value, field)
+    const initOverflow = MAX_MCP_INIT_TIMEOUT_MS + 1
+    const callOverflow = MAX_MCP_TIMEOUT_MS + 1
+    for (const value of [String(initOverflow), initOverflow]) {
+      const res = parseTimeoutInput(value, 'timeout_ms')
       expect(res.ok).toBe(false)
-      if (!res.ok) expect(res.error).toContain(field)
+      if (!res.ok) expect(res.error).toContain('timeout_ms')
     }
-    expect(parseTimeoutInput(String(MAX_MCP_TIMEOUT_MS), field)).toEqual({
+    for (const value of [String(callOverflow), callOverflow]) {
+      const res = parseTimeoutInput(value, 'call_timeout_ms')
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error).toContain('call_timeout_ms')
+    }
+    // timeout_ms reserves the backend's 2s tools-list padding; call_timeout_ms
+    // keeps the full duration boundary.
+    expect(parseTimeoutInput(String(MAX_MCP_INIT_TIMEOUT_MS), 'timeout_ms')).toEqual({
+      ok: true,
+      value: MAX_MCP_INIT_TIMEOUT_MS,
+    })
+    expect(parseTimeoutInput(MAX_MCP_INIT_TIMEOUT_MS, 'timeout_ms')).toEqual({
+      ok: true,
+      value: MAX_MCP_INIT_TIMEOUT_MS,
+    })
+    expect(parseTimeoutInput(String(MAX_MCP_TIMEOUT_MS), 'call_timeout_ms')).toEqual({
       ok: true,
       value: MAX_MCP_TIMEOUT_MS,
     })
-    expect(parseTimeoutInput(MAX_MCP_TIMEOUT_MS, field)).toEqual({
+    expect(parseTimeoutInput(MAX_MCP_TIMEOUT_MS, 'call_timeout_ms')).toEqual({
       ok: true,
       value: MAX_MCP_TIMEOUT_MS,
     })
-    expect(buildMCPTimeoutPayload(String(overflow), '0')).toEqual({
+    expect(buildMCPTimeoutPayload(String(initOverflow), '0')).toEqual({
       ok: false,
-      error: `timeout_ms must not exceed ${MAX_MCP_TIMEOUT_MS}`,
+      error: `timeout_ms must not exceed ${MAX_MCP_INIT_TIMEOUT_MS}`,
     })
-    expect(buildMCPTimeoutPayload('0', overflow)).toEqual({
+    expect(buildMCPTimeoutPayload('0', callOverflow)).toEqual({
       ok: false,
       error: `call_timeout_ms must not exceed ${MAX_MCP_TIMEOUT_MS}`,
+    })
+    expect(buildMCPTimeoutPayload(String(MAX_MCP_INIT_TIMEOUT_MS), MAX_MCP_TIMEOUT_MS)).toEqual({
+      ok: true,
+      value: { timeout_ms: MAX_MCP_INIT_TIMEOUT_MS, call_timeout_ms: MAX_MCP_TIMEOUT_MS },
     })
   })
 

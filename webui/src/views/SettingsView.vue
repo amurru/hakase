@@ -2,11 +2,13 @@
 import { ref, onMounted } from 'vue'
 import { apiFetch, getMediaStatus, type MediaStatusResponse } from '@/lib/api'
 import {
+  fallbackBaselineFromSerialized,
   fallbackChainPatch,
   reconcileFallbackRowsAfterSave,
   rowsFromConfig,
   validateFallbackRows,
   type FallbackChainRow,
+  type FallbackPutEntry,
 } from '@/lib/fallbackProviders'
 import FallbackChainEditor from '@/components/settings/FallbackChainEditor.vue'
 import { toast } from 'vue-sonner'
@@ -538,12 +540,22 @@ async function saveConfig() {
     }
     await apiFetch('/config', { method: 'PUT', body: payload })
     toast.success('Configuration saved')
-    // Reconcile submitted fallback row key actions before the reload so a
-    // failed GET cannot leave completed drafts/clears pending.
+    // Advance the fallback baseline from what was actually persisted (without
+    // secret values), then reconcile submitted key actions against the
+    // pre-save chain before the reload so a failed GET cannot leave a stale
+    // baseline or completed actions pending.
     if ('fallback_providers' in payload) {
+      const previousFallback = original.value.fallback_providers
+      const serialized = payload.fallback_providers
+      if (Array.isArray(serialized)) {
+        original.value = {
+          ...original.value,
+          fallback_providers: fallbackBaselineFromSerialized(serialized as FallbackPutEntry[]),
+        }
+      }
       form.value = {
         ...form.value,
-        fallback_rows: reconcileFallbackRowsAfterSave(form.value.fallback_rows),
+        fallback_rows: reconcileFallbackRowsAfterSave(form.value.fallback_rows, previousFallback),
       }
     }
     // Reset the write-only key inputs - the new key was persisted, and it is

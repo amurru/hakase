@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   addFallbackRow,
   convertFallbackRow,
+  fallbackBaselineFromSerialized,
   fallbackChainPatch,
   fallbackKeyReentryWarning,
   fallbackKeyStatus,
@@ -397,6 +398,53 @@ describe('reconcileFallbackRowsAfterSave', () => {
       api_key_input: '',
       clear_api_key: false,
     })
+  })
+
+  it('matches stored-key presence across the complete pre-save chain by tuple', () => {
+    const raw = [
+      { provider: 'openai', model_name: 'a', has_api_key: true },
+      { provider: 'openai', model_name: 'b', has_api_key: true },
+    ]
+    const rows = rowsFromConfig(raw)
+    // Delete the b row and reuse its identity on the remaining row: the
+    // backend preserves b's key by tuple match.
+    const reused = reconcileFallbackRowsAfterSave(
+      [{ ...rows[0], model_name: 'b' }],
+      raw,
+    )
+    expect(reused[0].has_stored_key).toBe(true)
+    expect(reused[0].original_identity).toEqual({
+      provider: 'openai',
+      model_name: 'b',
+      base_url: '',
+    })
+    // Explicit clear still wins over tuple matching.
+    const cleared = reconcileFallbackRowsAfterSave(
+      [{ ...rows[0], model_name: 'b', clear_api_key: true }],
+      raw,
+    )
+    expect(cleared[0].has_stored_key).toBe(false)
+  })
+})
+
+describe('fallbackBaselineFromSerialized', () => {
+  it('strips write-only key controls while preserving entry shape', () => {
+    expect(
+      fallbackBaselineFromSerialized([
+        'gemini',
+        {
+          provider: 'openai',
+          model_name: 'gpt-4o',
+          base_url: 'https://a.example/v1',
+          api_key: 'sk-secret',
+        },
+        { provider: 'openai-compatible', clear_api_key: true },
+      ]),
+    ).toEqual([
+      'gemini',
+      { provider: 'openai', model_name: 'gpt-4o', base_url: 'https://a.example/v1' },
+      { provider: 'openai-compatible' },
+    ])
   })
 })
 

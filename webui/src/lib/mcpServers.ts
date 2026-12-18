@@ -16,6 +16,14 @@ export type TimeoutParseResult =
 // time.Millisecond). Values above this overflow time.Duration(ms) * time.Millisecond.
 export const MAX_MCP_TIMEOUT_MS = 9223372036854
 
+// Initialization timeout_ms also feeds the tools-list budget, which adds a
+// 2s padding before comparing; reserve that padding so the sum cannot overflow.
+export const MAX_MCP_INIT_TIMEOUT_MS = MAX_MCP_TIMEOUT_MS - 2000
+
+function maxTimeoutForField(fieldName: string): number {
+  return fieldName === 'timeout_ms' ? MAX_MCP_INIT_TIMEOUT_MS : MAX_MCP_TIMEOUT_MS
+}
+
 function normalizeTimeout(v: unknown): number {
   return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : 0
 }
@@ -41,6 +49,7 @@ export function mcpTimeoutInputValue(n: number): string {
 // everything else is rejected with a field-named error so the form can show
 // which input is wrong.
 export function parseTimeoutInput(value: unknown, fieldName: string): TimeoutParseResult {
+  const maxValue = maxTimeoutForField(fieldName)
   if (value === undefined || value === null) return { ok: true, value: 0 }
   if (typeof value === 'string') {
     const trimmed = value.trim()
@@ -52,8 +61,8 @@ export function parseTimeoutInput(value: unknown, fieldName: string): TimeoutPar
     if (!Number.isSafeInteger(parsed)) {
       return { ok: false, error: `${fieldName} must be a non-negative whole number` }
     }
-    if (parsed > MAX_MCP_TIMEOUT_MS) {
-      return { ok: false, error: `${fieldName} must not exceed ${MAX_MCP_TIMEOUT_MS}` }
+    if (parsed > maxValue) {
+      return { ok: false, error: `${fieldName} must not exceed ${maxValue}` }
     }
     return { ok: true, value: parsed }
   }
@@ -61,8 +70,8 @@ export function parseTimeoutInput(value: unknown, fieldName: string): TimeoutPar
     if (!Number.isSafeInteger(value) || value < 0) {
       return { ok: false, error: `${fieldName} must be a non-negative whole number` }
     }
-    if (value > MAX_MCP_TIMEOUT_MS) {
-      return { ok: false, error: `${fieldName} must not exceed ${MAX_MCP_TIMEOUT_MS}` }
+    if (value > maxValue) {
+      return { ok: false, error: `${fieldName} must not exceed ${maxValue}` }
     }
     return { ok: true, value }
   }
