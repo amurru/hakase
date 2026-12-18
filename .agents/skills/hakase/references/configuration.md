@@ -86,11 +86,13 @@ structured objects `{provider, model_name, base_url, api_key}`:
   ONLY when its provider matches the primary provider (empty primary = `gemini`);
   a keyless different-provider entry is skipped with a warning naming
   provider/model and the next entry is tried.
-- `api_key` is write-only in the config API: `GET /api/config` returns
-  `has_api_key` presence only, and `PUT` preserves/clears keys by the
-  `(provider, model_name, base_url)` tuple. The Settings view keeps the legacy
-  comma editor for all-string chains and shows structured entries read-only
-  (preserving the array exactly); the full chain editor is a separate lane.
+- `api_key` is write-only in the config API: `GET /api/config` never returns
+  key values (only `has_api_key` presence), and `PUT` preserves/clears keys by
+  the `(provider, model_name, base_url)` tuple. The Settings view includes a
+  fallback chain editor to add, remove, reorder, and edit entries, set a
+  write-only per-entry key or clear a stored key (saved with the main Settings
+  Save), and convert legacy entries; legacy provider-name strings are preserved
+  as strings until explicitly converted.
 - The vision model path never uses the fallback chain (explicit `vision_provider`
   / `vision_base_url` precedence is unchanged).
 - Pre-output transient provider failures (429/5xx and allowlisted network/timeout/

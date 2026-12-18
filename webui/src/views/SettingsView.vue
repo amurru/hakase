@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { apiFetch, getMediaStatus, type MediaStatusResponse } from '@/lib/api'
 import {
-  normalizeFallbackProviders,
-  fallbackProvidersToText,
-  hasStructuredFallbackProviders,
-  fallbackProvidersPatch,
-  fallbackProviderSummaries,
-  type FallbackProviderEntry,
+  fallbackBaselineFromSerialized,
+  fallbackChainPatch,
+  reconcileFallbackRowsAfterSave,
+  rowsFromConfig,
+  validateFallbackRows,
+  type FallbackChainRow,
+  type FallbackPutEntry,
 } from '@/lib/fallbackProviders'
+import FallbackChainEditor from '@/components/settings/FallbackChainEditor.vue'
 import { toast } from 'vue-sonner'
 import { useAppStore } from '@/stores/app'
 import { Button } from '@/components/ui/button'
@@ -34,8 +36,7 @@ interface SettingsForm {
   model_name: string
   base_url: string
   summary_model: string
-  fallback_providers: FallbackProviderEntry[]
-  fallback_providers_text: string
+  fallback_rows: FallbackChainRow[]
   thinking_level: string
   chat_buffer_size: number
   task_checkpoint: boolean
@@ -125,8 +126,7 @@ const form = ref<SettingsForm>({
   model_name: '',
   base_url: '',
   summary_model: '',
-  fallback_providers: [],
-  fallback_providers_text: '',
+  fallback_rows: [],
   thinking_level: '',
   chat_buffer_size: 1000,
   task_checkpoint: false,
@@ -178,13 +178,6 @@ const form = ref<SettingsForm>({
   media_fal_video_model: 'fal-ai/wan/v2.7/text-to-video',
 })
 
-const fallbackProvidersStructured = computed(() =>
-  hasStructuredFallbackProviders(form.value.fallback_providers),
-)
-const fallbackProviderItems = computed(() =>
-  fallbackProviderSummaries(form.value.fallback_providers),
-)
-
 // -- helpers -------------------------------------------------------------
 
 function asStr(v: unknown): string {
@@ -226,7 +219,7 @@ function normalizeThinkingLevel(v: string): string {
 
 function fillForm(cfg: ConfigResponse['config']) {
   original.value = cfg
-  const fallbackRaw = normalizeFallbackProviders(cfg.fallback_providers)
+  const fallbackRows = rowsFromConfig(cfg.fallback_providers)
   const sb = asObj(cfg.sandbox)
   const lg = asObj(cfg.loop_guard)
   const ap = asObj(cfg.approval)
@@ -241,8 +234,7 @@ function fillForm(cfg: ConfigResponse['config']) {
     model_name: asStr(cfg.model_name),
     base_url: asStr(cfg.base_url),
     summary_model: asStr(cfg.summary_model),
-    fallback_providers: fallbackRaw,
-    fallback_providers_text: fallbackProvidersToText(fallbackRaw),
+    fallback_rows: fallbackRows,
     thinking_level: normalizeThinkingLevel(asStr(cfg.thinking_level)),
     chat_buffer_size: asNum(cfg.chat_buffer_size) || 1000,
     task_checkpoint: asBool(cfg.task_checkpoint),
@@ -383,10 +375,11 @@ function buildPayload(): Record<string, unknown> {
     if (form.value[f] !== asList(o[k])) p[k] = toList(form.value[f] as string)
   }
 
-  // fallback_providers: legacy all-string chains keep the comma editor; any
-  // structured entry preserves the exact original raw array untouched.
-  const fallbackPatch = fallbackProvidersPatch(o.fallback_providers, form.value.fallback_providers_text)
-  if (fallbackPatch.include && fallbackPatch.value) p.fallback_providers = fallbackPatch.value
+  // fallback_providers: include the full chain only when it changed or a
+  // per-row key draft/clear is pending, so unrelated saves preserve server
+  // keys and shape.
+  const chainPatch = fallbackChainPatch(form.value.fallback_rows, o.fallback_providers)
+  if (chainPatch.include) p.fallback_providers = chainPatch.value
 
   // context_files block
   const cf = asObj(o.context_files) || {}
@@ -533,12 +526,38 @@ async function saveConfig() {
   error.value = ''
   try {
     const payload = buildPayload()
+    if ('fallback_providers' in payload) {
+      const validationError = validateFallbackRows(form.value.fallback_rows)
+      if (validationError) {
+        error.value = validationError
+        toast.error(validationError)
+        return
+      }
+    }
     if (Object.keys(payload).length === 0) {
       toast.info('No changes to save')
       return
     }
     await apiFetch('/config', { method: 'PUT', body: payload })
     toast.success('Configuration saved')
+    // Advance the fallback baseline from what was actually persisted (without
+    // secret values), then reconcile submitted key actions against the
+    // pre-save chain before the reload so a failed GET cannot leave a stale
+    // baseline or completed actions pending.
+    if ('fallback_providers' in payload) {
+      const previousFallback = original.value.fallback_providers
+      const serialized = payload.fallback_providers
+      if (Array.isArray(serialized)) {
+        original.value = {
+          ...original.value,
+          fallback_providers: fallbackBaselineFromSerialized(serialized as FallbackPutEntry[]),
+        }
+      }
+      form.value = {
+        ...form.value,
+        fallback_rows: reconcileFallbackRowsAfterSave(form.value.fallback_rows, previousFallback),
+      }
+    }
     // Reset the write-only key inputs - the new key was persisted, and it is
     // never echoed back by GET.
     newAPIKey.value = ''
@@ -833,26 +852,12 @@ onMounted(loadConfig)
               </div>
 
               <div class="grid gap-2">
-                <template v-if="!fallbackProvidersStructured">
-                  <Label for="fallback_providers">Fallback providers (comma-separated)</Label>
-                  <Input id="fallback_providers" v-model="form.fallback_providers_text" :disabled="!writable" placeholder="openai" />
-                </template>
-                <template v-else>
-                  <Label>Fallback providers (read-only)</Label>
-                  <ul class="grid gap-1 rounded-md border border-border p-3 text-sm">
-                    <li v-for="(item, idx) in fallbackProviderItems" :key="idx" class="flex flex-wrap items-center gap-2">
-                      <span class="font-medium">{{ item.provider }}</span>
-                      <span v-if="item.model" class="text-muted-foreground">model: {{ item.model }}</span>
-                      <span v-if="item.baseUrl" class="text-muted-foreground">base_url: {{ item.baseUrl }}</span>
-                      <Badge v-if="item.structured" variant="outline" class="text-[10px]">
-                        {{ item.hasKey ? 'key set' : 'no key' }}
-                      </Badge>
-                    </li>
-                  </ul>
-                  <p class="text-[11px] text-muted-foreground">
-                    Structured fallback entries are preserved exactly and shown read-only. Edit config.json or use the config API to change them; an in-app chain editor is planned separately.
-                  </p>
-                </template>
+                <Label>Fallback provider chain</Label>
+                <p class="text-xs text-muted-foreground">
+                  Tried in order when the primary provider fails. Per-entry keys are write-only;
+                  legacy provider-name strings stay strings until explicitly customized.
+                </p>
+                <FallbackChainEditor v-model:rows="form.fallback_rows" :disabled="!writable || saving" />
               </div>
 
               <div class="grid gap-2">

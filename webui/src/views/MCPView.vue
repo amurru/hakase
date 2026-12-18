@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { apiFetch } from '@/lib/api'
+import {
+  buildMCPTimeoutPayload,
+  loadMCPTimeouts,
+  mcpTimeoutInputValue,
+} from '@/lib/mcpServers'
 import { toast } from 'vue-sonner'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -38,6 +43,7 @@ interface MCPServerConfig {
   headers?: Record<string, string>
   disabled?: boolean
   timeout_ms?: number
+  call_timeout_ms?: number
 }
 
 interface MCPServer {
@@ -60,6 +66,8 @@ interface ServerForm {
   env: string
   headers: string
   disabled: boolean
+  timeout_ms: string
+  call_timeout_ms: string
 }
 
 const servers = ref<MCPServer[]>([])
@@ -83,8 +91,15 @@ const form = ref<ServerForm>({
   env: '',
   headers: '',
   disabled: false,
+  timeout_ms: '',
+  call_timeout_ms: '',
 })
 const formError = ref('')
+// Native number inputs expose an empty value for incomplete text (e.g. "-")
+// while flagging validity.badInput. Track that separately so an invalid entry
+// is rejected instead of being serialized as 0 (default).
+const timeoutBadInput = ref(false)
+const callTimeoutBadInput = ref(false)
 
 const dialogTitle = computed(() => (editingName.value ? `Edit server ${editingName.value}` : 'Add MCP server'))
 
@@ -142,14 +157,27 @@ async function reconnectServer(name: string) {
 
 function openAdd() {
   editingName.value = ''
-  form.value = { name: '', type: 'http', url: '', command: '', env: '', headers: '', disabled: false }
+  form.value = {
+    name: '',
+    type: 'http',
+    url: '',
+    command: '',
+    env: '',
+    headers: '',
+    disabled: false,
+    timeout_ms: '',
+    call_timeout_ms: '',
+  }
   formError.value = ''
+  timeoutBadInput.value = false
+  callTimeoutBadInput.value = false
   dialogOpen.value = true
 }
 
 function openEdit(server: MCPServer) {
   editingName.value = server.name
   const c = server.config || {}
+  const timeouts = loadMCPTimeouts(c)
   form.value = {
     name: server.name,
     type: c.type || server.type || 'http',
@@ -158,9 +186,20 @@ function openEdit(server: MCPServer) {
     env: mapToLines(c.env),
     headers: mapToLines(c.headers),
     disabled: c.disabled || server.disabled,
+    timeout_ms: mcpTimeoutInputValue(timeouts.timeout_ms),
+    call_timeout_ms: mcpTimeoutInputValue(timeouts.call_timeout_ms),
   }
   formError.value = ''
+  timeoutBadInput.value = false
+  callTimeoutBadInput.value = false
   dialogOpen.value = true
+}
+
+function onTimeoutInput(which: 'timeout_ms' | 'call_timeout_ms', event: Event) {
+  const el = event.target as HTMLInputElement | null
+  const bad = el?.validity?.badInput === true
+  if (which === 'timeout_ms') timeoutBadInput.value = bad
+  else callTimeoutBadInput.value = bad
 }
 
 function mapToLines(m?: Record<string, string>): string {
@@ -206,6 +245,20 @@ async function saveServer() {
     return
   }
 
+  if (timeoutBadInput.value) {
+    formError.value = 'timeout_ms must be a non-negative whole number'
+    return
+  }
+  if (callTimeoutBadInput.value) {
+    formError.value = 'call_timeout_ms must be a non-negative whole number'
+    return
+  }
+  const timeoutPayload = buildMCPTimeoutPayload(form.value.timeout_ms, form.value.call_timeout_ms)
+  if (!timeoutPayload.ok) {
+    formError.value = timeoutPayload.error
+    return
+  }
+
   const body = {
     type: form.value.type,
     url: form.value.url.trim(),
@@ -213,6 +266,8 @@ async function saveServer() {
     env,
     headers,
     disabled: form.value.disabled,
+    timeout_ms: timeoutPayload.value.timeout_ms,
+    call_timeout_ms: timeoutPayload.value.call_timeout_ms,
   }
 
   savingServer.value = true
@@ -581,6 +636,40 @@ onUnmounted(() => {
               class="w-full resize-none rounded-md border border-input bg-background px-3 py-2 font-mono text-xs ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
               placeholder="Authorization=Bearer ${MCP_TOKEN}"
             />
+          </div>
+
+          <div class="grid gap-2">
+            <Label for="srv-timeout">Timeout (ms)</Label>
+            <Input
+              id="srv-timeout"
+              v-model="form.timeout_ms"
+              type="number"
+              min="0"
+              step="1000"
+              placeholder="10000"
+              aria-describedby="srv-timeout-help"
+              @input="onTimeoutInput('timeout_ms', $event)"
+            />
+            <p id="srv-timeout-help" class="text-xs text-muted-foreground">
+              HTTP request bound (connect, initialize, tools list). 0 or empty means default (10s).
+            </p>
+          </div>
+
+          <div class="grid gap-2">
+            <Label for="srv-call-timeout">Per-tool-call timeout (ms)</Label>
+            <Input
+              id="srv-call-timeout"
+              v-model="form.call_timeout_ms"
+              type="number"
+              min="0"
+              step="1000"
+              placeholder="30000"
+              aria-describedby="srv-call-timeout-help"
+              @input="onTimeoutInput('call_timeout_ms', $event)"
+            />
+            <p id="srv-call-timeout-help" class="text-xs text-muted-foreground">
+              Deadline for each tool call. 0 or empty means default (30s).
+            </p>
           </div>
 
           <label class="flex items-center gap-2 text-sm">
