@@ -74,11 +74,123 @@ func TestWindowsSlashTokenIsPathTable(t *testing.T) {
 		{name: "space clause", token: "/opt + echo", want: true},
 		{name: "space path", token: "/Program Files", want: true},
 		{name: "embedded tab", token: "/a\tb", want: true},
+		{name: "nbsp path", token: "/a\u00a0b", want: true},
+		{name: "narrow nbsp path", token: "/Program\u202fFiles", want: true},
+		{name: "ideographic space path", token: "/\u3000tmp", want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := windowsSlashTokenIsPath(tc.token); got != tc.want {
 				t.Errorf("windowsSlashTokenIsPath(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWindowsSlashTokenDriveRootPathTable pins the pure drive-root math
+// for switch-shaped Windows slash tokens: the drive letter comes from the
+// child working directory's base (device prefixes folded, UNC/Unix/empty
+// rejected), and the segment is re-validated defensively.
+func TestWindowsSlashTokenDriveRootPathTable(t *testing.T) {
+	cases := []struct {
+		name   string
+		token  string
+		base   string
+		want   string
+		wantOk bool
+	}{
+		{name: "backslash base", token: "/Users", base: `C:\ws\proj`, want: `C:\Users`, wantOk: true},
+		{name: "switch s", token: "/s", base: `C:\ws`, want: `C:\s`, wantOk: true},
+		{name: "forward-slash base", token: "/Users", base: `D:/ws`, want: `D:\Users`, wantOk: true},
+		{name: "device backslash base", token: "/Users", base: `\\?\C:\ws`, want: `C:\Users`, wantOk: true},
+		{name: "device forward-slash base", token: "/Users", base: `//?/C:/ws`, want: `C:\Users`, wantOk: true},
+		{name: "device dot base", token: "/Users", base: `\\.\D:\ws`, want: `D:\Users`, wantOk: true},
+		{name: "bare drive base", token: "/Users", base: `C:`, want: `C:\Users`, wantOk: true},
+		{name: "lowercase drive preserved", token: "/Users", base: `d:\ws`, want: `d:\Users`, wantOk: true},
+		{name: "drive root rejected", token: "/", base: `C:\ws`, wantOk: false},
+		{name: "multi-segment rejected", token: "/a/b", base: `C:\ws`, wantOk: false},
+		{name: "dot segment rejected", token: "/config.json", base: `C:\ws`, wantOk: false},
+		{name: "space rejected", token: "/Program Files", base: `C:\ws`, wantOk: false},
+		{name: "unicode space rejected", token: "/a\u00a0b", base: `C:\ws`, wantOk: false},
+		{name: "colon rejected", token: "/a:b", base: `C:\ws`, wantOk: false},
+		{name: "control byte rejected", token: "/a\x01b", base: `C:\ws`, wantOk: false},
+		{name: "UNC base rejected", token: "/Users", base: `\\server\share\ws`, wantOk: false},
+		{name: "Unix base rejected", token: "/Users", base: "/home/u", wantOk: false},
+		{name: "empty base rejected", token: "/Users", base: "", wantOk: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSlashTokenDriveRootPath(tc.token, tc.base)
+			if ok != tc.wantOk {
+				t.Fatalf("windowsSlashTokenDriveRootPath(%q, %q) ok = %v, want %v (got %q)", tc.token, tc.base, ok, tc.wantOk, got)
+			}
+			if ok && got != tc.want {
+				t.Errorf("windowsSlashTokenDriveRootPath(%q, %q) = %q, want %q", tc.token, tc.base, got, tc.want)
+			}
+		})
+	}
+
+	ambiguous := []struct {
+		token string
+		want  bool
+	}{
+		{token: "/Users", want: true},
+		{token: "/s", want: true},
+		{token: "/", want: false},
+		{token: "/tmp/x", want: false},
+		{token: "/config.json", want: false},
+		{token: "/Program Files", want: false},
+		{token: "/a\u00a0b", want: false},
+		{token: "Users", want: false},
+		{token: "-x", want: false},
+	}
+	for _, tc := range ambiguous {
+		t.Run("ambiguous "+tc.token, func(t *testing.T) {
+			if got := windowsSlashTokenIsDriveRootAmbiguous(tc.token); got != tc.want {
+				t.Errorf("windowsSlashTokenIsDriveRootAmbiguous(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestWindowsSlashTokenDriveRootProbePathTable pins the candidate the
+// Windows probe stats, including colon-bearing switches (robocopy "/R:3"):
+// a colon may also be Win32's alternate-data-stream separator on a
+// drive-rooted file, so the probe checks the pre-colon base file ("C:\R")
+// instead of rejecting the switch. An empty pre-colon name and malformed
+// tokens still fail closed.
+func TestWindowsSlashTokenDriveRootProbePathTable(t *testing.T) {
+	cases := []struct {
+		name   string
+		token  string
+		base   string
+		want   string
+		wantOk bool
+	}{
+		{name: "plain switch", token: "/Users", base: `C:\ws`, want: `C:\Users`, wantOk: true},
+		{name: "colon switch value", token: "/R:3", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "trailing colon", token: "/R:", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "multiple colons", token: "/R:3:4", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "lowercase drive preserved", token: "/R:3", base: `d:/ws`, want: `d:\R`, wantOk: true},
+		{name: "device base folded", token: "/R:3", base: `//?/D:/ws`, want: `D:\R`, wantOk: true},
+		{name: "leading colon rejected", token: "/:3", base: `C:\ws`, wantOk: false},
+		{name: "colon only rejected", token: "/:", base: `C:\ws`, wantOk: false},
+		{name: "control byte rejected", token: "/a\x01b", base: `C:\ws`, wantOk: false},
+		{name: "control byte after colon rejected", token: "/R:3\x01", base: `C:\ws`, wantOk: false},
+		{name: "path shaped not probed", token: "/a/b", base: `C:\ws`, wantOk: false},
+		{name: "dot segment not probed", token: "/a.b", base: `C:\ws`, wantOk: false},
+		{name: "UNC base rejected", token: "/R:3", base: `\\server\share\ws`, wantOk: false},
+		{name: "Unix base rejected", token: "/R:3", base: `/home/u`, wantOk: false},
+		{name: "empty base rejected", token: "/R:3", base: ``, wantOk: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSlashTokenDriveRootProbePath(tc.token, tc.base)
+			if ok != tc.wantOk {
+				t.Fatalf("windowsSlashTokenDriveRootProbePath(%q, %q) ok = %v, want %v (got %q)", tc.token, tc.base, ok, tc.wantOk, got)
+			}
+			if ok && got != tc.want {
+				t.Errorf("windowsSlashTokenDriveRootProbePath(%q, %q) = %q, want %q", tc.token, tc.base, got, tc.want)
 			}
 		})
 	}

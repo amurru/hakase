@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"amurru/hakase/internal/interfaces"
 	"amurru/hakase/internal/permissions"
@@ -4250,11 +4252,16 @@ func shellIsAbs(p string) bool {
 // drive-root path. A leading-"/" token is therefore confined as
 // absolute only when it is path-shaped: the filesystem root itself, a
 // token carrying a second separator, a segment containing a dot
-// (extension, "." or ".."), or a whitespace-carrying clause (never a
-// switch). A bare alphanumeric switch stays on the
-// option path (relative, so it resolves inside the workspace and never
-// trips confinement). On Unix every leading "/" is already
-// filepath.IsAbs, so behavior is bit-identical there.
+// (extension, "." or ".."), or a Unicode-whitespace-carrying clause
+// (never a switch). A bare alphanumeric switch stays on the
+// option/relative path (relative, so it resolves inside the workspace
+// and never trips confinement) only when the Windows dual-interpretation
+// probe (auditWindowsSlashTokenDriveRoot) does not find an existing
+// drive-rooted interpretation that is out of scope: an existing
+// out-of-scope drive-rooted path fails closed even though the token is
+// switch-shaped. The probe may only turn an allow into a deny. On Unix
+// every leading "/" is already filepath.IsAbs, so behavior is
+// bit-identical there.
 func shellTokenIsAbs(p string) bool {
 	if runtime.GOOS != "windows" {
 		return shellIsAbs(p)
@@ -4272,10 +4279,16 @@ func shellTokenIsAbs(p string) bool {
 // path-shaped rather than a command switch: "/" is the drive root, a
 // second separator makes it a path, and a dot in the single segment
 // (".", "..", "config.json") makes it path-like. Bare switch names
-// (/s, /all, /i, /D) match none of these. A whitespace-carrying token is
-// never a switch: cmd switches are single words, so a rooted piece split
-// out of an operator clause ("/opt + echo" from "fix a && /opt + echo")
-// is confined as absolute even when its single segment is bare.
+// (/s, /all, /i, /D) match none of these. A token carrying any Unicode
+// whitespace (ASCII or not: NBSP, U+202F, U+3000, ...) is never a switch:
+// cmd switches are single words, so a rooted piece split out of an
+// operator clause ("/opt + echo" from "fix a && /opt + echo") is confined
+// as absolute even when its single segment is bare. Switch-vs-path is the
+// classifier contract: bare single-segment names stay on the option path;
+// everything else is confined as absolute. The Windows audit separately
+// probes the drive-rooted interpretation of the bare switch-shaped tokens
+// (see auditWindowsSlashTokenDriveRoot) so an existing out-of-scope path
+// cannot hide as a switch.
 func windowsSlashTokenIsPath(p string) bool {
 	if p == "/" {
 		return true
@@ -4287,7 +4300,125 @@ func windowsSlashTokenIsPath(p string) bool {
 	if strings.Contains(seg, ".") {
 		return true
 	}
-	return strings.ContainsAny(seg, " \t\r\n")
+	return strings.IndexFunc(seg, unicode.IsSpace) >= 0
+}
+
+// windowsSlashTokenIsDriveRootAmbiguous reports whether p is a
+// switch-shaped token whose Win32 drive-rooted interpretation must be
+// probed: a leading-"/" token that windowsSlashTokenIsPath classifies as a
+// switch rather than a path (for example "/Users", "/s"). The helper is
+// pure string logic with no GOOS check so the audit's Windows-only probe
+// can be exercised on every platform.
+func windowsSlashTokenIsDriveRootAmbiguous(p string) bool {
+	return strings.HasPrefix(p, "/") && !windowsSlashTokenIsPath(p)
+}
+
+// windowsSlashTokenDriveRootPath returns the Win32 drive-rooted
+// interpretation of a switch-shaped leading-"/" token p on the drive of
+// base: the drive letter of base, ":", "\", then p[1:]. For example
+// ("/Users", "C:\\ws\\proj") returns ("C:\\Users", true) and
+// ("/Users", "D:/ws") returns ("D:\\Users", true). It is pure string math
+// (no filepath, whose separator and volume semantics differ per GOOS, and
+// no OS calls) so it compiles and is tested on every platform.
+//
+// p must satisfy windowsSlashTokenIsDriveRootAmbiguous; otherwise ok is
+// false. Defense-in-depth re-validation rejects an empty segment or a
+// segment containing a separator, a dot, a colon, a control byte
+// (< 0x20), or any Unicode whitespace rune. base's drive letter is read
+// textually: an optional device prefix (\\?\, //?/, \\.\, //./) is folded
+// first, then an ASCII drive letter, ":", and either end-of-string or a
+// separator is required. UNC, volume-less, empty and Unix bases return
+// ok == false. The drive letter casing of base is preserved.
+//
+// A colon-bearing token is not itself drive-root interpretable as a plain
+// filename, but Win32 reads it as an alternate-data-stream spelling on the
+// pre-colon drive-root file; the Windows audit probes that base file via
+// windowsSlashTokenDriveRootProbePath rather than using this helper's exact
+// path.
+func windowsSlashTokenDriveRootPath(p, base string) (string, bool) {
+	if !windowsSlashTokenIsDriveRootAmbiguous(p) {
+		return "", false
+	}
+	seg := p[1:]
+	if seg == "" {
+		return "", false
+	}
+	for _, r := range seg {
+		if r == '/' || r == '\\' || r == '.' || r == ':' || r < 0x20 || unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	drive, ok := windowsDriveLetterFromBase(base)
+	if !ok {
+		return "", false
+	}
+	return string(drive) + ":\\" + seg, true
+}
+
+// windowsSlashTokenDriveRootProbePath returns the drive-rooted path the
+// Windows audit probe should stat for a switch-shaped leading-"/" token p
+// on the drive of base. For a plain switch-shaped segment it is the exact
+// drive-rooted interpretation returned by windowsSlashTokenDriveRootPath.
+//
+// A colon-bearing token such as robocopy's "/R:3" must stay a switch, but
+// Win32 also accepts "/" as a path separator and reads a colon after the
+// segment as an NTFS alternate data stream on the drive-rooted file, so
+// "/R:3" is the stream "3" on "R" in the drive root. The probe therefore
+// stats the pre-colon base file ("C:\R"): a stream on an existing
+// out-of-scope drive-root file is still denied, while a genuine switch whose
+// pre-colon name does not exist stays green (matching the pre-probe relative
+// handling). Only the first colon starts the stream suffix; an empty
+// pre-colon name, a control byte, or any segment a separator/dot/whitespace
+// already disqualified returns ok == false so the caller fails closed. Pure
+// string math, tested on every platform.
+func windowsSlashTokenDriveRootProbePath(p, base string) (string, bool) {
+	if !windowsSlashTokenIsDriveRootAmbiguous(p) {
+		return "", false
+	}
+	rawSeg := p[1:]
+	colon := strings.IndexByte(rawSeg, ':')
+	if colon < 0 {
+		return windowsSlashTokenDriveRootPath(p, base)
+	}
+	seg := rawSeg[:colon]
+	if seg == "" {
+		return "", false
+	}
+	for _, r := range rawSeg {
+		if r < 0x20 {
+			return "", false
+		}
+	}
+	for _, r := range seg {
+		if r == '/' || r == '\\' || r == '.' || r == ':' || r < 0x20 || unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	drive, ok := windowsDriveLetterFromBase(base)
+	if !ok {
+		return "", false
+	}
+	return string(drive) + ":\\" + seg, true
+}
+
+// windowsDriveLetterFromBase reads a drive letter textually from base,
+// folding an optional device prefix (\\?\, //?/, \\.\, //./) and
+// requiring an ASCII drive letter, ":", and end-of-string or a separator.
+func windowsDriveLetterFromBase(base string) (byte, bool) {
+	rem := base
+	for _, prefix := range []string{`\\?\`, `//?/`, `\\.\`, `//./`} {
+		if strings.HasPrefix(rem, prefix) {
+			rem = rem[len(prefix):]
+			break
+		}
+	}
+	if len(rem) < 2 || !isASCIIDriveLetter(rem[0]) || rem[1] != ':' {
+		return 0, false
+	}
+	if len(rem) > 2 && !isSlashByte(rem[2]) {
+		return 0, false
+	}
+	return rem[0], true
 }
 
 // shellClean normalizes a resolved shell directory for the workdir
@@ -4510,6 +4641,16 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 		return fmt.Errorf("command references %q which is rejected: %w", tok, err)
 	}
 	if !shellTokenIsAbs(expanded) {
+		// Windows dual-interpretation probe: a switch-shaped "/word" token
+		// stays on the option/relative path only when its drive-rooted
+		// interpretation does not exist (or is admitted by the sandbox).
+		// Run BEFORE the empty-base / relative-operand early return so an
+		// empty base cannot skip the check. Unix behavior is unchanged.
+		if runtime.GOOS == "windows" {
+			if err := auditWindowsSlashTokenDriveRoot(sb, tok, expanded, relativeBase, requireScope); err != nil {
+				return err
+			}
+		}
 		if relativeBase == "" || !relativeOperandNeedsAudit(expanded) {
 			return nil
 		}
@@ -4656,6 +4797,88 @@ func auditCandidatePaths(sb *SandboxConfig, candidates []string, tok string, req
 		if requireScope && !pathInAny(candidate, sb.ReadRoots) && !pathInAny(candidate, trustedExecDirs) {
 			return fmt.Errorf("command references %q which resolves outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json, narrow the command, or drop it from the explicit argv/carrier payload", tok, sb.ReadRoots)
 		}
+	}
+	return nil
+}
+
+// windowsDriveRootLstat is os.Lstat, indirected so a test can pin
+// drive-root existence verdicts hermetically without planting files at a
+// drive root (mirrors the globPaths seam).
+var windowsDriveRootLstat = os.Lstat
+
+// auditWindowsSlashTokenDriveRoot implements the Windows
+// dual-interpretation rule for switch-shaped leading-"/" tokens. cmd.exe
+// and Win32 tools resolve "/word" as an option, while Win32 also accepts
+// "/" as a path separator and would open the drive-rooted path on the
+// child working directory's drive. A bare switch stays on the option path
+// only when its drive-rooted interpretation does not exist or is admitted
+// by the sandbox; an existing out-of-scope drive-rooted path fails closed,
+// and so does any uncertainty.
+//
+// Decision order: (1) non-switch-shaped tokens return nil; (2) select the
+// drive from relativeBase (the child's effective working directory),
+// falling back to os.Getwd when no base is supplied, and compute the pure
+// drive-rooted probe path (an undeterminable drive root fails closed); for
+// a colon-bearing token the probe path is the pre-colon base file the Win32
+// alternate-data-stream spelling would attach to (e.g. "/R:3" probes
+// "C:\R"), so valid switches stay green while a stream on an existing
+// out-of-scope file still denies; (3) Lstat the candidate - fs.ErrNotExist
+// returns nil so the existing relative/option handling applies, any other
+// error fails closed; (4) canonicalize the existing candidate (failure fails
+// closed); (5) apply auditCandidatePaths with the caller's requireScope
+// unchanged (deny roots, denied basenames, and - when requireScope -
+// read-root or trusted-dir scope). On success the caller falls through to
+// the existing relative branch so the relative interpretation is audited
+// too. The verdict direction is deny-only: it never relaxes the absolute
+// branch, checkPathAliasGlobal, or the prose exemption.
+//
+// Drive selection rule: the probe uses the drive of the child's working
+// directory (relativeBase), or the process working directory when no base
+// is supplied.
+//
+// TOCTOU residual (accepted, same class as issue #177): the probe is an
+// Lstat before execution; a drive-root path created between the probe and
+// the child's open is not caught. Creating a file on the drive root
+// requires an actor outside the sandbox (writes there are themselves
+// denied), and closing this window is not attempted in this lane.
+//
+// Mid-line drive-change residual (accepted): the probe checks the initial
+// base's drive, so a chained drive change earlier in the same command
+// line (for example `cd /d D:\readroot && type /Users`) is checked
+// against the initial drive rather than the drive active when the token
+// runs.
+func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeBase string, requireScope bool) error {
+	if !windowsSlashTokenIsDriveRootAmbiguous(expanded) {
+		return nil
+	}
+	base := relativeBase
+	if base == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("command references %q whose drive root cannot be determined: working directory unavailable: %w", tok, err)
+		}
+		base = wd
+	}
+	candidate, ok := windowsSlashTokenDriveRootProbePath(expanded, base)
+	if !ok {
+		return fmt.Errorf("command references %q whose Windows drive root cannot be determined from base %q", tok, base)
+	}
+	fi, err := windowsDriveRootLstat(candidate)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be verified to be absent: %w", tok, candidate, err)
+	}
+	if fi == nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be verified to be absent", tok, candidate)
+	}
+	canon, cerr := canonicalizePath(candidate, false)
+	if cerr != nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be canonicalized: %w", tok, candidate, cerr)
+	}
+	if err := auditCandidatePaths(sb, resolveWithSymlinks(canon), tok, requireScope); err != nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q is rejected: %w", tok, canon, err)
 	}
 	return nil
 }
