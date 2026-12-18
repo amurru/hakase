@@ -4297,6 +4297,72 @@ func windowsSlashTokenIsPath(p string) bool {
 	return strings.IndexFunc(seg, unicode.IsSpace) >= 0
 }
 
+// windowsSlashTokenIsDriveRootAmbiguous reports whether p is a
+// switch-shaped token whose Win32 drive-rooted interpretation must be
+// probed: a leading-"/" token that windowsSlashTokenIsPath classifies as a
+// switch rather than a path (for example "/Users", "/s"). The helper is
+// pure string logic with no GOOS check so the audit's Windows-only probe
+// can be exercised on every platform.
+func windowsSlashTokenIsDriveRootAmbiguous(p string) bool {
+	return strings.HasPrefix(p, "/") && !windowsSlashTokenIsPath(p)
+}
+
+// windowsSlashTokenDriveRootPath returns the Win32 drive-rooted
+// interpretation of a switch-shaped leading-"/" token p on the drive of
+// base: the drive letter of base, ":", "\", then p[1:]. For example
+// ("/Users", "C:\\ws\\proj") returns ("C:\\Users", true) and
+// ("/Users", "D:/ws") returns ("D:\\Users", true). It is pure string math
+// (no filepath, whose separator and volume semantics differ per GOOS, and
+// no OS calls) so it compiles and is tested on every platform.
+//
+// p must satisfy windowsSlashTokenIsDriveRootAmbiguous; otherwise ok is
+// false. Defense-in-depth re-validation rejects an empty segment or a
+// segment containing a separator, a dot, a colon, a control byte
+// (< 0x20), or any Unicode whitespace rune. base's drive letter is read
+// textually: an optional device prefix (\\?\, //?/, \\.\, //./) is folded
+// first, then an ASCII drive letter, ":", and either end-of-string or a
+// separator is required. UNC, volume-less, empty and Unix bases return
+// ok == false. The drive letter casing of base is preserved.
+func windowsSlashTokenDriveRootPath(p, base string) (string, bool) {
+	if !windowsSlashTokenIsDriveRootAmbiguous(p) {
+		return "", false
+	}
+	seg := p[1:]
+	if seg == "" {
+		return "", false
+	}
+	for _, r := range seg {
+		if r == '/' || r == '\\' || r == '.' || r == ':' || r < 0x20 || unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	drive, ok := windowsDriveLetterFromBase(base)
+	if !ok {
+		return "", false
+	}
+	return string(drive) + ":\\" + seg, true
+}
+
+// windowsDriveLetterFromBase reads a drive letter textually from base,
+// folding an optional device prefix (\\?\, //?/, \\.\, //./) and
+// requiring an ASCII drive letter, ":", and end-of-string or a separator.
+func windowsDriveLetterFromBase(base string) (byte, bool) {
+	rem := base
+	for _, prefix := range []string{`\\?\`, `//?/`, `\\.\`, `//./`} {
+		if strings.HasPrefix(rem, prefix) {
+			rem = rem[len(prefix):]
+			break
+		}
+	}
+	if len(rem) < 2 || !isASCIIDriveLetter(rem[0]) || rem[1] != ':' {
+		return 0, false
+	}
+	if len(rem) > 2 && !isSlashByte(rem[2]) {
+		return 0, false
+	}
+	return rem[0], true
+}
+
 // shellClean normalizes a resolved shell directory for the workdir
 // audit: OS Clean plus forward slashes, so POSIX fixtures compare
 // identically on every platform. filepath accepts both separators on

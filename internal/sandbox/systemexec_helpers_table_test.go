@@ -87,6 +87,72 @@ func TestWindowsSlashTokenIsPathTable(t *testing.T) {
 	}
 }
 
+// TestWindowsSlashTokenDriveRootPathTable pins the pure drive-root math
+// for switch-shaped Windows slash tokens: the drive letter comes from the
+// child working directory's base (device prefixes folded, UNC/Unix/empty
+// rejected), and the segment is re-validated defensively.
+func TestWindowsSlashTokenDriveRootPathTable(t *testing.T) {
+	cases := []struct {
+		name   string
+		token  string
+		base   string
+		want   string
+		wantOk bool
+	}{
+		{name: "backslash base", token: "/Users", base: `C:\ws\proj`, want: `C:\Users`, wantOk: true},
+		{name: "switch s", token: "/s", base: `C:\ws`, want: `C:\s`, wantOk: true},
+		{name: "forward-slash base", token: "/Users", base: `D:/ws`, want: `D:\Users`, wantOk: true},
+		{name: "device backslash base", token: "/Users", base: `\\?\C:\ws`, want: `C:\Users`, wantOk: true},
+		{name: "device forward-slash base", token: "/Users", base: `//?/C:/ws`, want: `C:\Users`, wantOk: true},
+		{name: "device dot base", token: "/Users", base: `\\.\D:\ws`, want: `D:\Users`, wantOk: true},
+		{name: "bare drive base", token: "/Users", base: `C:`, want: `C:\Users`, wantOk: true},
+		{name: "lowercase drive preserved", token: "/Users", base: `d:\ws`, want: `d:\Users`, wantOk: true},
+		{name: "drive root rejected", token: "/", base: `C:\ws`, wantOk: false},
+		{name: "multi-segment rejected", token: "/a/b", base: `C:\ws`, wantOk: false},
+		{name: "dot segment rejected", token: "/config.json", base: `C:\ws`, wantOk: false},
+		{name: "space rejected", token: "/Program Files", base: `C:\ws`, wantOk: false},
+		{name: "unicode space rejected", token: "/a\u00a0b", base: `C:\ws`, wantOk: false},
+		{name: "colon rejected", token: "/a:b", base: `C:\ws`, wantOk: false},
+		{name: "control byte rejected", token: "/a\x01b", base: `C:\ws`, wantOk: false},
+		{name: "UNC base rejected", token: "/Users", base: `\\server\share\ws`, wantOk: false},
+		{name: "Unix base rejected", token: "/Users", base: "/home/u", wantOk: false},
+		{name: "empty base rejected", token: "/Users", base: "", wantOk: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSlashTokenDriveRootPath(tc.token, tc.base)
+			if ok != tc.wantOk {
+				t.Fatalf("windowsSlashTokenDriveRootPath(%q, %q) ok = %v, want %v (got %q)", tc.token, tc.base, ok, tc.wantOk, got)
+			}
+			if ok && got != tc.want {
+				t.Errorf("windowsSlashTokenDriveRootPath(%q, %q) = %q, want %q", tc.token, tc.base, got, tc.want)
+			}
+		})
+	}
+
+	ambiguous := []struct {
+		token string
+		want  bool
+	}{
+		{token: "/Users", want: true},
+		{token: "/s", want: true},
+		{token: "/", want: false},
+		{token: "/tmp/x", want: false},
+		{token: "/config.json", want: false},
+		{token: "/Program Files", want: false},
+		{token: "/a\u00a0b", want: false},
+		{token: "Users", want: false},
+		{token: "-x", want: false},
+	}
+	for _, tc := range ambiguous {
+		t.Run("ambiguous "+tc.token, func(t *testing.T) {
+			if got := windowsSlashTokenIsDriveRootAmbiguous(tc.token); got != tc.want {
+				t.Errorf("windowsSlashTokenIsDriveRootAmbiguous(%q) = %v, want %v", tc.token, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestShellFormCarrierIsPOSIX pins the carrier gate: only a sh carrier
 // applies the POSIX cd-containment model. Windows carries shell-form lines
 // through cmd /D /C, where `&` is sequential and `;`/`{}`/`$()` are not
