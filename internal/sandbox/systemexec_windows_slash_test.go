@@ -97,24 +97,35 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 	})
 
 	t.Run("deny root wins over admitting read root", func(t *testing.T) {
+		// The probe reuses auditCandidatePaths' established phrasing,
+		// "resolves into a denied sandbox root" (wrapped with the
+		// drive-rooted candidate), rather than ResolveScopedPath's
+		// "is in a denied root". Use a drive-root directory that is not an
+		// ancestor of the temp workspace: Windows runners put t.TempDir()
+		// under C:\Users, so a C:\Users deny root would reject the working
+		// directory in ResolveScopedPath before the probe ever runs.
+		deniedRoot := rootPath("ProgramData")
 		sb := &SandboxConfig{
 			Mode:           SandboxModePaths,
 			WorkspaceRoots: normalizeRoots([]string{ws}),
-			ReadRoots:      normalizeRoots([]string{ws, rootPath("Users")}),
-			DenyRoots:      normalizeRoots([]string{rootPath("Users")}),
+			ReadRoots:      normalizeRoots([]string{ws, deniedRoot}),
+			DenyRoots:      normalizeRoots([]string{deniedRoot}),
 		}
 		stubWindowsSlashDriveRootLstat(t, func(candidate string) (os.FileInfo, error) {
-			if strings.EqualFold(candidate, rootPath("Users")) {
+			if strings.EqualFold(candidate, deniedRoot) {
 				return existsFI, nil
 			}
 			return nil, fs.ErrNotExist
 		})
-		err := AuditSystemCommandPaths(sb, "type", []string{"/Users"}, ws)
+		err := AuditSystemCommandPaths(sb, "type", []string{"/ProgramData"}, ws)
 		if err == nil {
 			t.Fatal("expected deny-root rejection, got nil")
 		}
 		if !strings.Contains(err.Error(), "denied sandbox root") {
 			t.Fatalf("want denied-sandbox-root rejection, got %v", err)
+		}
+		if strings.Contains(err.Error(), "is in a denied root") {
+			t.Fatalf("denial came from the working-dir path check, not the drive-root probe: %v", err)
 		}
 	})
 
@@ -189,6 +200,59 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 		}
 	})
 
+	t.Run("colon switch with absent pre-colon base stays green", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		var probed []string
+		stubWindowsSlashDriveRootLstat(t, func(candidate string) (os.FileInfo, error) {
+			probed = append(probed, candidate)
+			return nil, fs.ErrNotExist
+		})
+		if err := AuditSystemCommandPaths(sb, "robocopy", []string{"/R:3"}, ws); err != nil {
+			t.Fatalf("colon switch with absent pre-colon base must stay green, got %v", err)
+		}
+		wantProbe := rootPath("R")
+		found := false
+		for _, candidate := range probed {
+			if strings.EqualFold(candidate, wantProbe) {
+				found = true
+			}
+			if strings.EqualFold(candidate, rootPath("R:3")) {
+				t.Errorf("probe must check the pre-colon base %q, not the stream spelling %q", wantProbe, candidate)
+			}
+		}
+		if !found {
+			t.Errorf("probe never queried pre-colon base %q (queried %v)", wantProbe, probed)
+		}
+	})
+
+	t.Run("colon switch with existing out-of-scope pre-colon base denies", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(candidate string) (os.FileInfo, error) {
+			if strings.EqualFold(candidate, rootPath("R")) {
+				return existsFI, nil
+			}
+			return nil, fs.ErrNotExist
+		})
+		err := AuditSystemCommandPaths(sb, "robocopy", []string{"/R:3"}, ws)
+		if err == nil {
+			t.Fatal("existing out-of-scope pre-colon base must deny a colon-bearing token, got nil")
+		}
+		if !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("want outside-sandbox rejection for pre-colon base, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "whose drive-rooted Windows path") {
+			t.Fatalf("denial should come from the drive-root probe wrapping the pre-colon base, got %v", err)
+		}
+	})
+
 	t.Run("stat error fails closed", func(t *testing.T) {
 		sb := &SandboxConfig{
 			Mode:           SandboxModePaths,
@@ -208,15 +272,20 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 	})
 
 	t.Run("undeterminable drive root fails closed", func(t *testing.T) {
+		const uncBase = `\\server\share\ws`
 		sb := &SandboxConfig{
 			Mode:           SandboxModePaths,
-			WorkspaceRoots: []string{`\\server\share\ws`},
+			WorkspaceRoots: []string{uncBase},
 		}
 		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
 			t.Error("probe must not Lstat when the drive root cannot be determined")
 			return nil, fs.ErrNotExist
 		})
-		err := AuditSystemCommandPaths(sb, "type", []string{"/Users"}, "")
+		// Audit the switch-shaped token directly with the UNC base: going
+		// through AuditSystemCommandPaths would audit the relative command
+		// token ("type") first and reject it outside the empty read-root set
+		// before the probe's fail-closed branch is reached.
+		err := auditPathTokenScoped(sb, "/Users", uncBase, true, false)
 		if err == nil {
 			t.Fatal("UNC base must fail closed for a switch-shaped token, got nil")
 		}
