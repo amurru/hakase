@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -4583,6 +4584,16 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 		return fmt.Errorf("command references %q which is rejected: %w", tok, err)
 	}
 	if !shellTokenIsAbs(expanded) {
+		// Windows dual-interpretation probe: a switch-shaped "/word" token
+		// stays on the option/relative path only when its drive-rooted
+		// interpretation does not exist (or is admitted by the sandbox).
+		// Run BEFORE the empty-base / relative-operand early return so an
+		// empty base cannot skip the check. Unix behavior is unchanged.
+		if runtime.GOOS == "windows" {
+			if err := auditWindowsSlashTokenDriveRoot(sb, tok, expanded, relativeBase, requireScope); err != nil {
+				return err
+			}
+		}
 		if relativeBase == "" || !relativeOperandNeedsAudit(expanded) {
 			return nil
 		}
@@ -4729,6 +4740,85 @@ func auditCandidatePaths(sb *SandboxConfig, candidates []string, tok string, req
 		if requireScope && !pathInAny(candidate, sb.ReadRoots) && !pathInAny(candidate, trustedExecDirs) {
 			return fmt.Errorf("command references %q which resolves outside the sandbox (not under a read root %v nor a trusted system dir); add it to sandbox.read_roots in config.json, narrow the command, or drop it from the explicit argv/carrier payload", tok, sb.ReadRoots)
 		}
+	}
+	return nil
+}
+
+// windowsDriveRootLstat is os.Lstat, indirected so a test can pin
+// drive-root existence verdicts hermetically without planting files at a
+// drive root (mirrors the globPaths seam).
+var windowsDriveRootLstat = os.Lstat
+
+// auditWindowsSlashTokenDriveRoot implements the Windows
+// dual-interpretation rule for switch-shaped leading-"/" tokens. cmd.exe
+// and Win32 tools resolve "/word" as an option, while Win32 also accepts
+// "/" as a path separator and would open the drive-rooted path on the
+// child working directory's drive. A bare switch stays on the option path
+// only when its drive-rooted interpretation does not exist or is admitted
+// by the sandbox; an existing out-of-scope drive-rooted path fails closed,
+// and so does any uncertainty.
+//
+// Decision order: (1) non-switch-shaped tokens return nil; (2) select the
+// drive from relativeBase (the child's effective working directory),
+// falling back to os.Getwd when no base is supplied, and compute the pure
+// drive-rooted interpretation (an undeterminable drive root fails closed);
+// (3) Lstat the candidate - fs.ErrNotExist returns nil so the existing
+// relative/option handling applies, any other error fails closed; (4)
+// canonicalize the existing candidate (failure fails closed); (5) apply
+// auditCandidatePaths with the caller's requireScope unchanged (deny
+// roots, denied basenames, and - when requireScope - read-root or
+// trusted-dir scope). On success the caller falls through to the existing
+// relative branch so the relative interpretation is audited too. The
+// verdict direction is deny-only: it never relaxes the absolute branch,
+// checkPathAliasGlobal, or the prose exemption.
+//
+// Drive selection rule: the probe uses the drive of the child's working
+// directory (relativeBase), or the process working directory when no base
+// is supplied.
+//
+// TOCTOU residual (accepted, same class as issue #177): the probe is an
+// Lstat before execution; a drive-root path created between the probe and
+// the child's open is not caught. Creating a file on the drive root
+// requires an actor outside the sandbox (writes there are themselves
+// denied), and closing this window is not attempted in this lane.
+//
+// Mid-line drive-change residual (accepted): the probe checks the initial
+// base's drive, so a chained drive change earlier in the same command
+// line (for example `cd /d D:\readroot && type /Users`) is checked
+// against the initial drive rather than the drive active when the token
+// runs.
+func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeBase string, requireScope bool) error {
+	if !windowsSlashTokenIsDriveRootAmbiguous(expanded) {
+		return nil
+	}
+	base := relativeBase
+	if base == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("command references %q whose drive root cannot be determined: working directory unavailable: %w", tok, err)
+		}
+		base = wd
+	}
+	candidate, ok := windowsSlashTokenDriveRootPath(expanded, base)
+	if !ok {
+		return fmt.Errorf("command references %q whose Windows drive root cannot be determined from base %q", tok, base)
+	}
+	fi, err := windowsDriveRootLstat(candidate)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be verified to be absent: %w", tok, candidate, err)
+	}
+	if fi == nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be verified to be absent", tok, candidate)
+	}
+	canon, cerr := canonicalizePath(candidate, false)
+	if cerr != nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be canonicalized: %w", tok, candidate, cerr)
+	}
+	if err := auditCandidatePaths(sb, resolveWithSymlinks(canon), tok, requireScope); err != nil {
+		return fmt.Errorf("command references %q whose drive-rooted Windows path %q is rejected: %w", tok, canon, err)
 	}
 	return nil
 }
