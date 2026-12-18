@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"amurru/hakase/internal/interfaces"
 	"amurru/hakase/internal/permissions"
@@ -4272,10 +4273,16 @@ func shellTokenIsAbs(p string) bool {
 // path-shaped rather than a command switch: "/" is the drive root, a
 // second separator makes it a path, and a dot in the single segment
 // (".", "..", "config.json") makes it path-like. Bare switch names
-// (/s, /all, /i, /D) match none of these. A whitespace-carrying token is
-// never a switch: cmd switches are single words, so a rooted piece split
-// out of an operator clause ("/opt + echo" from "fix a && /opt + echo")
-// is confined as absolute even when its single segment is bare.
+// (/s, /all, /i, /D) match none of these. A token carrying any Unicode
+// whitespace (ASCII or not: NBSP, U+202F, U+3000, ...) is never a switch:
+// cmd switches are single words, so a rooted piece split out of an
+// operator clause ("/opt + echo" from "fix a && /opt + echo") is confined
+// as absolute even when its single segment is bare. Switch-vs-path is the
+// classifier contract: bare single-segment names stay on the option path;
+// everything else is confined as absolute. The Windows audit separately
+// probes the drive-rooted interpretation of the bare switch-shaped tokens
+// (see auditWindowsSlashTokenDriveRoot) so an existing out-of-scope path
+// cannot hide as a switch.
 func windowsSlashTokenIsPath(p string) bool {
 	if p == "/" {
 		return true
@@ -4287,7 +4294,7 @@ func windowsSlashTokenIsPath(p string) bool {
 	if strings.Contains(seg, ".") {
 		return true
 	}
-	return strings.ContainsAny(seg, " \t\r\n")
+	return strings.IndexFunc(seg, unicode.IsSpace) >= 0
 }
 
 // shellClean normalizes a resolved shell directory for the workdir

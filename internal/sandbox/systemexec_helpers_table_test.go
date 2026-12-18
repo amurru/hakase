@@ -74,6 +74,9 @@ func TestWindowsSlashTokenIsPathTable(t *testing.T) {
 		{name: "space clause", token: "/opt + echo", want: true},
 		{name: "space path", token: "/Program Files", want: true},
 		{name: "embedded tab", token: "/a\tb", want: true},
+		{name: "nbsp path", token: "/a\u00a0b", want: true},
+		{name: "narrow nbsp path", token: "/Program\u202fFiles", want: true},
+		{name: "ideographic space path", token: "/\u3000tmp", want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
