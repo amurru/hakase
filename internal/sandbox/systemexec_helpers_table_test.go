@@ -153,6 +153,49 @@ func TestWindowsSlashTokenDriveRootPathTable(t *testing.T) {
 	}
 }
 
+// TestWindowsSlashTokenDriveRootProbePathTable pins the candidate the
+// Windows probe stats, including colon-bearing switches (robocopy "/R:3"):
+// a colon may also be Win32's alternate-data-stream separator on a
+// drive-rooted file, so the probe checks the pre-colon base file ("C:\R")
+// instead of rejecting the switch. An empty pre-colon name and malformed
+// tokens still fail closed.
+func TestWindowsSlashTokenDriveRootProbePathTable(t *testing.T) {
+	cases := []struct {
+		name   string
+		token  string
+		base   string
+		want   string
+		wantOk bool
+	}{
+		{name: "plain switch", token: "/Users", base: `C:\ws`, want: `C:\Users`, wantOk: true},
+		{name: "colon switch value", token: "/R:3", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "trailing colon", token: "/R:", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "multiple colons", token: "/R:3:4", base: `C:\ws`, want: `C:\R`, wantOk: true},
+		{name: "lowercase drive preserved", token: "/R:3", base: `d:/ws`, want: `d:\R`, wantOk: true},
+		{name: "device base folded", token: "/R:3", base: `//?/D:/ws`, want: `D:\R`, wantOk: true},
+		{name: "leading colon rejected", token: "/:3", base: `C:\ws`, wantOk: false},
+		{name: "colon only rejected", token: "/:", base: `C:\ws`, wantOk: false},
+		{name: "control byte rejected", token: "/a\x01b", base: `C:\ws`, wantOk: false},
+		{name: "control byte after colon rejected", token: "/R:3\x01", base: `C:\ws`, wantOk: false},
+		{name: "path shaped not probed", token: "/a/b", base: `C:\ws`, wantOk: false},
+		{name: "dot segment not probed", token: "/a.b", base: `C:\ws`, wantOk: false},
+		{name: "UNC base rejected", token: "/R:3", base: `\\server\share\ws`, wantOk: false},
+		{name: "Unix base rejected", token: "/R:3", base: `/home/u`, wantOk: false},
+		{name: "empty base rejected", token: "/R:3", base: ``, wantOk: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := windowsSlashTokenDriveRootProbePath(tc.token, tc.base)
+			if ok != tc.wantOk {
+				t.Fatalf("windowsSlashTokenDriveRootProbePath(%q, %q) ok = %v, want %v (got %q)", tc.token, tc.base, ok, tc.wantOk, got)
+			}
+			if ok && got != tc.want {
+				t.Errorf("windowsSlashTokenDriveRootProbePath(%q, %q) = %q, want %q", tc.token, tc.base, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestShellFormCarrierIsPOSIX pins the carrier gate: only a sh carrier
 // applies the POSIX cd-containment model. Windows carries shell-form lines
 // through cmd /D /C, where `&` is sequential and `;`/`{}`/`$()` are not
