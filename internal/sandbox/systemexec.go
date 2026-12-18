@@ -4252,11 +4252,16 @@ func shellIsAbs(p string) bool {
 // drive-root path. A leading-"/" token is therefore confined as
 // absolute only when it is path-shaped: the filesystem root itself, a
 // token carrying a second separator, a segment containing a dot
-// (extension, "." or ".."), or a whitespace-carrying clause (never a
-// switch). A bare alphanumeric switch stays on the
-// option path (relative, so it resolves inside the workspace and never
-// trips confinement). On Unix every leading "/" is already
-// filepath.IsAbs, so behavior is bit-identical there.
+// (extension, "." or ".."), or a Unicode-whitespace-carrying clause
+// (never a switch). A bare alphanumeric switch stays on the
+// option/relative path (relative, so it resolves inside the workspace
+// and never trips confinement) only when the Windows dual-interpretation
+// probe (auditWindowsSlashTokenDriveRoot) does not find an existing
+// drive-rooted interpretation that is out of scope: an existing
+// out-of-scope drive-rooted path fails closed even though the token is
+// switch-shaped. The probe may only turn an allow into a deny. On Unix
+// every leading "/" is already filepath.IsAbs, so behavior is
+// bit-identical there.
 func shellTokenIsAbs(p string) bool {
 	if runtime.GOOS != "windows" {
 		return shellIsAbs(p)
