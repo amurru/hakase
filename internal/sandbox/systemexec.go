@@ -4666,8 +4666,7 @@ type auditWriteState struct {
 	carried         bool // the pending redirect started in an earlier token
 	cmdPos          bool // next word may name a command
 	creation        bool // current command is md/mkdir: its operands are write targets
-	cmdPrefix       bool // current command is cmd awaiting its [/d] /c|/k payload
-	cmdPrefixD      bool // cmd's optional /d has been consumed
+	cmdPrefix       bool // current command is cmd awaiting its /c|/k payload
 	payload         bool // inside a cmd /c|/k payload: shell grammar applies
 	literal         bool // words are literal argv operands, not shell grammar
 	forAwaitDo      bool // for ... do: awaiting the "do" that opens the body
@@ -4692,7 +4691,6 @@ func (st *auditWriteState) run(op string, carried bool) {
 			st.cmdPos = true
 			st.creation = false
 			st.cmdPrefix = false
-			st.cmdPrefixD = false
 		}
 		return
 	}
@@ -4716,20 +4714,19 @@ func (st *auditWriteState) word(w string, flag *bool) {
 	if st.cmdPrefix {
 		lower := strings.ToLower(w)
 		switch {
-		case !st.cmdPrefixD && lower == "/d":
-			st.cmdPrefixD = true
-			return
 		case lower == "/c" || lower == "/k":
 			st.cmdPrefix = false
-			st.cmdPrefixD = false
 			st.payload = true
 			st.cmdPos = true
 			return
+		case strings.HasPrefix(lower, "/"):
+			// cmd documents [[/S] [/C | /K]] plus /A /U /Q /D /E:ON|OFF
+			// /F:ON|OFF /V:ON|OFF before the payload: any switch word keeps
+			// the prefix open so a later /c|/k still starts classification.
+			return
 		default:
-			// Not the payload introducer: cmd's prefix ends and w is an
-			// ordinary word.
+			// Not a switch: cmd's prefix ends and w is an ordinary word.
 			st.cmdPrefix = false
-			st.cmdPrefixD = false
 		}
 	}
 	if st.literal {

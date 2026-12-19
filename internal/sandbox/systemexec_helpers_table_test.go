@@ -924,6 +924,30 @@ func TestAuditWriteTargetFlagsTable(t *testing.T) {
 			want:      []bool{false, false, false, true},
 		},
 		{
+			name:      "cmd switches before /c",
+			tokens:    []string{"cmd", "/d", "/s", "/c", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, false, true},
+		},
+		{
+			name:      "cmd quiet switch before /c",
+			tokens:    []string{"cmd", "/q", "/c", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
+			name:      "cmd switches before /c explicit argv",
+			tokens:    []string{"cmd", "/d", "/s", "/c", "md", "/note"},
+			shellForm: false,
+			want:      []bool{false, false, false, false, false, true},
+		},
+		{
+			name:      "non-cmd switch words do not open a payload",
+			tokens:    []string{"dir", "/d", "/c", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, false},
+		},
+		{
 			name:      "call wrapper",
 			tokens:    []string{"call", "md", "/note"},
 			shellForm: true,
