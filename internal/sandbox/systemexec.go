@@ -4142,8 +4142,13 @@ func auditSystemCommandPaths(sb *SandboxConfig, command string, args []string, w
 		if unk {
 			return fmt.Errorf("command references env -S payload which could not be parsed and is rejected")
 		}
-		for _, e := range eff {
-			if err := auditPathToken(sb, e, base, len(args) == 0); err != nil {
+		// The -S payload is split into argv words (SplitEnvSplitString), not
+		// re-lexed as shell code, so separator characters in it are literal;
+		// classify it as an explicit-argv stream. The main token loop still
+		// audits the raw payload token separately.
+		effWriteFlags := auditWriteTargetFlags(eff, false)
+		for j, e := range eff {
+			if err := auditPathToken(sb, e, base, len(args) == 0, effWriteFlags[j]); err != nil {
 				util.DebugWarn("system_exec_path_rejected", "command", command, "args", args, "error", err.Error())
 				return err
 			}
@@ -4152,8 +4157,13 @@ func auditSystemCommandPaths(sb *SandboxConfig, command string, args []string, w
 			break
 		}
 	}
-	for _, tok := range tokens {
-		if err := auditPathToken(sb, tok, base, len(args) == 0); err != nil {
+	// Write-target provenance (issue #254): the same classifier derives flags
+	// for the raw token stream and for each env -S spliced stream, so the two
+	// audit passes cannot diverge. Only the Windows drive-root probe observes
+	// the flags.
+	writeFlags := auditWriteTargetFlags(tokens, len(args) == 0)
+	for i, tok := range tokens {
+		if err := auditPathToken(sb, tok, base, len(args) == 0, writeFlags[i]); err != nil {
 			util.DebugWarn("system_exec_path_rejected", "command", command, "args", args, "error", err.Error())
 			return err
 		}
@@ -4171,10 +4181,22 @@ func auditSystemCommandPaths(sb *SandboxConfig, command string, args []string, w
 // Only leading operators are stripped, so prose carrying ">" inside
 // ("fix > bug") is unchanged and stays green.
 func stripAuditRedirectToken(p string) string {
+	p, _ = stripAuditRedirectTokenKind(p)
+	return p
+}
+
+// stripAuditRedirectTokenKind is stripAuditRedirectToken carrying the write
+// class of what it stripped: wrote reports whether any stripped leading
+// operator run contained an output redirect (">"). Both share the same
+// stripping loop, so the plain wrapper can never disagree with the
+// write-aware caller.
+func stripAuditRedirectTokenKind(p string) (string, bool) {
+	wrote := false
 	for {
 		orig := p
 		if strings.HasPrefix(p, "&>") || strings.HasPrefix(p, ">&") {
 			p = p[2:]
+			wrote = true
 			continue
 		}
 		i := 0
@@ -4185,12 +4207,18 @@ func stripAuditRedirectToken(p string) string {
 		switch {
 		case strings.HasPrefix(rest, ">>") || strings.HasPrefix(rest, "<<") || strings.HasPrefix(rest, "<>") ||
 			strings.HasPrefix(rest, ">&") || strings.HasPrefix(rest, "&>"):
+			if strings.Contains(rest[:2], ">") {
+				wrote = true
+			}
 			p = rest[2:]
 		case strings.HasPrefix(rest, ">") || strings.HasPrefix(rest, "<"):
+			if rest[0] == '>' {
+				wrote = true
+			}
 			p = rest[1:]
 		}
 		if p == orig {
-			return p
+			return p, wrote
 		}
 	}
 }
@@ -4257,10 +4285,12 @@ func shellIsAbs(p string) bool {
 // option/relative path (relative, so it resolves inside the workspace
 // and never trips confinement) only when the Windows dual-interpretation
 // probe (auditWindowsSlashTokenDriveRoot) does not find an existing
-// drive-rooted interpretation that is out of scope: an existing
+// drive-rooted interpretation that is out of scope, nor an absent
+// drive-rooted interpretation of a redirect/write target: an existing
 // out-of-scope drive-rooted path fails closed even though the token is
-// switch-shaped. The probe may only turn an allow into a deny. On Unix
-// every leading "/" is already filepath.IsAbs, so behavior is
+// switch-shaped, and a write target fails closed when absent because the
+// child would create it. The probe may only turn an allow into a deny. On
+// Unix every leading "/" is already filepath.IsAbs, so behavior is
 // bit-identical there.
 func shellTokenIsAbs(p string) bool {
 	if runtime.GOOS != "windows" {
@@ -4288,7 +4318,8 @@ func shellTokenIsAbs(p string) bool {
 // everything else is confined as absolute. The Windows audit separately
 // probes the drive-rooted interpretation of the bare switch-shaped tokens
 // (see auditWindowsSlashTokenDriveRoot) so an existing out-of-scope path
-// cannot hide as a switch.
+// cannot hide as a switch, and so a redirect/write target cannot create an
+// absent one.
 func windowsSlashTokenIsPath(p string) bool {
 	if p == "/" {
 		return true
@@ -4488,28 +4519,50 @@ func unescapeAuditToken(p string) string {
 // denies - the safe direction. Bare FD numbers (`2`), duplication
 // residue (`1` from `2>&1`), and lone operators pass through the normal
 // relative-operand handling below and stay green.
+//
+// It is the text-only view of splitAuditRedirectPieces, which carries the
+// write class of each piece's preceding operator run.
 func splitAuditRedirectTargets(tok string) []string {
-	// Windows has no backslash escape (cmd.exe escapes with ^), so a
-	// backslash never shields the next operator: `cat ..\..\x>out`
-	// splits at `>` exactly as the shell will. GOOS-gated; Unix keeps
-	// the sh escape semantics bit-identically.
-	shellEscapes := runtime.GOOS != "windows"
-	hasOp := false
-	for i := 0; i < len(tok); i++ {
-		if shellEscapes && tok[i] == '\\' {
-			i++
-			continue
-		}
-		if tok[i] == '>' || tok[i] == '<' || tok[i] == '&' || tok[i] == '|' || tok[i] == ';' {
-			hasOp = true
-			break
-		}
-	}
-	if !hasOp {
+	pieces := splitAuditRedirectPieces(tok)
+	if pieces == nil {
 		return nil
 	}
-	var out []string
+	out := make([]string, len(pieces))
+	for i, piece := range pieces {
+		out[i] = piece.text
+	}
+	return out
+}
+
+// auditRedirectPiece is one non-empty trimmed piece of a command-line token
+// split on unescaped shell redirect/pipe/separator operators. write reports
+// whether the operator run immediately preceding the piece contains an
+// output redirect (">"), and op carries that run verbatim ("" for a leading
+// piece) so stream callers can tell a redirect from a command separator.
+type auditRedirectPiece struct {
+	text  string
+	write bool
+	op    string
+}
+
+// auditRedirectOpByte reports whether c is one of the operator bytes the
+// redirect splitter recognizes.
+func auditRedirectOpByte(c byte) bool {
+	return c == '>' || c == '<' || c == '&' || c == '|' || c == ';'
+}
+
+// auditRedirectSegments is the single scanner behind the redirect
+// splitting and write-target classification helpers: it returns every
+// non-empty trimmed piece of tok with the operator run that preceded it.
+// Escape handling matches splitAuditRedirectTargets (a backslash escapes
+// the next byte on Unix; on Windows backslash is a path byte, not an
+// escape). A token that is only operators yields no pieces; callers use
+// auditRedirectTrailingRun for its trailing run.
+func auditRedirectSegments(tok string) []auditRedirectPiece {
+	shellEscapes := runtime.GOOS != "windows"
+	var out []auditRedirectPiece
 	var cur strings.Builder
+	op := ""
 	for i := 0; i < len(tok); {
 		c := tok[i]
 		if shellEscapes && c == '\\' && i+1 < len(tok) {
@@ -4518,12 +4571,14 @@ func splitAuditRedirectTargets(tok string) []string {
 			i += 2
 			continue
 		}
-		if c == '>' || c == '<' || c == '&' || c == '|' || c == ';' {
+		if auditRedirectOpByte(c) {
 			if s := strings.TrimSpace(cur.String()); s != "" {
-				out = append(out, s)
+				out = append(out, auditRedirectPiece{text: s, write: strings.Contains(op, ">"), op: op})
 			}
 			cur.Reset()
-			for i < len(tok) && (tok[i] == '>' || tok[i] == '<' || tok[i] == '&' || tok[i] == '|' || tok[i] == ';') {
+			op = ""
+			for i < len(tok) && auditRedirectOpByte(tok[i]) {
+				op += string(tok[i])
 				i++
 			}
 			continue
@@ -4532,12 +4587,197 @@ func splitAuditRedirectTargets(tok string) []string {
 		i++
 	}
 	if s := strings.TrimSpace(cur.String()); s != "" {
-		out = append(out, s)
-	}
-	if len(out) <= 1 {
-		return nil
+		out = append(out, auditRedirectPiece{text: s, write: strings.Contains(op, ">"), op: op})
 	}
 	return out
+}
+
+// splitAuditRedirectPieces splits tok like splitAuditRedirectTargets but
+// annotates each piece with its preceding operator run: nil when no operator
+// is present or fewer than two pieces remain, exactly like the text-only
+// wrapper.
+func splitAuditRedirectPieces(tok string) []auditRedirectPiece {
+	pieces := auditRedirectSegments(tok)
+	if len(pieces) <= 1 {
+		return nil
+	}
+	return pieces
+}
+
+// auditRedirectTrailingRun returns the token's trailing unescaped operator
+// run after TrimSpace, or "" when the token does not end in one. Escape
+// handling matches the redirect splitter: a backslash escapes the next byte
+// on Unix but is an ordinary path byte on Windows.
+func auditRedirectTrailingRun(tok string) string {
+	s := strings.TrimSpace(tok)
+	shellEscapes := runtime.GOOS != "windows"
+	runStart := len(s)
+	for i := 0; i < len(s); i++ {
+		if shellEscapes && s[i] == '\\' && i+1 < len(s) {
+			i++
+			runStart = len(s)
+			continue
+		}
+		if auditRedirectOpByte(s[i]) {
+			if runStart == len(s) {
+				runStart = i
+			}
+			continue
+		}
+		runStart = len(s)
+	}
+	if runStart == len(s) {
+		return ""
+	}
+	return s[runStart:]
+}
+
+// auditRedirectTrailingWrite reports whether tok ends in an unescaped
+// operator run containing an output redirect (`x>`, `>`, `x>>`, `2>`, `&>`),
+// so the next token is that redirect's target. Read redirects (`x<`) and
+// chain/pipe separators (`&&`, `||`, `;`, `|`, `&`) report false.
+func auditRedirectTrailingWrite(tok string) bool {
+	return strings.Contains(auditRedirectTrailingRun(tok), ">")
+}
+
+// auditCommandBase returns the lowercase base name of a command word with any
+// directory prefix removed. Pure string logic (no filepath) so the
+// write-target classifier stays GOOS-independent.
+func auditCommandBase(w string) string {
+	if i := strings.LastIndexAny(w, `/\`); i >= 0 {
+		w = w[i+1:]
+	}
+	return strings.ToLower(w)
+}
+
+// auditWriteState tracks command-stream position while auditWriteTargetFlags
+// derives per-token write-target provenance.
+type auditWriteState struct {
+	redirectPending bool // next word is a redirect target
+	writePending    bool // ... and that redirect is an output (write) redirect
+	carried         bool // the pending redirect started in an earlier token
+	cmdPos          bool // next word may name a command
+	creation        bool // current command is md/mkdir: its operands are write targets
+	cmdPrefix       bool // current command is cmd awaiting its [/d] /c|/k payload
+	cmdPrefixD      bool // cmd's optional /d has been consumed
+	payload         bool // inside a cmd /c|/k payload: shell grammar applies
+	literal         bool // words are literal argv operands, not shell grammar
+}
+
+// run advances the state across one operator run. carried reports whether the
+// run's target belongs to a later token (a trailing run) rather than to a word
+// inside the same token; only carried output redirects flag the next token,
+// because same-token attached targets are audited by the token split/strip
+// recursion in auditPathTokenScopedWrite.
+func (st *auditWriteState) run(op string, carried bool) {
+	if op == "" {
+		return
+	}
+	if !strings.ContainsAny(op, "><") {
+		// Command separator: ends any redirect and, outside a literal argv
+		// stream, the current command.
+		st.redirectPending, st.writePending, st.carried = false, false, false
+		if !st.literal {
+			st.cmdPos = true
+			st.creation = false
+			st.cmdPrefix = false
+			st.cmdPrefixD = false
+		}
+		return
+	}
+	st.redirectPending = true
+	st.writePending = strings.Contains(op, ">")
+	st.carried = carried
+}
+
+// word advances the state across one word, setting flag when the word is a
+// write target: the target of a carried output redirect, or an operand of an
+// md/mkdir command (including cmd /c|/k payloads and literal argv operands of
+// an md/mkdir command).
+func (st *auditWriteState) word(w string, flag *bool) {
+	if st.redirectPending {
+		if st.writePending && st.carried {
+			*flag = true
+		}
+		st.redirectPending, st.writePending, st.carried = false, false, false
+		return
+	}
+	if st.cmdPrefix {
+		lower := strings.ToLower(w)
+		switch {
+		case !st.cmdPrefixD && lower == "/d":
+			st.cmdPrefixD = true
+			return
+		case lower == "/c" || lower == "/k":
+			st.cmdPrefix = false
+			st.cmdPrefixD = false
+			st.payload = true
+			st.cmdPos = true
+			return
+		default:
+			// Not the payload introducer: cmd's prefix ends and w is an
+			// ordinary word.
+			st.cmdPrefix = false
+			st.cmdPrefixD = false
+		}
+	}
+	if st.literal {
+		if st.creation {
+			*flag = true
+		}
+		return
+	}
+	if st.cmdPos {
+		if isEnvAssignToken(w) {
+			return
+		}
+		st.cmdPos = false
+		st.creation = false
+		switch auditCommandBase(w) {
+		case "md", "mkdir":
+			st.creation = true
+		case "cmd", "cmd.exe":
+			st.cmdPrefix = true
+		}
+		return
+	}
+	if st.creation {
+		*flag = true
+	}
+}
+
+// token advances the state across one token.
+func (st *auditWriteState) token(tok string, flag *bool) {
+	for _, seg := range auditRedirectSegments(tok) {
+		st.run(seg.op, false)
+		st.word(seg.text, flag)
+	}
+	st.run(auditRedirectTrailingRun(tok), true)
+}
+
+// auditWriteTargetFlags classifies a token stream - SplitCommandTokens output
+// when shellForm, otherwise a command token followed by explicit argv - and
+// reports which tokens are write targets: targets of detached output
+// redirects and operands of md/mkdir creation commands. It is pure string
+// logic, shared by the main token loop and the env -S spliced stream so the
+// two passes cannot diverge.
+//
+// Shell-form streams follow command position: separators (&&, ||, &, |, ;)
+// reset it, env-style assignments keep it, and a cmd [/d] /c|/k prefix starts
+// a payload that is itself classified with shell rules. Explicit argv marks
+// only its command token as a command (md/mkdir flag every argument, and a
+// cmd /c|/k payload is classified with shell rules); separator characters in
+// explicit args are literal and never spawn nested command classification.
+// Attached redirects inside one token are left to the audit's own
+// split/strip recursion, so a token like `x>/note` is not flagged as a whole.
+func auditWriteTargetFlags(tokens []string, shellForm bool) []bool {
+	flags := make([]bool, len(tokens))
+	st := auditWriteState{cmdPos: true}
+	for i, tok := range tokens {
+		st.literal = !shellForm && i > 0 && !st.payload
+		st.token(tok, &flags[i])
+	}
+	return flags
 }
 
 // stripAuditRedirectEscape resolves a token to the path the shell opens
@@ -4550,14 +4790,27 @@ func splitAuditRedirectTargets(tok string) []string {
 // `/deny`); only leading operators are stripped here so quoted prose
 // ("fix > bug") and flag text ("--co=gzip") audit exactly as before.
 func stripAuditRedirectEscape(p string) string {
+	p, _ = stripAuditRedirectEscapeKind(p)
+	return p
+}
+
+// stripAuditRedirectEscapeKind is stripAuditRedirectEscape carrying the
+// write class: wrote reports whether any stripped leading operator run
+// contained an output redirect, so a caller can treat `>/out`, `&>/out` or
+// `2>/out` as a write target while `</in` stays a read. Both share the same
+// fixpoint loop, so the plain wrapper can never disagree with the
+// write-aware caller.
+func stripAuditRedirectEscapeKind(p string) (string, bool) {
+	wrote := false
 	for i := 0; i < 4; i++ {
-		next := stripAuditRedirectToken(unescapeAuditToken(p))
+		next, w := stripAuditRedirectTokenKind(unescapeAuditToken(p))
+		wrote = wrote || w
 		if next == p {
-			return p
+			return p, wrote
 		}
 		p = next
 	}
-	return p
+	return p, wrote
 }
 
 // auditPathToken checks a single command-line token. Absolute paths must be
@@ -4574,8 +4827,13 @@ func stripAuditRedirectEscape(p string) string {
 // multi-word argument with an operator keeps full path confinement
 // (HIGH O: `sh -c "/opt/outside/secret & echo"` arrived as one explicit
 // token and the prose exemption approved the absolute path).
-func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse bool) error {
-	return auditPathTokenScoped(sb, tok, relativeBase, true, allowProse)
+//
+// writeTarget carries write provenance from auditWriteTargetFlags: the token
+// is the target of an output redirect or an operand of an md/mkdir creation
+// command. It only reaches the Windows drive-root probe (see
+// auditPathTokenScopedWrite); no other verdict path observes it.
+func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse, writeTarget bool) error {
+	return auditPathTokenScopedWrite(sb, tok, relativeBase, true, allowProse, writeTarget)
 }
 
 // auditPathTokenScoped is auditPathToken with the read-root scope check made
@@ -4588,7 +4846,21 @@ func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse bool
 // a real attached-redirect shape (`cat</deny`, `cat>/deny`) and keeps full
 // path auditing. allowProse gates the whitespace heuristic to shell-form
 // tokens; explicit argv operands never take it.
+//
+// The wrapper carries no write provenance; auditPathTokenScopedWrite is the
+// internal write-aware entry point.
 func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireScope, allowProse bool) error {
+	return auditPathTokenScopedWrite(sb, tok, relativeBase, requireScope, allowProse, false)
+}
+
+// auditPathTokenScopedWrite is auditPathTokenScoped with write-target
+// provenance. The write bit propagates through the attached-redirect split
+// (a piece following an output operator is a write target) and the leading
+// strip (`>/out`, `2>/out`, `&>/out`), and is passed only to the Windows
+// drive-root probe: a write target whose drive-rooted interpretation is
+// absent fails closed there regardless of requireScope. Every other verdict
+// path ignores it, so Unix behavior is unchanged.
+func auditPathTokenScopedWrite(sb *SandboxConfig, tok, relativeBase string, requireScope, allowProse, writeTarget bool) error {
 	// Attached redirect targets (`cat</deny`, `cat>/deny`, `cat&>/deny`):
 	// the shell splits on the operator even without whitespace, so audit
 	// each piece as the path the shell opens. A whitespace-carrying token
@@ -4598,22 +4870,23 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	// operators, so the recursive call takes the single-path fast path
 	// below. SE-2 payloads ride the same helper because the SE-2 leg
 	// audits spliced operands through this function.
-	if targets := splitAuditRedirectTargets(strings.TrimSpace(tok)); targets != nil {
+	if pieces := splitAuditRedirectPieces(strings.TrimSpace(tok)); pieces != nil {
 		prose := allowProse && strings.ContainsAny(tok, " \t\r\n")
-		for _, t := range targets {
-			if t == tok {
+		for _, piece := range pieces {
+			if piece.text == tok {
 				continue
 			}
-			if err := auditPathTokenScoped(sb, t, relativeBase, requireScope && !prose, allowProse); err != nil {
+			if err := auditPathTokenScopedWrite(sb, piece.text, relativeBase, requireScope && !prose, allowProse, writeTarget || piece.write); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	p := stripAuditRedirectEscape(strings.TrimSpace(tok))
+	p, leadingWrite := stripAuditRedirectEscapeKind(strings.TrimSpace(tok))
 	if p == "" {
 		return nil
 	}
+	tokenWrite := writeTarget || leadingWrite
 	expanded := expandHome(p)
 	// WIN-005: reject Win32 path aliases (trailing dots/spaces, ADS,
 	// device namespaces, drive-relative forms) before any containment
@@ -4643,11 +4916,13 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	if !shellTokenIsAbs(expanded) {
 		// Windows dual-interpretation probe: a switch-shaped "/word" token
 		// stays on the option/relative path only when its drive-rooted
-		// interpretation does not exist (or is admitted by the sandbox).
-		// Run BEFORE the empty-base / relative-operand early return so an
-		// empty base cannot skip the check. Unix behavior is unchanged.
+		// interpretation does not exist (or is admitted by the sandbox);
+		// a write target whose drive-rooted interpretation is absent
+		// fails closed instead. Run BEFORE the empty-base /
+		// relative-operand early return so an empty base cannot skip the
+		// check. Unix behavior is unchanged.
 		if runtime.GOOS == "windows" {
-			if err := auditWindowsSlashTokenDriveRoot(sb, tok, expanded, relativeBase, requireScope); err != nil {
+			if err := auditWindowsSlashTokenDriveRoot(sb, tok, expanded, relativeBase, requireScope, tokenWrite); err != nil {
 				return err
 			}
 		}
@@ -4813,7 +5088,8 @@ var windowsDriveRootLstat = os.Lstat
 // child working directory's drive. A bare switch stays on the option path
 // only when its drive-rooted interpretation does not exist or is admitted
 // by the sandbox; an existing out-of-scope drive-rooted path fails closed,
-// and so does any uncertainty.
+// a write target with an absent drive-rooted interpretation fails closed
+// (the child creates it in the same command), and so does any uncertainty.
 //
 // Decision order: (1) non-switch-shaped tokens return nil; (2) select the
 // drive from relativeBase (the child's effective working directory),
@@ -4823,31 +5099,43 @@ var windowsDriveRootLstat = os.Lstat
 // alternate-data-stream spelling would attach to (e.g. "/R:3" probes
 // "C:\R"), so valid switches stay green while a stream on an existing
 // out-of-scope file still denies; (3) Lstat the candidate - fs.ErrNotExist
-// returns nil so the existing relative/option handling applies, any other
-// error fails closed; (4) canonicalize the existing candidate (failure fails
-// closed); (5) apply auditCandidatePaths with the caller's requireScope
-// unchanged (deny roots, denied basenames, and - when requireScope -
-// read-root or trusted-dir scope). On success the caller falls through to
-// the existing relative branch so the relative interpretation is audited
-// too. The verdict direction is deny-only: it never relaxes the absolute
-// branch, checkPathAliasGlobal, or the prose exemption.
+// returns nil for a read operand so the existing relative/option handling
+// applies, but denies when the token is a write target (redirect target or
+// md/mkdir operand, see auditWriteTargetFlags) because cmd would create the
+// drive-rooted file; the write denial is unconditional, independent of
+// requireScope and of whether the candidate would textually fall under a
+// read root, and any other error fails closed; (4) canonicalize the
+// existing candidate (failure fails closed); (5) apply auditCandidatePaths
+// with the caller's requireScope unchanged (deny roots, denied basenames,
+// and - when requireScope - read-root or trusted-dir scope). On success the
+// caller falls through to the existing relative branch so the relative
+// interpretation is audited too. The verdict direction is deny-only: it
+// never relaxes the absolute branch, checkPathAliasGlobal, or the prose
+// exemption.
 //
 // Drive selection rule: the probe uses the drive of the child's working
 // directory (relativeBase), or the process working directory when no base
 // is supplied.
 //
+// Write-target residual: write detection covers output redirects parsed from
+// the token stream and md/mkdir operands only. Other creation utilities
+// (copy, move, ren, mklink, robocopy output, powershell -Command) and quoted
+// payload shapes outside SplitCommandTokens' model are not marked, so their
+// drive-rooted creation remains a residual (follow-up to issue #254).
+//
 // TOCTOU residual (accepted, same class as issue #177): the probe is an
 // Lstat before execution; a drive-root path created between the probe and
-// the child's open is not caught. Creating a file on the drive root
-// requires an actor outside the sandbox (writes there are themselves
-// denied), and closing this window is not attempted in this lane.
+// the child's open is not caught. Same-command creation by a recognized
+// write target is now denied up front, but a read operand, or a path another
+// actor creates in the window, remains. Closing this window is not attempted
+// in this lane.
 //
 // Mid-line drive-change residual (accepted): the probe checks the initial
 // base's drive, so a chained drive change earlier in the same command
 // line (for example `cd /d D:\readroot && type /Users`) is checked
 // against the initial drive rather than the drive active when the token
 // runs.
-func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeBase string, requireScope bool) error {
+func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeBase string, requireScope, writeTarget bool) error {
 	if !windowsSlashTokenIsDriveRootAmbiguous(expanded) {
 		return nil
 	}
@@ -4866,6 +5154,9 @@ func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeB
 	fi, err := windowsDriveRootLstat(candidate)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
+			if writeTarget {
+				return fmt.Errorf("command references %q whose drive-rooted Windows path %q is a redirect/write target that does not exist; creating it there is not permitted by the sandbox", tok, candidate)
+			}
 			return nil
 		}
 		return fmt.Errorf("command references %q whose drive-rooted Windows path %q cannot be verified to be absent: %w", tok, candidate, err)

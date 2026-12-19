@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -291,6 +292,146 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "drive root cannot be determined") {
 			t.Fatalf("want undeterminable-drive-root error, got %v", err)
+		}
+	})
+
+	t.Run("absent write target denies", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, fs.ErrNotExist
+		})
+		cases := []struct {
+			name          string
+			command       string
+			args          []string
+			useBuild      bool
+			wantCandidate string
+		}{
+			{name: "spaced redirect", command: "echo x > /note", wantCandidate: rootPath("note")},
+			{name: "attached redirect target", command: "echo x>/note", wantCandidate: rootPath("note")},
+			{name: "leading redirect", command: "echo x >/note", wantCandidate: rootPath("note")},
+			{name: "append redirect", command: "echo x >> /note", wantCandidate: rootPath("note")},
+			{name: "fd redirect", command: "echo x 2>/note", wantCandidate: rootPath("note")},
+			{name: "amp redirect", command: "echo x &> /note", wantCandidate: rootPath("note")},
+			{name: "md", command: "md /note", wantCandidate: rootPath("note")},
+			{name: "mkdir", command: "mkdir /note", wantCandidate: rootPath("note")},
+			{name: "cmd payload", command: "cmd /C md /note", wantCandidate: rootPath("note")},
+			{name: "cmd payload explicit argv", command: "cmd", args: []string{"/C", "md", "/note"}, wantCandidate: rootPath("note")},
+			{name: "explicit md", command: "md", args: []string{"/note"}, wantCandidate: rootPath("note")},
+			{name: "build md", command: "md", args: []string{"/note"}, useBuild: true, wantCandidate: rootPath("note")},
+			{name: "colon write target", command: "echo x > /R:3", wantCandidate: rootPath("R")},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var err error
+				if tc.useBuild {
+					_, err = BuildExecCommand(tc.command, tc.args, ws, nil)
+				} else {
+					err = AuditSystemCommandPaths(sb, tc.command, tc.args, ws)
+				}
+				if err == nil {
+					t.Fatalf("expected drive-root write-target denial, got nil")
+				}
+				msg := strings.ToLower(err.Error())
+				for _, want := range []string{"drive-rooted windows path", strings.ToLower(strconv.Quote(tc.wantCandidate)), "not permitted by the sandbox"} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("denial %v missing %q", err, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("absent read operands stay green", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, fs.ErrNotExist
+		})
+		cases := []struct {
+			command string
+			args    []string
+		}{
+			{command: "type /note"},
+			{command: "type out < /note"},
+			{command: "cat", args: []string{"/note"}},
+			{command: "robocopy", args: []string{"/R:3"}},
+		}
+		for _, tc := range cases {
+			if err := AuditSystemCommandPaths(sb, tc.command, tc.args, ws); err != nil {
+				t.Errorf("AuditSystemCommandPaths(%q, %v): absent read operand must stay green, got %v", tc.command, tc.args, err)
+			}
+		}
+	})
+
+	t.Run("write target stat error fails closed", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, fs.ErrPermission
+		})
+		err := AuditSystemCommandPaths(sb, "md /note", nil, ws)
+		if err == nil {
+			t.Fatal("non-ErrNotExist probe error on a write target must fail closed, got nil")
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("want wrapped permission error, got %v", err)
+		}
+	})
+
+	t.Run("absent write target denies under drive-root read root", func(t *testing.T) {
+		// The write denial is unconditional: a drive-root read root would
+		// textually admit the candidate, but the sandbox still must not let
+		// the child create it, and the error must not claim it is outside the
+		// sandbox when it is not.
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws, vol + `\`}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, fs.ErrNotExist
+		})
+		err := AuditSystemCommandPaths(sb, "md /note", nil, ws)
+		if err == nil {
+			t.Fatal("absent write target must deny even under a drive-root read root, got nil")
+		}
+		if !strings.Contains(err.Error(), "not permitted by the sandbox") {
+			t.Fatalf("want creation-not-permitted phrasing, got %v", err)
+		}
+		if strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("error must not claim an absent write target is outside the sandbox when a read root covers it: %v", err)
+		}
+	})
+
+	t.Run("prose redirect write target denies", func(t *testing.T) {
+		// Write targets fail closed regardless of requireScope: a quoted
+		// whitespace-carrying shell-form token is prose, but its redirect
+		// target would still be created by the child.
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, fs.ErrNotExist
+		})
+		err := AuditSystemCommandPaths(sb, `echo "x > /note"`, nil, ws)
+		if err == nil {
+			t.Fatal("absent prose redirect target must deny, got nil")
+		}
+		if !strings.Contains(err.Error(), "not permitted by the sandbox") {
+			t.Fatalf("want creation-not-permitted phrasing, got %v", err)
 		}
 	})
 }

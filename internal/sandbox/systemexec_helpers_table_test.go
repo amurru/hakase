@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -729,6 +730,310 @@ func TestSettledWordTrailingEnvChdirAsk(t *testing.T) {
 			}
 			if !strings.Contains(ask, "env -C directory override requires user approval") {
 				t.Errorf("auditGitPreGate(%q, %q) ask = %q, want env -C override reason", tc.cmd, tc.args, ask)
+			}
+		})
+	}
+}
+
+// TestSplitAuditRedirectPiecesTable pins the write-annotated redirect split
+// (issue #254, WIN254-001): the pieces, order and trimming match
+// splitAuditRedirectTargets exactly, while write marks only pieces following
+// an output-redirect operator run - never read redirects or chain/pipe
+// separators. Leading attached forms are covered through
+// stripAuditRedirectEscapeKind (see TestStripAuditRedirectEscapeKindTable)
+// because a lone piece is not split.
+func TestSplitAuditRedirectPiecesTable(t *testing.T) {
+	cases := []struct {
+		name string
+		tok  string
+		want []auditRedirectPiece
+	}{
+		{name: "no operator", tok: "echo", want: nil},
+		{name: "leading redirect single piece", tok: ">/note", want: nil},
+		{name: "stdout redirect", tok: "x>/note", want: []auditRedirectPiece{{text: "x"}, {text: "/note", write: true, op: ">"}}},
+		{name: "stdin redirect", tok: "x</note", want: []auditRedirectPiece{{text: "x"}, {text: "/note", op: "<"}}},
+		{name: "and chain", tok: "x&&/note", want: []auditRedirectPiece{{text: "x"}, {text: "/note", op: "&&"}}},
+		{name: "pipe chain", tok: "x|/note", want: []auditRedirectPiece{{text: "x"}, {text: "/note", op: "|"}}},
+		{name: "semicolon chain", tok: "x;/note", want: []auditRedirectPiece{{text: "x"}, {text: "/note", op: ";"}}},
+		{name: "append fd", tok: "2>>/out", want: []auditRedirectPiece{{text: "2"}, {text: "/out", write: true, op: ">>"}}},
+		{name: "amp redirect", tok: "x&>/out", want: []auditRedirectPiece{{text: "x"}, {text: "/out", write: true, op: "&>"}}},
+		{name: "read-write redirect", tok: "x<>/out", want: []auditRedirectPiece{{text: "x"}, {text: "/out", write: true, op: "<>"}}},
+		{name: "fd duplication", tok: "2>&1", want: []auditRedirectPiece{{text: "2"}, {text: "1", write: true, op: ">&"}}},
+		{name: "attached denied root", tok: "cat</deny", want: []auditRedirectPiece{{text: "cat"}, {text: "/deny", op: "<"}}},
+		{name: "attached stdout", tok: "cat>/deny", want: []auditRedirectPiece{{text: "cat"}, {text: "/deny", write: true, op: ">"}}},
+		{name: "prose operator", tok: "fix > bug", want: []auditRedirectPiece{{text: "fix"}, {text: "bug", write: true, op: ">"}}},
+		{name: "plain words", tok: "echo hi", want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := splitAuditRedirectPieces(tc.tok); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("splitAuditRedirectPieces(%q) = %#v, want %#v", tc.tok, got, tc.want)
+			}
+			var wantText []string
+			for _, p := range tc.want {
+				wantText = append(wantText, p.text)
+			}
+			if got := splitAuditRedirectTargets(tc.tok); !reflect.DeepEqual(got, wantText) {
+				t.Errorf("splitAuditRedirectTargets(%q) = %q, want %q (wrapper drifted)", tc.tok, got, wantText)
+			}
+		})
+	}
+}
+
+// TestStripAuditRedirectEscapeKindTable pins the write class of leading
+// attached redirects: an output operator (including FD prefixed and
+// read-write spellings) marks the stripped target write, while input
+// redirects, bare FD numbers and plain words stay read.
+func TestStripAuditRedirectEscapeKindTable(t *testing.T) {
+	cases := []struct {
+		name      string
+		tok       string
+		want      string
+		wantWrite bool
+	}{
+		{name: "leading stdout", tok: ">/note", want: "/note", wantWrite: true},
+		{name: "leading amp redirect", tok: "&>/out", want: "/out", wantWrite: true},
+		{name: "leading fd stdout", tok: "2>/out", want: "/out", wantWrite: true},
+		{name: "leading stdin", tok: "</in", want: "/in"},
+		{name: "leading fd stdin", tok: "0</in", want: "/in"},
+		{name: "leading read-write", tok: "<>/out", want: "/out", wantWrite: true},
+		{name: "fd duplication residue", tok: "2>&1", want: "1", wantWrite: true},
+		{name: "bare fd filename", tok: "2fa", want: "2fa"},
+		{name: "lone operator", tok: ">", want: "", wantWrite: true},
+		{name: "plain word", tok: "cat", want: "cat"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, write := stripAuditRedirectEscapeKind(tc.tok)
+			if got != tc.want || write != tc.wantWrite {
+				t.Errorf("stripAuditRedirectEscapeKind(%q) = (%q, %v), want (%q, %v)", tc.tok, got, write, tc.want, tc.wantWrite)
+			}
+			if plain := stripAuditRedirectEscape(tc.tok); plain != got {
+				t.Errorf("stripAuditRedirectEscape(%q) = %q, want %q (wrapper drifted)", tc.tok, plain, got)
+			}
+		})
+	}
+}
+
+// TestAuditRedirectTrailingWriteTable pins detached-redirect detection: a
+// token ending in an output operator run carries write to the next token,
+// while read operators, chain/pipe separators and ordinary words do not.
+func TestAuditRedirectTrailingWriteTable(t *testing.T) {
+	cases := []struct {
+		tok  string
+		want bool
+	}{
+		{tok: "x>", want: true},
+		{tok: ">", want: true},
+		{tok: "x>>", want: true},
+		{tok: "2>", want: true},
+		{tok: "&>", want: true},
+		{tok: ">|", want: true},
+		{tok: "2>&", want: true},
+		{tok: "x<", want: false},
+		{tok: "<", want: false},
+		{tok: "2>&1", want: false},
+		{tok: "&&", want: false},
+		{tok: "||", want: false},
+		{tok: ";", want: false},
+		{tok: "|", want: false},
+		{tok: "&", want: false},
+		{tok: "echo", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tok, func(t *testing.T) {
+			if got := auditRedirectTrailingWrite(tc.tok); got != tc.want {
+				t.Errorf("auditRedirectTrailingWrite(%q) = %v, want %v", tc.tok, got, tc.want)
+			}
+		})
+	}
+
+	// Escape handling follows the redirect splitter: a backslash escapes the
+	// operator on Unix but is an ordinary path byte on Windows.
+	t.Run("escaped trailing operator", func(t *testing.T) {
+		want := runtime.GOOS == "windows"
+		if got := auditRedirectTrailingWrite(`x\>`); got != want {
+			t.Errorf("auditRedirectTrailingWrite(%q) = %v, want %v on %s", `x\>`, got, want, runtime.GOOS)
+		}
+	})
+}
+
+// TestAuditWriteTargetFlagsTable pins stream write-target classification
+// (issue #254, WIN254-002): detached output redirects and md/mkdir operands
+// are write targets, command-name arguments and unrelated switches are not,
+// and cmd [/d] /c|/k payloads follow shell command position for both the
+// shell-form and explicit-argv streams. Attached redirects inside one token
+// are intentionally not flagged as a whole: auditPathTokenScopedWrite
+// annotates their pieces via the split/strip helpers instead.
+func TestAuditWriteTargetFlagsTable(t *testing.T) {
+	cases := []struct {
+		name      string
+		tokens    []string
+		shellForm bool
+		want      []bool
+	}{
+		{
+			name:      "spaced redirect",
+			tokens:    []string{"echo", "x", ">", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, true},
+		},
+		{
+			name:      "attached leading redirect handled downstream",
+			tokens:    []string{"echo", ">/note"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "md operand",
+			tokens:    []string{"md", "/note"},
+			shellForm: true,
+			want:      []bool{false, true},
+		},
+		{
+			name:      "mkdir operand",
+			tokens:    []string{"mkdir", "/note"},
+			shellForm: true,
+			want:      []bool{false, true},
+		},
+		{
+			name:      "cmd payload md",
+			tokens:    []string{"cmd", "/C", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, true},
+		},
+		{
+			name:      "cmd payload md explicit argv",
+			tokens:    []string{"cmd", "/C", "md", "/note"},
+			shellForm: false,
+			want:      []bool{false, false, false, true},
+		},
+		{
+			name:      "cmd /d /c payload md",
+			tokens:    []string{"cmd", "/D", "/C", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
+			name:      "cmd payload echo does not make md a command",
+			tokens:    []string{"cmd", "/C", "echo", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, false},
+		},
+		{
+			name:      "cmd without payload",
+			tokens:    []string{"cmd", "/note"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "separate chain",
+			tokens:    []string{"echo", "ok", "&", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
+			name:      "attached chain",
+			tokens:    []string{"echo", "ok&md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, true},
+		},
+		{
+			name:      "command argument is not a command",
+			tokens:    []string{"echo", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false},
+		},
+		{
+			name:      "input redirect",
+			tokens:    []string{"echo", "x", "<", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false},
+		},
+		{
+			name:      "and chain word",
+			tokens:    []string{"echo", "x", "&&", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false},
+		},
+		{
+			name:      "pipe",
+			tokens:    []string{"echo", "x", "|", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false},
+		},
+		{
+			name:      "dir switch",
+			tokens:    []string{"dir", "/s"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "ipconfig switch",
+			tokens:    []string{"ipconfig", "/all"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "findstr switch",
+			tokens:    []string{"findstr", "/i", "pattern"},
+			shellForm: true,
+			want:      []bool{false, false, false},
+		},
+		{
+			name:      "tasklist switch",
+			tokens:    []string{"tasklist", "/v"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "robocopy switch",
+			tokens:    []string{"robocopy", "/R:3"},
+			shellForm: true,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "quoted prose with chain",
+			tokens:    []string{"git", "commit", "-m", "fix a && /opt + echo"},
+			shellForm: true,
+			want:      []bool{false, false, false, false},
+		},
+		{
+			name:      "quoted prose with redirect",
+			tokens:    []string{"git", "commit", "-m", "see /opt > notes"},
+			shellForm: true,
+			want:      []bool{false, false, false, false},
+		},
+		{
+			name:      "explicit md",
+			tokens:    []string{"md", "/note"},
+			shellForm: false,
+			want:      []bool{false, true},
+		},
+		{
+			name:      "explicit type",
+			tokens:    []string{"type", "/note"},
+			shellForm: false,
+			want:      []bool{false, false},
+		},
+		{
+			name:      "explicit redirect over-approximation",
+			tokens:    []string{"echo", "x", ">", "/note"},
+			shellForm: false,
+			want:      []bool{false, false, false, true},
+		},
+		{
+			name:      "explicit separator is literal",
+			tokens:    []string{"echo", "x&md", "/note"},
+			shellForm: false,
+			want:      []bool{false, false, false},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := auditWriteTargetFlags(tc.tokens, tc.shellForm)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("auditWriteTargetFlags(%q, shellForm=%v) = %v, want %v", tc.tokens, tc.shellForm, got, tc.want)
 			}
 		})
 	}
