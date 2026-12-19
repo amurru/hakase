@@ -331,6 +331,10 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 			{name: "cmd quiet switch before payload", command: "cmd /q /c md /note", wantCandidate: rootPath("note")},
 			{name: "cmd switches before payload explicit argv", command: "cmd", args: []string{"/q", "/c", "md", "/note"}, wantCandidate: rootPath("note")},
 			{name: "call wrapper", command: "call md /note", wantCandidate: rootPath("note")},
+			{name: "start value switch", command: "start /d x md /note", wantCandidate: rootPath("note")},
+			{name: "descriptor prefix", command: "2>nul md /note", wantCandidate: rootPath("note")},
+			{name: "cmd payload descriptor prefix", command: "cmd /c 2>nul md /note", wantCandidate: rootPath("note")},
+			{name: "creation output redirect", command: "md local>/note", wantCandidate: rootPath("note")},
 			{name: "if wrapper", command: "if exist x md /note", wantCandidate: rootPath("note")},
 			{name: "for wrapper", command: "for %i in (a) do md /note", wantCandidate: rootPath("note")},
 			{name: "at prefix", command: "@md /note", wantCandidate: rootPath("note")},
@@ -418,6 +422,9 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 			{command: "type out < /note"},
 			{command: "cat", args: []string{"/note"}},
 			{command: "robocopy", args: []string{"/R:3"}},
+			// A creation operand's input-redirect target is a read, not a
+			// write: the whole-token creation flag must not leak past "<".
+			{command: "md local</note"},
 		}
 		for _, tc := range cases {
 			if err := AuditSystemCommandPaths(sb, tc.command, tc.args, ws); err != nil {

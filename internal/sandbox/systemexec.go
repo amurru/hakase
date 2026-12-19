@@ -4584,11 +4584,11 @@ func auditRedirectSegments(tok string) []auditRedirectPiece {
 				out = append(out, auditRedirectPiece{text: s, write: strings.Contains(op, ">"), op: op})
 			}
 			cur.Reset()
-			op = ""
+			opStart := i
 			for i < len(tok) && auditRedirectOpByte(tok[i]) {
-				op += string(tok[i])
 				i++
 			}
+			op = tok[opStart:i]
 			continue
 		}
 		cur.WriteByte(c)
@@ -4648,6 +4648,20 @@ func auditRedirectTrailingWrite(tok string) bool {
 	return strings.Contains(auditRedirectTrailingRun(tok), ">")
 }
 
+// auditAllDigits reports whether s is a non-empty run of ASCII digits, the
+// FD descriptor spelling in a redirect (`2>nul`).
+func auditAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // auditCommandBase returns the lowercase base name of a command word with any
 // directory prefix removed. Pure string logic (no filepath) so the
 // write-target classifier stays GOOS-independent.
@@ -4672,6 +4686,7 @@ type auditWriteState struct {
 	forAwaitDo      bool // for ... do: awaiting the "do" that opens the body
 	ifPhase         int  // if condition parser: 0 none, 1 keyword, 2 operand
 	startMode       bool // start: skipping switches/title before the command
+	startValue      bool // start: next word is the value of a value-taking switch
 }
 
 // run advances the state across one operator run. carried reports whether the
@@ -4770,13 +4785,28 @@ func (st *auditWriteState) word(w string, flag *bool) {
 		}
 		if st.startMode {
 			// start [/switch...] ["title"] command: switches and quoted
-			// titles do not name the command. A single-word quoted title is
+			// titles do not name the command, and /d, /affinity and /node
+			// consume their value. A single-word quoted title is
 			// indistinguishable after quote stripping and can mask the
 			// command (residual).
+			if st.startValue {
+				st.startValue = false
+				return
+			}
 			if strings.HasPrefix(w, "/") || strings.ContainsAny(w, " \t") {
+				switch strings.ToLower(w) {
+				case "/d", "/affinity", "/node":
+					st.startValue = true
+				}
 				return
 			}
 			st.startMode = false
+		}
+		if auditAllDigits(w) {
+			// An FD descriptor word (`2>nul`, `2 >nul`) is not a command: the
+			// redirect operator that follows belongs to it, so command
+			// position stays open for the real command.
+			return
 		}
 		st.cmdPos = false
 		st.creation = false
@@ -4916,6 +4946,15 @@ func auditPathTokenScoped(sb *SandboxConfig, tok, relativeBase string, requireSc
 	return auditPathTokenScopedWrite(sb, tok, relativeBase, requireScope, allowProse, false)
 }
 
+// auditRedirectPieceWrite reports whether a split piece is a write target: it
+// follows an output redirect, or it is the leading piece of a token that
+// already arrived as a write target. Incoming write provenance does not
+// extend past input redirects or command separators, so `md local</note`
+// keeps /note a read operand while `md local>/note` stays write.
+func auditRedirectPieceWrite(piece auditRedirectPiece, incoming bool) bool {
+	return piece.write || (incoming && piece.op == "")
+}
+
 // auditPathTokenScopedWrite is auditPathTokenScoped with write-target
 // provenance. The write bit propagates through the attached-redirect split
 // (a piece following an output operator is a write target) and the leading
@@ -4939,7 +4978,7 @@ func auditPathTokenScopedWrite(sb *SandboxConfig, tok, relativeBase string, requ
 			if piece.text == tok {
 				continue
 			}
-			if err := auditPathTokenScopedWrite(sb, piece.text, relativeBase, requireScope && !prose, allowProse, writeTarget || piece.write); err != nil {
+			if err := auditPathTokenScopedWrite(sb, piece.text, relativeBase, requireScope && !prose, allowProse, auditRedirectPieceWrite(piece, writeTarget)); err != nil {
 				return err
 			}
 		}

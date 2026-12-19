@@ -73,7 +73,7 @@ Execution-gate note: `go test` and `go vet` were not permitted in the auditor se
 | Shell token stream -> write-target flags | Reviewed; covered grammar sound; L1 closed; residuals M1, M2, parenthesized groups |
 | Attached/leading redirects -> drive-root probe | Reviewed; no path found |
 | Detached redirect operator -> next token | Reviewed; no path found |
-| md/mkdir operands (direct, `@`, `call`, `start`, `if`, `for`, `cmd /c|/k` with switches) | Reviewed; no path found beyond residuals |
+| md/mkdir operands (direct, `@`, `call`, `start`, `if`, `for`, `cmd /c\|/k` with switches) | Reviewed; no path found beyond residuals |
 | Prose (`requireScope=false`) interaction | Reviewed; only adds denials; A1 accepted |
 | Deny-only direction / read-absent | Reviewed; verified (write context reaches only the probe; absent read stays allow) |
 | Fail-closed discipline (stat error, nil FileInfo, undeterminable drive, canonicalization) | Reviewed; all deny |

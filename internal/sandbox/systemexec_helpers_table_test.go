@@ -960,6 +960,42 @@ func TestAuditWriteTargetFlagsTable(t *testing.T) {
 			want:      []bool{false, false, false, true},
 		},
 		{
+			name:      "start value switch skips value",
+			tokens:    []string{"start", "/d", "x", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
+			name:      "start affinity value switch",
+			tokens:    []string{"start", "/affinity", "1", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
+			name:      "descriptor prefix keeps command position",
+			tokens:    []string{"2>nul", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, true},
+		},
+		{
+			name:      "stdout descriptor prefix",
+			tokens:    []string{"1>nul", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, true},
+		},
+		{
+			name:      "append descriptor prefix",
+			tokens:    []string{"2>>nul", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, true},
+		},
+		{
+			name:      "cmd payload descriptor prefix",
+			tokens:    []string{"cmd", "/c", "2>nul", "md", "/note"},
+			shellForm: true,
+			want:      []bool{false, false, false, false, true},
+		},
+		{
 			name:      "at prefix",
 			tokens:    []string{"@md", "/note"},
 			shellForm: true,
@@ -1115,6 +1151,33 @@ func TestAuditWriteTargetFlagsTable(t *testing.T) {
 			got := auditWriteTargetFlags(tc.tokens, tc.shellForm)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("auditWriteTargetFlags(%q, shellForm=%v) = %v, want %v", tc.tokens, tc.shellForm, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAuditRedirectPieceWriteTable pins how split-piece write class combines
+// with a token's incoming write provenance: incoming provenance reaches only
+// the leading piece, so input-redirect and separator pieces stay reads while
+// output-redirect pieces remain writes on their own.
+func TestAuditRedirectPieceWriteTable(t *testing.T) {
+	cases := []struct {
+		name     string
+		piece    auditRedirectPiece
+		incoming bool
+		want     bool
+	}{
+		{name: "leading carried", piece: auditRedirectPiece{text: "/note"}, incoming: true, want: true},
+		{name: "leading not carried", piece: auditRedirectPiece{text: "/note"}, incoming: false, want: false},
+		{name: "input redirect blocks", piece: auditRedirectPiece{text: "/note", op: "<"}, incoming: true, want: false},
+		{name: "separator blocks", piece: auditRedirectPiece{text: "/note", op: "&&"}, incoming: true, want: false},
+		{name: "output piece writes", piece: auditRedirectPiece{text: "/note", write: true, op: ">"}, incoming: false, want: true},
+		{name: "output piece stays write", piece: auditRedirectPiece{text: "/note", write: true, op: ">>"}, incoming: true, want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := auditRedirectPieceWrite(tc.piece, tc.incoming); got != tc.want {
+				t.Errorf("auditRedirectPieceWrite(%#v, %v) = %v, want %v", tc.piece, tc.incoming, got, tc.want)
 			}
 		})
 	}
