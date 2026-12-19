@@ -301,6 +301,10 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 			WorkspaceRoots: normalizeRoots([]string{ws}),
 			ReadRoots:      normalizeRoots([]string{ws}),
 		}
+		// BuildExecCommand reaches the audit through CurrentSandbox.
+		saved := CurrentSandbox
+		CurrentSandbox = sb
+		t.Cleanup(func() { CurrentSandbox = saved })
 		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
 			return nil, fs.ErrNotExist
 		})
@@ -314,6 +318,7 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 			{name: "spaced redirect", command: "echo x > /note", wantCandidate: rootPath("note")},
 			{name: "attached redirect target", command: "echo x>/note", wantCandidate: rootPath("note")},
 			{name: "leading redirect", command: "echo x >/note", wantCandidate: rootPath("note")},
+			{name: "noclobber redirect", command: "echo x >|/note", wantCandidate: rootPath("note")},
 			{name: "append redirect", command: "echo x >> /note", wantCandidate: rootPath("note")},
 			{name: "fd redirect", command: "echo x 2>/note", wantCandidate: rootPath("note")},
 			{name: "amp redirect", command: "echo x &> /note", wantCandidate: rootPath("note")},
@@ -321,6 +326,11 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 			{name: "mkdir", command: "mkdir /note", wantCandidate: rootPath("note")},
 			{name: "cmd payload", command: "cmd /C md /note", wantCandidate: rootPath("note")},
 			{name: "cmd payload explicit argv", command: "cmd", args: []string{"/C", "md", "/note"}, wantCandidate: rootPath("note")},
+			{name: "cmd keep payload explicit argv", command: "cmd", args: []string{"/K", "md", "/note"}, wantCandidate: rootPath("note")},
+			{name: "call wrapper", command: "call md /note", wantCandidate: rootPath("note")},
+			{name: "if wrapper", command: "if exist x md /note", wantCandidate: rootPath("note")},
+			{name: "for wrapper", command: "for %i in (a) do md /note", wantCandidate: rootPath("note")},
+			{name: "at prefix", command: "@md /note", wantCandidate: rootPath("note")},
 			{name: "explicit md", command: "md", args: []string{"/note"}, wantCandidate: rootPath("note")},
 			{name: "build md", command: "md", args: []string{"/note"}, useBuild: true, wantCandidate: rootPath("note")},
 			{name: "colon write target", command: "echo x > /R:3", wantCandidate: rootPath("R")},
@@ -337,12 +347,54 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 					t.Fatalf("expected drive-root write-target denial, got nil")
 				}
 				msg := strings.ToLower(err.Error())
-				for _, want := range []string{"drive-rooted windows path", strings.ToLower(strconv.Quote(tc.wantCandidate)), "not permitted by the sandbox"} {
+				for _, want := range []string{"drive-rooted windows path", strings.ToLower(strconv.Quote(tc.wantCandidate)), "not permitted"} {
 					if !strings.Contains(msg, want) {
 						t.Fatalf("denial %v missing %q", err, want)
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("nil FileInfo fails closed", func(t *testing.T) {
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			return nil, nil
+		})
+		err := AuditSystemCommandPaths(sb, "type", []string{"/Users"}, ws)
+		if err == nil {
+			t.Fatal("nil FileInfo must fail closed, got nil")
+		}
+		if !strings.Contains(err.Error(), "cannot be verified to be absent") {
+			t.Fatalf("want unverifiable-candidate error, got %v", err)
+		}
+	})
+
+	t.Run("path-shaped write target keeps the absolute branch", func(t *testing.T) {
+		// /note.txt carries a dot, so it is confined as an absolute path
+		// (read-root check), never as a switch-shaped drive-root candidate.
+		sb := &SandboxConfig{
+			Mode:           SandboxModePaths,
+			WorkspaceRoots: normalizeRoots([]string{ws}),
+			ReadRoots:      normalizeRoots([]string{ws}),
+		}
+		stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+			t.Error("path-shaped tokens must not reach the drive-root probe")
+			return nil, fs.ErrNotExist
+		})
+		err := AuditSystemCommandPaths(sb, "echo x > /note.txt", nil, ws)
+		if err == nil {
+			t.Fatal("absolute out-of-scope write target must deny, got nil")
+		}
+		if !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("want read-root confinement rejection, got %v", err)
+		}
+		if strings.Contains(err.Error(), "drive-rooted Windows path") {
+			t.Fatalf("path-shaped token must not take the drive-root probe, got %v", err)
 		}
 	})
 
@@ -406,7 +458,7 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 		if err == nil {
 			t.Fatal("absent write target must deny even under a drive-root read root, got nil")
 		}
-		if !strings.Contains(err.Error(), "not permitted by the sandbox") {
+		if !strings.Contains(err.Error(), "not permitted") {
 			t.Fatalf("want creation-not-permitted phrasing, got %v", err)
 		}
 		if strings.Contains(err.Error(), "outside the sandbox") {
@@ -430,7 +482,7 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 		if err == nil {
 			t.Fatal("absent prose redirect target must deny, got nil")
 		}
-		if !strings.Contains(err.Error(), "not permitted by the sandbox") {
+		if !strings.Contains(err.Error(), "not permitted") {
 			t.Fatalf("want creation-not-permitted phrasing, got %v", err)
 		}
 	})

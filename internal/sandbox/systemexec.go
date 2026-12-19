@@ -4194,28 +4194,36 @@ func stripAuditRedirectTokenKind(p string) (string, bool) {
 	wrote := false
 	for {
 		orig := p
+		wroteRun := false
 		if strings.HasPrefix(p, "&>") || strings.HasPrefix(p, ">&") {
 			p = p[2:]
-			wrote = true
-			continue
-		}
-		i := 0
-		for i < len(p) && p[i] >= '0' && p[i] <= '9' {
-			i++
-		}
-		rest := p[i:]
-		switch {
-		case strings.HasPrefix(rest, ">>") || strings.HasPrefix(rest, "<<") || strings.HasPrefix(rest, "<>") ||
-			strings.HasPrefix(rest, ">&") || strings.HasPrefix(rest, "&>"):
-			if strings.Contains(rest[:2], ">") {
-				wrote = true
+			wrote, wroteRun = true, true
+		} else {
+			i := 0
+			for i < len(p) && p[i] >= '0' && p[i] <= '9' {
+				i++
 			}
-			p = rest[2:]
-		case strings.HasPrefix(rest, ">") || strings.HasPrefix(rest, "<"):
-			if rest[0] == '>' {
-				wrote = true
+			rest := p[i:]
+			switch {
+			case strings.HasPrefix(rest, ">>") || strings.HasPrefix(rest, "<<") || strings.HasPrefix(rest, "<>") ||
+				strings.HasPrefix(rest, ">&") || strings.HasPrefix(rest, "&>"):
+				if strings.Contains(rest[:2], ">") {
+					wrote, wroteRun = true, true
+				}
+				p = rest[2:]
+			case strings.HasPrefix(rest, ">") || strings.HasPrefix(rest, "<"):
+				if rest[0] == '>' {
+					wrote, wroteRun = true, true
+				}
+				p = rest[1:]
 			}
-			p = rest[1:]
+		}
+		// `>|` is the noclobber output operator: a "|" directly after a
+		// stripped output redirect belongs to the same operator run, not
+		// to the target path (otherwise `>|/note` would strip to
+		// "|/note" and the drive-root probe would never see /note).
+		if wroteRun && strings.HasPrefix(p, "|") {
+			p = p[1:]
 		}
 		if p == orig {
 			return p, wrote
@@ -4662,6 +4670,9 @@ type auditWriteState struct {
 	cmdPrefixD      bool // cmd's optional /d has been consumed
 	payload         bool // inside a cmd /c|/k payload: shell grammar applies
 	literal         bool // words are literal argv operands, not shell grammar
+	forAwaitDo      bool // for ... do: awaiting the "do" that opens the body
+	ifPhase         int  // if condition parser: 0 none, 1 keyword, 2 operand
+	startMode       bool // start: skipping switches/title before the command
 }
 
 // run advances the state across one operator run. carried reports whether the
@@ -4728,8 +4739,47 @@ func (st *auditWriteState) word(w string, flag *bool) {
 		return
 	}
 	if st.cmdPos {
+		w = strings.TrimLeft(w, "@")
+		if w == "" {
+			return
+		}
+		lower := strings.ToLower(w)
+		if st.forAwaitDo {
+			// for grammar: everything up to the body keyword is header.
+			if lower == "do" {
+				st.forAwaitDo = false
+			}
+			return
+		}
+		switch st.ifPhase {
+		case 1:
+			// if [not] [/i] <condition>: find where the condition ends.
+			if lower == "/i" || lower == "not" {
+				return
+			}
+			switch lower {
+			case "exist", "errorlevel", "defined", "cmdextversion":
+				st.ifPhase = 2
+			default:
+				st.ifPhase = 0 // comparison form: one word is the condition
+			}
+			return
+		case 2:
+			st.ifPhase = 0
+			return
+		}
 		if isEnvAssignToken(w) {
 			return
+		}
+		if st.startMode {
+			// start [/switch...] ["title"] command: switches and quoted
+			// titles do not name the command. A single-word quoted title is
+			// indistinguishable after quote stripping and can mask the
+			// command (residual).
+			if strings.HasPrefix(w, "/") || strings.ContainsAny(w, " \t") {
+				return
+			}
+			st.startMode = false
 		}
 		st.cmdPos = false
 		st.creation = false
@@ -4738,6 +4788,18 @@ func (st *auditWriteState) word(w string, flag *bool) {
 			st.creation = true
 		case "cmd", "cmd.exe":
 			st.cmdPrefix = true
+		case "call":
+			// call <command>: the next word still names the command.
+			st.cmdPos = true
+		case "start":
+			st.cmdPos = true
+			st.startMode = true
+		case "if":
+			st.cmdPos = true
+			st.ifPhase = 1
+		case "for":
+			st.cmdPos = true
+			st.forAwaitDo = true
 		}
 		return
 	}
@@ -4764,12 +4826,16 @@ func (st *auditWriteState) token(tok string, flag *bool) {
 //
 // Shell-form streams follow command position: separators (&&, ||, &, |, ;)
 // reset it, env-style assignments keep it, and a cmd [/d] /c|/k prefix starts
-// a payload that is itself classified with shell rules. Explicit argv marks
-// only its command token as a command (md/mkdir flag every argument, and a
-// cmd /c|/k payload is classified with shell rules); separator characters in
-// explicit args are literal and never spawn nested command classification.
-// Attached redirects inside one token are left to the audit's own
-// split/strip recursion, so a token like `x>/note` is not flagged as a whole.
+// a payload that is itself classified with shell rules. A narrow cmd wrapper
+// grammar keeps command position through a leading `@`, `call`, `start`,
+// `if <condition>` and `for ... do`, so `call md /note` and
+// `for %i in (a) do md %i` flag their operands; wrapper forms beyond that
+// grammar remain residual. Explicit argv marks only its command token as a
+// command (md/mkdir flag every argument, and a cmd /c|/k payload is
+// classified with shell rules); separator characters in explicit args are
+// literal and never spawn nested command classification. Attached redirects
+// inside one token are left to the audit's own split/strip recursion, so a
+// token like `x>/note` is not flagged as a whole.
 func auditWriteTargetFlags(tokens []string, shellForm bool) []bool {
 	flags := make([]bool, len(tokens))
 	st := auditWriteState{cmdPos: true}
@@ -5118,10 +5184,14 @@ var windowsDriveRootLstat = os.Lstat
 // is supplied.
 //
 // Write-target residual: write detection covers output redirects parsed from
-// the token stream and md/mkdir operands only. Other creation utilities
-// (copy, move, ren, mklink, robocopy output, powershell -Command) and quoted
-// payload shapes outside SplitCommandTokens' model are not marked, so their
-// drive-rooted creation remains a residual (follow-up to issue #254).
+// the token stream and md/mkdir operands reached through command position
+// (including cmd /c|/k payloads, `@`, `call`, `start`, `if <condition>` and
+// `for ... do` wrappers) only. Other creation utilities (copy, move, ren,
+// mklink, robocopy output, powershell -Command) and quoted payload shapes
+// outside SplitCommandTokens' model are not marked, nor are wrapper forms
+// beyond that narrow grammar (parenthesized groups, a single-word quoted
+// start title), so their drive-rooted creation remains a residual
+// (follow-up to issue #254).
 //
 // TOCTOU residual (accepted, same class as issue #177): the probe is an
 // Lstat before execution; a drive-root path created between the probe and
@@ -5155,7 +5225,7 @@ func auditWindowsSlashTokenDriveRoot(sb *SandboxConfig, tok, expanded, relativeB
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			if writeTarget {
-				return fmt.Errorf("command references %q whose drive-rooted Windows path %q is a redirect/write target that does not exist; creating it there is not permitted by the sandbox", tok, candidate)
+				return fmt.Errorf("command references %q whose drive-rooted Windows path %q is a redirect/write target that does not exist; creating it there is not permitted", tok, candidate)
 			}
 			return nil
 		}
