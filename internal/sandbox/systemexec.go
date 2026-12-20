@@ -4938,7 +4938,10 @@ func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse, wri
 // that happens to contain a slash-prefixed word. A whitespace-free token is
 // a real attached-redirect shape (`cat</deny`, `cat>/deny`) and keeps full
 // path auditing. allowProse gates the whitespace heuristic to shell-form
-// tokens; explicit argv operands never take it.
+// tokens; explicit argv operands never take it. A piece the shell may open -
+// after a redirect operator, or any piece of a carried target - is never
+// prose even inside a whitespace-carrying token (see
+// auditPathTokenScopedWrite).
 //
 // The wrapper carries no write provenance; auditPathTokenScopedWrite is the
 // internal write-aware entry point.
@@ -4955,6 +4958,20 @@ func auditRedirectPieceWrite(piece auditRedirectPiece, incoming bool) bool {
 	return piece.write || (incoming && piece.op == "")
 }
 
+// auditRedirectPieceOpensPath reports whether the operator run preceding a
+// split piece is a shell redirect, so the shell may open the piece as a
+// file: any run containing "<" or ">" (">", ">>", "<", "<<", "<>", ">&",
+// "&>", ">|", "|>", "&&>"). A pure command separator ("", "&", "&&", "|",
+// "||", ";") never opens a file. Deliberately over-approximate: "<<" is a
+// heredoc delimiter, "<<<" a here-string, ">&1"/"2>&1" duplicate a file
+// descriptor and "|>" pipes into an already-open stream - none of them
+// opens the piece as a path in every shell, but each carries an operator
+// byte, so the piece may be opened and is confined as a path. Deny-only: a
+// false positive costs availability, never confinement.
+func auditRedirectPieceOpensPath(p auditRedirectPiece) bool {
+	return strings.ContainsAny(p.op, "<>")
+}
+
 // auditPathTokenScopedWrite is auditPathTokenScoped with write-target
 // provenance. The write bit propagates through the attached-redirect split
 // (a piece following an output operator is a write target) and the leading
@@ -4968,17 +4985,21 @@ func auditPathTokenScopedWrite(sb *SandboxConfig, tok, relativeBase string, requ
 	// each piece as the path the shell opens. A whitespace-carrying token
 	// is quoted free text (or a command clause), so its pieces are prose:
 	// deny-root/basename checks only, never the read-root confinement
-	// (see auditPathTokenScoped). Recursion terminates: pieces contain no
-	// operators, so the recursive call takes the single-path fast path
-	// below. SE-2 payloads ride the same helper because the SE-2 leg
-	// audits spliced operands through this function.
+	// (see auditPathTokenScoped) - except a piece the shell may open: after
+	// a redirect operator, or any piece of a token that arrived as a
+	// carried target (one file name, even when the name contains separator
+	// characters). Recursion terminates: pieces contain no operators, so
+	// the recursive call takes the single-path fast path below. SE-2
+	// payloads ride the same helper because the SE-2 leg audits spliced
+	// operands through this function.
 	if pieces := splitAuditRedirectPieces(strings.TrimSpace(tok)); pieces != nil {
 		prose := allowProse && strings.ContainsAny(tok, " \t\r\n")
 		for _, piece := range pieces {
 			if piece.text == tok {
 				continue
 			}
-			if err := auditPathTokenScopedWrite(sb, piece.text, relativeBase, requireScope && !prose, allowProse, auditRedirectPieceWrite(piece, writeTarget)); err != nil {
+			pieceProse := prose && !auditRedirectPieceOpensPath(piece) && !writeTarget
+			if err := auditPathTokenScopedWrite(sb, piece.text, relativeBase, requireScope && !pieceProse, allowProse, auditRedirectPieceWrite(piece, writeTarget)); err != nil {
 				return err
 			}
 		}
