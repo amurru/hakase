@@ -1183,6 +1183,44 @@ func TestAuditRedirectPieceWriteTable(t *testing.T) {
 	}
 }
 
+// TestAuditRedirectPieceOpensPathTable pins the per-piece prose predicate:
+// any preceding operator run carrying a redirect byte ("<" or ">") means the
+// shell may open the piece as a file, while pure command separators never do.
+// Heredoc delimiters, here-strings, FD duplication and "|>" are intentional
+// over-approximations (see the helper comment): they may open, so they are
+// confined.
+func TestAuditRedirectPieceOpensPathTable(t *testing.T) {
+	cases := []struct {
+		op   string
+		want bool
+	}{
+		{op: ">", want: true},
+		{op: ">>", want: true},
+		{op: "<", want: true},
+		{op: "<<", want: true},
+		{op: "<<<", want: true},
+		{op: "<>", want: true},
+		{op: ">&", want: true},
+		{op: "&>", want: true},
+		{op: ">|", want: true},
+		{op: "|>", want: true},
+		{op: "&&>", want: true},
+		{op: "", want: false},
+		{op: "&", want: false},
+		{op: "&&", want: false},
+		{op: "|", want: false},
+		{op: "||", want: false},
+		{op: ";", want: false},
+	}
+	for _, tc := range cases {
+		t.Run("op "+tc.op, func(t *testing.T) {
+			if got := auditRedirectPieceOpensPath(auditRedirectPiece{text: "x", op: tc.op}); got != tc.want {
+				t.Errorf("auditRedirectPieceOpensPath(op=%q) = %v, want %v", tc.op, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestJoinGitAskWithDirTable pins reason rendering: keys sort, the env
 // -C override appends deterministically, and empty stays empty.
 func TestJoinGitAskWithDirTable(t *testing.T) {
