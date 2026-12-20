@@ -1648,6 +1648,95 @@ func TestAuditProseOperatorPieces(t *testing.T) {
 	}
 }
 
+// TestAuditProseRedirectPiecesConfined pins the per-piece prose rule: a
+// whitespace-carrying shell-form token is quoted free text, but the shell
+// still opens the span after an unquoted redirect operator, and every piece
+// of a carried target is part of the one file name (or md/mkdir operand)
+// the child opens. Those pieces keep full read-root confinement, so an
+// attached redirect inside a quoted tail can no longer escape the
+// workspace. Separator-only pieces and plain prose keep the exemption.
+func TestAuditProseRedirectPiecesConfined(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := mustMkdir(t, filepath.Join(tmp, "workspace"))
+	outside := mustMkdir(t, filepath.Join(tmp, "outside"))
+	mustWriteFile(t, filepath.Join(outside, "secret"), fakeFixtureValue)
+
+	// t.TempDir() lives under /tmp on Unix, which trustedExecDirs allows by
+	// default; drop the trusted dirs so the /tmp trust cannot mask the
+	// escape being exercised.
+	origTrusted := trustedExecDirs
+	trustedExecDirs = nil
+	t.Cleanup(func() { trustedExecDirs = origTrusted })
+
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{workspace}),
+		ReadRoots:      normalizeRoots([]string{workspace}),
+	}
+
+	deny := []struct {
+		name    string
+		command string
+		// want is an error-class substring, never the full text.
+		want string
+	}{
+		{name: "attached stdout", command: `echo x>../outside/pwned&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "attached append", command: `echo x>>../outside/log&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "fd prefixed stdout", command: `echo x 2>../outside/err&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "amp redirect", command: `echo x&>../outside/all&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "noclobber", command: `echo x>|../outside/nc&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "read-write", command: `echo x<>../outside/rw&echo" y"`, want: "resolves outside the sandbox"},
+		{name: "attached stdin", command: `cat<../outside/secret&echo" y"`, want: "resolves outside the sandbox"},
+		// Absolute rows use a class-distinguishing substring: "outside the
+		// sandbox" alone also matches the relative branch's "resolves
+		// outside the sandbox".
+		{name: "absolute read", command: `cat</hakase-audit-outside/secret&echo" y"`, want: `path "/hakase-audit-outside`},
+		{name: "absolute write", command: `echo x>/hakase-audit-outside/pwned&echo" y"`, want: `path "/hakase-audit-outside`},
+		// A carried target is ONE file name: the leading piece `a` is
+		// harmless, but the piece after `&&` is still part of the same
+		// opened name, so it must be confined too instead of treated as
+		// free text.
+		{name: "carried target second piece", command: `echo x > "a && ../../../etc/passwd"`, want: "resolves outside the sandbox"},
+		// PR255-002 AC1 literal: the leading piece is confined (the whole
+		// token is one carried target) even though it follows no operator.
+		{name: "carried target leading piece", command: `echo x > "/hakase-audit-outside/a && b"`, want: `path "/hakase-audit-outside`},
+		// Availability trade-off: quoted prose whose redirect-like word is
+		// followed by an out-of-scope absolute path is denied even though
+		// the child would only echo it. Intentionally over-confined; a
+		// future quote-aware refinement (a quote map threaded through
+		// SplitCommandTokens) supersedes this row.
+		{name: "prose redirect over-confined", command: `git commit -m "fix > /opt/outside"`, want: "outside the sandbox"},
+	}
+	for _, tc := range deny {
+		t.Run(tc.name, func(t *testing.T) {
+			err := AuditSystemCommandPaths(sb, tc.command, nil, "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("redirect/carried piece must be confined (want %q), got %v", tc.want, err)
+			}
+		})
+	}
+
+	green := []struct {
+		name    string
+		command string
+	}{
+		{name: "separator clause chain", command: `git commit -m "fix a && /opt/outside"`},
+		{name: "separator clause pipe", command: `git commit -m "a | /opt/outside"`},
+		{name: "redirect word plain target", command: `git commit -m "see /opt > notes"`},
+		{name: "in-workspace redirect target", command: `echo x>in&echo" y"`},
+		{name: "detached target baseline", command: `echo fix > bug`},
+		{name: "carried target inside workspace", command: `echo x > "notes && more"`},
+		{name: "creation operand inside workspace", command: `md "sub && dir"`},
+	}
+	for _, tc := range green {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := AuditSystemCommandPaths(sb, tc.command, nil, ""); err != nil {
+				t.Fatalf("separator/prose/in-workspace piece must stay green, got %v", err)
+			}
+		})
+	}
+}
+
 // TestSpliceSplitParityMirror pins the cross-layer contract from the
 // sandbox side: spliceEnvLayer splices the same -S/--chdir shapes the
 // gate expandEnvSplitString splices (see TestExpandSpliceOptionsTable in

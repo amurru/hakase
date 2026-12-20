@@ -497,3 +497,96 @@ func TestAuditWindowsSlashTokenDriveRootShadow(t *testing.T) {
 		}
 	})
 }
+
+// TestAuditProseRedirectPiecesWindowsConfined pins the per-piece prose rule
+// against the Windows-only drive-root probe and the relative branch: a
+// redirect piece inside a whitespace-carrying quoted token is confined, so
+// a relative escape denies, an absolute out-of-scope target denies, and the
+// switch-shaped drive-root candidate is probed with scope enforcement (an
+// absent read candidate stays green, an existing out-of-scope one denies).
+// The "prose redirect write target denies" case above is the write-target
+// counterpart and is intentionally left unmodified.
+//
+// Windows-only (//go:build windows): compiled by `GOOS=windows go vet` and
+// `GOOS=windows go test -c` in a Linux checkout, and executed by the
+// `windows` job in .github/workflows/test.yml on windows-latest.
+func TestAuditProseRedirectPiecesWindowsConfined(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := mustMkdir(t, filepath.Join(tmp, "sub", "workspace"))
+	// The relative escape target is a real sibling of the workspace so the
+	// opened piece carries a genuine parent component (`..\..`) landing
+	// inside this test's temp dir, never on a shared host dir.
+	mustMkdir(t, filepath.Join(tmp, "hakase-outside"))
+
+	// The Windows trusted dirs (C:\Windows, Program Files) must not mask the
+	// escape, and the drive-root rows depend on the probe candidate staying
+	// out of scope.
+	origTrusted := trustedExecDirs
+	trustedExecDirs = nil
+	t.Cleanup(func() { trustedExecDirs = origTrusted })
+
+	sb := &SandboxConfig{
+		Mode:           SandboxModePaths,
+		WorkspaceRoots: normalizeRoots([]string{workspace}),
+		ReadRoots:      normalizeRoots([]string{workspace}),
+	}
+
+	t.Run("relative escape after redirect denies", func(t *testing.T) {
+		// x>..\..\hakase-outside\pwned is one opened name inside a quoted
+		// token (the `&& y` tail makes it prose). `..\` is a real parent
+		// component of the opened piece, so the target resolves outside the
+		// workspace. (A piece like `12 x ..\` would clean back inside the
+		// workspace and prove nothing.)
+		err := AuditSystemCommandPaths(sb, `echo x>"..\..\hakase-outside\pwned && y"`, nil, workspace)
+		if err == nil || !strings.Contains(err.Error(), "resolves outside the sandbox") {
+			t.Fatalf("relative escape after redirect must be confined, got %v", err)
+		}
+	})
+
+	t.Run("absolute out-of-scope redirect target denies", func(t *testing.T) {
+		err := AuditSystemCommandPaths(sb, `echo x>"C:\hakase-outside\pwned && y"`, nil, workspace)
+		if err == nil || !strings.Contains(err.Error(), "outside the sandbox") {
+			t.Fatalf("absolute out-of-scope redirect target must deny, got %v", err)
+		}
+	})
+
+	t.Run("drive-root probe follows the redirect piece", func(t *testing.T) {
+		existsFile := filepath.Join(t.TempDir(), "exists")
+		mustWriteFile(t, existsFile, "x")
+		existsFI, err := os.Stat(existsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const cmd = `findstr . </secret&echo" x"`
+
+		t.Run("absent candidate stays green", func(t *testing.T) {
+			stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+				return nil, fs.ErrNotExist
+			})
+			// An absent drive-root candidate is unreadable anyway, so the
+			// read piece falls through to the relative interpretation
+			// (workspace\secret), which is in scope.
+			if err := AuditSystemCommandPaths(sb, cmd, nil, workspace); err != nil {
+				t.Fatalf("absent drive-root read candidate must stay green, got %v", err)
+			}
+		})
+
+		t.Run("existing candidate denies", func(t *testing.T) {
+			stubWindowsSlashDriveRootLstat(t, func(string) (os.FileInfo, error) {
+				return existsFI, nil
+			})
+			// The probe now receives requireScope=true for the redirect
+			// piece and rejects the existing out-of-scope drive-rooted path.
+			err := AuditSystemCommandPaths(sb, cmd, nil, workspace)
+			if err == nil || !strings.Contains(err.Error(), "resolves outside the sandbox") {
+				t.Fatalf("existing out-of-scope drive-root candidate must deny, got %v", err)
+			}
+		})
+	})
+
+	t.Run("prose redirect word stays green", func(t *testing.T) {
+		if err := AuditSystemCommandPaths(sb, `git commit -m "see /opt > notes"`, nil, workspace); err != nil {
+			t.Fatalf("prose redirect word with plain target must stay green, got %v", err)
+		}
+	})
+}
