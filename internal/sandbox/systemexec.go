@@ -4923,8 +4923,9 @@ func stripAuditRedirectEscapeKind(p string) (string, bool) {
 //
 // writeTarget carries write provenance from auditWriteTargetFlags: the token
 // is the target of an output redirect or an operand of an md/mkdir creation
-// command. It only reaches the Windows drive-root probe (see
-// auditPathTokenScopedWrite); no other verdict path observes it.
+// command. It also suppresses the per-piece prose exemption (a carried target
+// is confined as one file name, see auditPathTokenScopedWrite), while the
+// write bit itself still only reaches the Windows drive-root probe.
 func auditPathToken(sb *SandboxConfig, tok, relativeBase string, allowProse, writeTarget bool) error {
 	return auditPathTokenScopedWrite(sb, tok, relativeBase, true, allowProse, writeTarget)
 }
@@ -4975,10 +4976,12 @@ func auditRedirectPieceOpensPath(p auditRedirectPiece) bool {
 // auditPathTokenScopedWrite is auditPathTokenScoped with write-target
 // provenance. The write bit propagates through the attached-redirect split
 // (a piece following an output operator is a write target) and the leading
-// strip (`>/out`, `2>/out`, `&>/out`), and is passed only to the Windows
+// strip (`>/out`, `2>/out`, `&>/out`), and is passed to the Windows
 // drive-root probe: a write target whose drive-rooted interpretation is
-// absent fails closed there regardless of requireScope. Every other verdict
-// path ignores it, so Unix behavior is unchanged.
+// absent fails closed there regardless of requireScope. writeTarget also
+// suppresses the per-piece prose exemption, so every piece of a carried
+// target is confined as part of the one file name the child opens; the write
+// bit itself reaches no other verdict path.
 func auditPathTokenScopedWrite(sb *SandboxConfig, tok, relativeBase string, requireScope, allowProse, writeTarget bool) error {
 	// Attached redirect targets (`cat</deny`, `cat>/deny`, `cat&>/deny`):
 	// the shell splits on the operator even without whitespace, so audit

@@ -1687,13 +1687,19 @@ func TestAuditProseRedirectPiecesConfined(t *testing.T) {
 		{name: "noclobber", command: `echo x>|../outside/nc&echo" y"`, want: "resolves outside the sandbox"},
 		{name: "read-write", command: `echo x<>../outside/rw&echo" y"`, want: "resolves outside the sandbox"},
 		{name: "attached stdin", command: `cat<../outside/secret&echo" y"`, want: "resolves outside the sandbox"},
-		{name: "absolute read", command: `cat</hakase-audit-outside/secret&echo" y"`, want: "outside the sandbox"},
-		{name: "absolute write", command: `echo x>/hakase-audit-outside/pwned&echo" y"`, want: "outside the sandbox"},
+		// Absolute rows use a class-distinguishing substring: "outside the
+		// sandbox" alone also matches the relative branch's "resolves
+		// outside the sandbox".
+		{name: "absolute read", command: `cat</hakase-audit-outside/secret&echo" y"`, want: `path "/hakase-audit-outside`},
+		{name: "absolute write", command: `echo x>/hakase-audit-outside/pwned&echo" y"`, want: `path "/hakase-audit-outside`},
 		// A carried target is ONE file name: the leading piece `a` is
 		// harmless, but the piece after `&&` is still part of the same
 		// opened name, so it must be confined too instead of treated as
 		// free text.
 		{name: "carried target second piece", command: `echo x > "a && ../../../etc/passwd"`, want: "resolves outside the sandbox"},
+		// PR255-002 AC1 literal: the leading piece is confined (the whole
+		// token is one carried target) even though it follows no operator.
+		{name: "carried target leading piece", command: `echo x > "/hakase-audit-outside/a && b"`, want: `path "/hakase-audit-outside`},
 		// Availability trade-off: quoted prose whose redirect-like word is
 		// followed by an out-of-scope absolute path is denied even though
 		// the child would only echo it. Intentionally over-confined; a
